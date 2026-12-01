@@ -344,6 +344,18 @@ class TestPythonQaVerification(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_08_all_10_python_bot_runners_distinct_and_mapped(self):
+        import main_orchestrator
+
+        std_ids = [f"bot_{i:02d}" for i in range(1, 11)]
+        runners = [bots.BOT_RUNNERS[bid] for bid in std_ids]
+        self.assertEqual(len(runners), 10)
+        self.assertTrue(all(callable(fn) for fn in runners))
+        # Every one of bot_01 .. bot_10 MUST map to its own distinct strategy runner function
+        self.assertEqual(len(set(runners)), 10, "All 10 Python bot_01..bot_10 runners must be distinct functions")
+        for bid in std_ids:
+            self.assertIs(main_orchestrator.BOT_CONFIGS[bid], bots.BOT_RUNNERS[bid])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

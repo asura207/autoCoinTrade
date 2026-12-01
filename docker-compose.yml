@@ -12,6 +12,7 @@ services:
       NODE_ENV: production
       BACKEND_HOST: 0.0.0.0
       BACKEND_PORT: 8001
+      TRUST_DOCKER_PROXY: "true"
       SETUP_COMPLETED: ${SETUP_COMPLETED:-false}
       DB_MODE: ${DB_MODE:-sqlite}
       PG_SYNC_ENABLED: ${PG_SYNC_ENABLED:-false}

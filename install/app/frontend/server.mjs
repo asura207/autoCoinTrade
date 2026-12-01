@@ -154,11 +154,16 @@ function proxyApiRequest(req, res) {
   headers.host = BACKEND_TARGET.host;
   const remoteIp = req.socket?.remoteAddress || "127.0.0.1";
   const trustedHop = isLoopbackRemote(remoteIp);
+  if (!trustedHop) {
+    // 비신뢰 외부 직접 접속 시 CF-Connecting-IP / X-Real-IP 헤더를 즉시 제거해 백엔드 로그인 시도 제한 우회(IP 스푸핑) 원천 차단
+    delete headers["cf-connecting-ip"];
+    delete headers["x-real-ip"];
+  }
   if (originalHost) {
     headers["x-forwarded-host"] =
       trustedHop && req.headers["x-forwarded-host"] ? String(req.headers["x-forwarded-host"]) : originalHost;
   }
-  // [Antigravity-Doc] 신뢰된 로컬 프록시 경유 시 CF-Connecting-IP/X-Forwarded-For를 보존하고, 직접 접속 시 소켓 실제 IP로 덮어써 IP 스푸핑 차단
+  // [Antigravity-Doc] 신뢰된 로컬 프록시 경유 시에만 CF-Connecting-IP/X-Forwarded-For를 보존하고, 직접 접속 시 소켓 실제 IP로 덮어씀
   headers["x-forwarded-for"] = trustedHop
     ? String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || remoteIp)
     : remoteIp;

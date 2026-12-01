@@ -1628,10 +1628,27 @@ export async function initializeDatabase() {
            id, is_enabled, rotation_day_of_week, rotation_hour_kst,
            allocation_mode, min_weekly_trades, capital_tier_1_max, capital_tier_2_max, max_deploy_ratio,
            last_rotated_at, next_rotation_at, updated_at
-         ) VALUES (1, 1, 1, 9, 'EQUAL_BY_EQUITY_TIER', 2, 400000, 700000, 0.90, NULL, ?, ?)
+         ) VALUES (1, 1, 1, 9, 'EQUAL_BY_EQUITY_TIER', 5, 400000, 700000, 0.90, NULL, ?, ?)
          ON CONFLICT (id) DO NOTHING`
       )
       .run(defaultNextRot, nowInit);
+    const migRow = await db
+      .prepare("SELECT value FROM system_settings WHERE key = 'migration_min_weekly_trades_v5'")
+      .get();
+    if (!migRow || String(migRow.value) !== "1") {
+      await db
+        .prepare(
+          "UPDATE auto_rotation_config SET min_weekly_trades = 5, updated_at = ? WHERE id = 1 AND min_weekly_trades = 2"
+        )
+        .run(nowInit);
+      await db
+        .prepare(
+          `INSERT INTO system_settings (key, value, updated_at)
+           VALUES ('migration_min_weekly_trades_v5', '1', ?)
+           ON CONFLICT (key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`
+        )
+        .run(nowInit);
+    }
     await db
       .prepare(
         `INSERT INTO system_settings (key, value, updated_at)
@@ -3162,14 +3179,36 @@ async function isRequestAuthenticated(req) {
  * @param {http.IncomingMessage} req
  * @returns {string}
  */
+function isPrivateDockerBridgeIp(ipStr) {
+  const clean = String(ipStr || "").replace(/^::ffff:/, "").trim();
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
+  const m172 = clean.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m172) {
+    const second = Number(m172[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+/**
+ * [Antigravity-Doc] 인증 Rate Limit 키로 사용할 클라이언트 IP를 추출한다.
+ * 루프백 리버스 프록시 또는 내부망 전용으로 격리된 Docker 프론트엔드 프록시 경유 시에만 `cf-connecting-ip` / `x-forwarded-for` 헤더를 신뢰한다.
+ * @param {http.IncomingMessage} req
+ * @returns {string}
+ */
 function getClientIpForAuth(req) {
   const rawRemote = String(req.socket?.remoteAddress || "127.0.0.1");
   const isLoopback = rawRemote === "127.0.0.1" || rawRemote === "::1" || rawRemote === "::ffff:127.0.0.1";
-  if (isLoopback) {
+  const trustDockerProxy =
+    String(process.env.TRUST_DOCKER_PROXY || "").trim().toLowerCase() === "true" ||
+    fs.existsSync("/.dockerenv");
+  const isTrustedProxy = isLoopback || (trustDockerProxy && isPrivateDockerBridgeIp(rawRemote));
+  if (isTrustedProxy) {
     const cfIp = String(req.headers?.["cf-connecting-ip"] || "").trim();
     if (cfIp) return cfIp;
     const xff = String(req.headers?.["x-forwarded-for"] || "").split(",")[0]?.trim();
-    if (xff) return xff;
+    if (xff) return xff.replace(/^::ffff:/, "");
   }
   return rawRemote.replace(/^::ffff:/, "");
 }
@@ -11193,6 +11232,48 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
     const pollIntervalMs = Number.isFinite(Number(options?.pollIntervalMs)) ? Math.max(0, Number(options.pollIntervalMs)) : 4000;
     const postCancelDelayMs = options?.skipDelay ? 0 : 500;
 
+    // [실계좌 가용 원화 사전 확인] 수동 보유 코인이 총 평가자산(90% 한도)에 포함되어 실제 주문 가능 원화(orderable_krw)가 부족한 경우 주문 전송 전 즉시 환불 차단
+    if (!options?.skipPreBuyAccountCheck && cfg.access_key && cfg.secret_key) {
+      try {
+        if (rateDelayMs > 0) await new Promise((r) => setTimeout(r, rateDelayMs));
+        const acctToken = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim());
+        const acctResp = await fetch("https://api.upbit.com/v1/accounts", {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${acctToken}`,
+            Accept: "application/json",
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (acctResp.status === 200) {
+          const acctJson = await acctResp.json().catch(() => null);
+          if (Array.isArray(acctJson)) {
+            const krwRow = acctJson.find((a) => a && a.currency === "KRW");
+            const actualOrderableKrw = Math.floor(Number(krwRow?.balance || 0));
+            if (actualOrderableKrw < reservedKrw) {
+              const shortMsg = `[실계좌 원화 부족] 업비트 주문가능 원화(${actualOrderableKrw.toLocaleString("ko-KR")}원) < 필요액(${reservedKrw.toLocaleString("ko-KR")}원) — 선차감 환불 완료`;
+              console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] ${shortMsg}`);
+              await refundFailedOrCanceledBuyIntentAtomic(
+                db,
+                {
+                  intentId,
+                  botId: bot.bot_id,
+                  nextStatus: "FAILED_NOT_CREATED",
+                  errorMessage: `INSUFFICIENT_UPBIT_ORDERABLE_KRW(${actualOrderableKrw} < ${reservedKrw})`,
+                  statusMsg: shortMsg,
+                },
+                guardrailTxDeps
+              );
+              markBotDiagnosticStatus(bot.bot_id);
+              return false;
+            }
+          }
+        }
+      } catch (preAcctErr) {
+        console.warn(`[LiveBuyPrecheck][${bot.bot_id}][${normMkt}] /v1/accounts 사전 조회 경고:`, preAcctErr?.message || preAcctErr);
+      }
+    }
+
     try {
       if (rateDelayMs > 0) await new Promise((r) => setTimeout(r, rateDelayMs));
       // [Step B] 업비트 POST /v1/orders 에 반드시 identifier: intentId 포함 (절대 맹목 재시도 금지)
@@ -12268,7 +12349,8 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
       `[Smart Cleanse] ${currentPos.market} 본인 봇 가용 수량 없음(실계좌=${actualCoinBalance}, 타봇보호=${otherBotsVol}) -> 타 봇 물량 보호 및 본인 포지션 CLOSED 동기화`
     );
     const nowSync = nowKSTString();
-    let syncTotalProfitKrw = 0;
+    const manualSyncReason =
+      "[수동 정리 동기화] 업비트 실계좌 보유 수량 0 확인으로 포지션 자동 정리 (실현 손익 집계 제외)";
     for (const p of targetPositions) {
       await db.prepare("UPDATE bot_positions SET status = 'CLOSED', closing_lock = 0, closed_at = ? WHERE id = ? AND bot_id = ?").run(
         nowSync,
@@ -12276,26 +12358,22 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
         bot.bot_id
       );
       if (p.trade_id) {
-        const safeSyncPrice = Number(sellPrice || p.avg_buy_price || 0);
-        const estSellAmt = Math.max(0, Math.floor(Number(p.volume || 0) * safeSyncPrice));
-        const estSellFee = Math.floor(estSellAmt * 0.0005);
-        const pBuyAmt = Math.max(0, Number(p.buy_amount || 0));
-        const pBuyFee = Math.max(0, Number(p.buy_fee || 0));
-        const estProfitKrw = Math.floor(estSellAmt - estSellFee - pBuyAmt - pBuyFee);
-        const estProfitPct = pBuyAmt > 0 ? Number(((estProfitKrw / pBuyAmt) * 100).toFixed(2)) : 0;
-        syncTotalProfitKrw += estProfitKrw;
+        // 외부 수동 매도/출금 등으로 실제 체결 단가를 알 수 없으므로 추정 손익을 COMPLETED 실현 손익에 섞지 않고 MANUAL_SYNC로 분리 기록
         await db.prepare(`
           UPDATE trades
-          SET sell_order_uuid = 'manual-sync', sell_price = ?, sell_volume = ?, sell_amount = ?, sell_date = ?, profit_krw = ?, profit_pct = ?, status = 'COMPLETED'
+          SET sell_order_uuid = 'manual-sync',
+              sell_price = 0,
+              sell_volume = ?,
+              sell_amount = 0,
+              sell_date = ?,
+              profit_krw = 0,
+              profit_pct = 0,
+              status = 'MANUAL_SYNC',
+              sell_reason = ?
           WHERE id = ? AND bot_id = ?
-        `).run(safeSyncPrice, p.volume, estSellAmt, nowSync, estProfitKrw, estProfitPct, p.trade_id, bot.bot_id);
+        `).run(p.volume, nowSync, manualSyncReason, p.trade_id, bot.bot_id);
       }
     }
-    try {
-      await db
-        .prepare("UPDATE bot_accounts SET total_realized_pnl = total_realized_pnl + ?, updated_at = ? WHERE bot_id = ?")
-        .run(syncTotalProfitKrw, nowSync, bot.bot_id);
-    } catch {}
     await confirmSellIntentAtomic(
       db,
       { intentId: sellIntentId, upbitOrderUuid: "manual-sync", targetPositionIds },
@@ -13835,6 +13913,7 @@ export {
   normalizeExecPrice,
   withDbWriteLock,
   getEffectiveEntryCode,
+  getClientIpForAuth,
   runAlwaysOnPaperArenaCycle,
   fetchUpbitTickersMap,
   fetchUpbitBestBidPrice,

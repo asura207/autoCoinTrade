@@ -14252,6 +14252,27 @@ export default function App() {
 
               {backtestResult && (
                 <div style={{ marginTop: "18px" }}>
+                  {backtestResult.strategy_note && (
+                    <div
+                      style={{
+                        marginBottom: "12px",
+                        padding: "9px 12px",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                        color: "#e2e8f0",
+                        background:
+                          backtestResult.relative_momentum_mode === "SINGLE_MARKET_ABSOLUTE_ONLY"
+                            ? "rgba(245, 158, 11, 0.14)"
+                            : "rgba(59, 130, 246, 0.14)",
+                        border:
+                          backtestResult.relative_momentum_mode === "SINGLE_MARKET_ABSOLUTE_ONLY"
+                            ? "1px solid rgba(245, 158, 11, 0.45)"
+                            : "1px solid rgba(59, 130, 246, 0.4)",
+                      }}
+                    >
+                      ℹ️ {backtestResult.strategy_note}
+                    </div>
+                  )}
                   <div className="backtest-metrics-grid">
                     <div className="bt-metric-card">
                       <span className="bt-metric-label">총 수익률 / 최종 자산</span>

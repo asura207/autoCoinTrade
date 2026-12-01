@@ -10,10 +10,12 @@
 
 | 서비스 | 이미지 | 포트 | 역할 |
 | :--- | :--- | :---: | :--- |
-| **`postgres`** | `postgres:16-alpine` | `5432` | **기본 포함 PostgreSQL 16 DB** (볼륨 `autocoin_pgdata` 영구 저장) |
-| **`autocoin-backend`** | `autocoin-trade:latest` (로컬 빌드) | `8001` | Node.js 22 백엔드 엔진 · 10대 퀀트 봇 · 5중 실전 가드레일 · WebSocket · SQLite WAL + PG 하이브리드 동기화 |
-| **`autocoin-frontend`** | `autocoin-trade:latest` (동일 이미지) | `9000` | Vite 프로덕션 번들 정적 서빙 + `/api/*` 리버스 프록시 보안 웹 서버 |
+| **`postgres`** | `postgres:16-alpine` | 내부 `5432` *(외부 미노출)* | **기본 포함 PostgreSQL 16 DB** (볼륨 `autocoin_pgdata` 영구 저장, Docker 내부망 전용 격리) |
+| **`autocoin-backend`** | `autocoin-trade:latest` (로컬 빌드) | 내부 `8001` *(외부 미노출)* | Node.js 22 백엔드 엔진 · 10대 퀀트 봇 · 5중 실전 가드레일 · WebSocket · SQLite WAL + PG 하이브리드 동기화 |
+| **`autocoin-frontend`** | `autocoin-trade:latest` (동일 이미지) | `127.0.0.1:9000` | Vite 프로덕션 번들 정적 서빙 + `/api/*` 리버스 프록시 보안 웹 서버 (`FRONTEND_BIND_HOST`로 변경 가능) |
 | **`llm-filter-worker`** *(선택)* | `autocoin-trade:latest` (동일 이미지) | - | Python 3(`.venv`) LLM 시황/뉴스 필터 워커 (`--profile workers`로 활성화) |
+
+> ⚠️ **실거래 운용 시 주의사항**: 총 평가자산의 90% 단일 상한 기준이 정확히 동작하도록 수동 장기보유 코인이 없는 **봇 전용 업비트 계좌** 사용을 권장합니다.
 
 ---
 

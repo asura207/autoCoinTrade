@@ -73,6 +73,21 @@ function computeVwap(candles, fallbackPrice = 0) {
   };
 }
 
+const DEFAULT_BACKTEST_UNIVERSE = [
+  "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
+  "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+  "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
+];
+
+function computeMarketSynthOffset(normMarket) {
+  if (normMarket === "KRW-BTC") return 0;
+  let hash = 0;
+  for (let i = 0; i < normMarket.length; i++) {
+    hash = (hash * 31 + normMarket.charCodeAt(i)) % 997;
+  }
+  return hash;
+}
+
 // [Antigravity-Doc] 업비트 캔들 REST API 호출 간 최소 125ms Rate Limit 유지를 위한 마지막 요청 시각(ms)
 let lastCandleFetchMs = 0;
 
@@ -342,8 +357,11 @@ export async function fetchAndCacheHistoricalCandles(
   const stepMs = normUnit === "day" ? 86400000 : Number(normUnit || 15) * 60000;
   const endMs = Date.parse("2026-11-30T00:00:00Z");
   const baseMs = endMs - total * stepMs;
+  const mktOffset = computeMarketSynthOffset(normMarket);
+  const driftSlope = mktOffset === 0 ? 0.15 : ((mktOffset % 11) - 4) * 0.08;
   for (let i = 0; i < total; i++) {
-    const wave = Math.sin(i / 5) * 35 + Math.cos(i / 17) * 20 + i * 0.15;
+    const phase = i + (mktOffset % 29);
+    const wave = Math.sin(phase / 5) * 35 + Math.cos(phase / 17) * 20 + i * driftSlope;
     const close = Number(Math.max(100, 1000 + wave).toFixed(2));
     const open = Number(Math.max(100, close - Math.cos(i / 4) * 4).toFixed(2));
     const high = Number((Math.max(open, close) + 3).toFixed(2));
@@ -519,6 +537,7 @@ export function simulateBarByBarBacktest({
   unit = "15",
   candles = [],
   dayCandles = null,
+  universeDayCandlesMap = null,
   initialCapital = DEFAULT_PAPER_CAPITAL,
   slippageBps = 5,
   feeRate = PAPER_FEE_RATE,
@@ -530,6 +549,24 @@ export function simulateBarByBarBacktest({
 } = {}) {
   const normId = normalizeBotId(botId);
   const normUnit = String(unit || "15").trim().toLowerCase();
+  const normalizedPeerDays = new Map();
+  if (universeDayCandlesMap) {
+    const entries =
+      universeDayCandlesMap instanceof Map
+        ? Array.from(universeDayCandlesMap.entries())
+        : Object.entries(universeDayCandlesMap);
+    for (const [mKey, cArr] of entries) {
+      const mUpper = String(mKey || "").trim().toUpperCase();
+      if (!mUpper || mUpper === market || !Array.isArray(cArr) || cArr.length === 0) continue;
+      normalizedPeerDays.set(
+        mUpper,
+        cArr
+          .map(normalizeCandleRow)
+          .sort((a, b) => a.candle_date_time_kst.localeCompare(b.candle_date_time_kst))
+      );
+    }
+  }
+  const hasUniverseMomentumPeers = normalizedPeerDays.size >= 1;
   const botDef = ARENA_BOT_DEFS.find((d) => d.bot_id === normId) || ARENA_BOT_DEFS[0];
   const mergedParams = { ...(botDef.config || {}), ...(params || {}) };
   const slPct = Number(stopLossPct ?? botDef.stop_loss_pct ?? 2.5);
@@ -611,10 +648,28 @@ export function simulateBarByBarBacktest({
     mdSlice.indicators = indSlice;
 
     const momPctVal = indSlice.day?.momentum7dPct;
-    const momentumRankMap =
-      momPctVal !== null && momPctVal !== undefined && Number.isFinite(Number(momPctVal))
-        ? { [market]: { rank: 1, momPct: Number(momPctVal) } }
-        : {};
+    let momentumRankMap = {};
+    if (momPctVal !== null && momPctVal !== undefined && Number.isFinite(Number(momPctVal))) {
+      const selfMom = Number(momPctVal);
+      let computedRank = 1;
+      if (normId === "bot_03" && hasUniverseMomentumPeers) {
+        const curTradingDate = tradingDateKST(barTime);
+        let strongerPeers = 0;
+        for (const [, peerArr] of normalizedPeerDays) {
+          const pastPeer = peerArr.filter((d) => tradingDateKST(d.candle_date_time_kst) < curTradingDate);
+          if (pastPeer.length >= 8) {
+            const pCur = Number(pastPeer[pastPeer.length - 1].trade_price || 0);
+            const pBase7 = Number(pastPeer[pastPeer.length - 8].trade_price || 0);
+            if (pCur > 0 && pBase7 > 0) {
+              const pMom = ((pCur - pBase7) / pBase7) * 100;
+              if (pMom > selfMom) strongerPeers++;
+            }
+          }
+        }
+        computedRank = 1 + strongerPeers;
+      }
+      momentumRankMap = { [market]: { rank: computedRank, momPct: selfMom } };
+    }
 
     let soldThisBar = false;
 
@@ -851,6 +906,19 @@ export function simulateBarByBarBacktest({
   const step = Math.max(1, Math.floor(equitySeries.length / 100));
   const compactCurve = equitySeries.filter((_, idx) => idx % step === 0 || idx === equitySeries.length - 1);
 
+  const relativeMomentumMode =
+    normId === "bot_03"
+      ? hasUniverseMomentumPeers
+        ? "UNIVERSE_RANKED"
+        : "SINGLE_MARKET_ABSOLUTE_ONLY"
+      : "NOT_APPLICABLE";
+  const strategyNote =
+    normId === "bot_03"
+      ? hasUniverseMomentumPeers
+        ? `유니버스(${normalizedPeerDays.size + 1}종목) 일봉 기준 시점별 7일 상대 모멘텀 순위(상위 top_n)와 절대 모멘텀을 함께 반영했습니다.`
+        : "단일 종목 캔들만 주입되어 상대 모멘텀 순위(상위 2위 이내)는 검증하지 않고 절대 모멘텀 조건만으로 시뮬레이션되었습니다."
+      : null;
+
   return {
     bot_id: normId,
     bot_name: botDef.name,
@@ -864,6 +932,8 @@ export function simulateBarByBarBacktest({
     cagr_pct: cagrPct,
     mdd_pct: mddPct,
     win_rate_pct: winRatePct,
+    win_trades: wins.length,
+    lose_trades: losses.length,
     profit_factor: profitFactor,
     sharpe_ratio: sharpeRatio,
     sortino_ratio: sortinoRatio,
@@ -871,6 +941,8 @@ export function simulateBarByBarBacktest({
     slippage_bps: Number(slippageBps ?? 5),
     trade_count: completedTrades.length,
     total_trades: completedTrades.length,
+    relative_momentum_mode: relativeMomentumMode,
+    strategy_note: strategyNote,
     params: mergedParams,
     equity_curve: compactCurve,
     trades: completedTrades,
@@ -925,12 +997,37 @@ export async function runHistoricalBacktest(db, options = {}) {
     });
   }
 
+  let universeDayCandlesMap = options.universeDayCandlesMap || null;
+  if (!universeDayCandlesMap && normId === "bot_03" && !injectedCandles) {
+    const peerMap = new Map();
+    const universeMarkets = Array.isArray(options.universeMarkets) && options.universeMarkets.length > 1
+      ? options.universeMarkets
+      : DEFAULT_BACKTEST_UNIVERSE;
+    for (const peerMkt of universeMarkets) {
+      const normPeer = String(peerMkt || "").trim().toUpperCase();
+      if (!normPeer || normPeer === market) continue;
+      const pDays = await fetchAndCacheHistoricalCandles(db, {
+        market: normPeer,
+        unit: "day",
+        count: Math.min(400, days + 70),
+        skipNetwork: Boolean(options.skipNetwork),
+      });
+      if (Array.isArray(pDays) && pDays.length >= 8) {
+        peerMap.set(normPeer, pDays);
+      }
+    }
+    if (peerMap.size > 0) {
+      universeDayCandlesMap = peerMap;
+    }
+  }
+
   const mainResult = simulateBarByBarBacktest({
     botId: normId,
     market,
     unit,
     candles,
     dayCandles,
+    universeDayCandlesMap,
     initialCapital,
     slippageBps,
     feeRate,
@@ -980,6 +1077,7 @@ export async function runHistoricalBacktest(db, options = {}) {
         unit,
         candles: inSampleCandles,
         dayCandles,
+        universeDayCandlesMap,
         initialCapital,
         slippageBps,
         feeRate,
@@ -999,6 +1097,7 @@ export async function runHistoricalBacktest(db, options = {}) {
       unit,
       candles: outSampleCandles,
       dayCandles,
+      universeDayCandlesMap,
       initialCapital,
       slippageBps,
       feeRate,

@@ -2766,8 +2766,17 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                     ).fetchall()
                     conn.close()
 
-                    # Case A: 1차 신규 진입 (볼린저 하단 이탈 + RSI <= 40)
+                    # Case A: 1차 신규 진입 (1시간봉 급락 패닉 차단 + 볼린저 하단 이탈 + RSI <= 40)
                     if len(ticker_positions) == 0 and available_krw >= MIN_ORDER_KRW:
+                        df_60 = get_cached_ohlcv(ticker, interval="minute60", count=35)
+                        if df_60 is not None and len(df_60) >= 20:
+                            rsi_60_s = compute_rsi(df_60, period=14)
+                            rsi_60_val = float(rsi_60_s.iloc[-1]) if not pd.isna(rsi_60_s.iloc[-1]) else 50.0
+                            ema20_60 = float(df_60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                            gap_60 = ((current_price - ema20_60) / ema20_60 * 100.0) if ema20_60 > 0 else 0.0
+                            if rsi_60_val < 25.0 or gap_60 < -4.5:
+                                logger.info("[%s] 1h panic block on %s (1h RSI=%.1f, gap=%.2f%%)", norm_id, ticker, rsi_60_val, gap_60)
+                                continue
                         if current_price <= lower_val and rsi_val <= 40.0:
                             logger.info(
                                 f"[{bot_id}] Oversold dip on {ticker}: Price={current_price:,.0f} "
@@ -2832,18 +2841,383 @@ from agentBot.bot_10_jack_kellogg import (
     run_bot_jack_kellogg,
 )
 
-# [Antigravity-Doc] BOT_RUNNERS: 표준 10대 봇(bot_01~bot_10) 및 레거시 별칭과 워커 실행 함수를 매핑하는 통합 레지스트리 (main_orchestrator.py에서 참조)
-# 10대 알고리즘 및 레거시 봇 통합 러너 레지스트리
+STANDARD_14_UNIVERSE = [
+    "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
+    "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+    "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
+]
+
+
+def compute_supertrend_df(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> Tuple[bool, bool, float, float]:
+    """SuperTrend 방향(is_up), 최근 3봉 이내 상승 전환 여부(flip_up), 현재 기준선, ATR(14) 반환."""
+    if df is None or len(df) < max(period + 2, 16):
+        return False, False, 0.0, 0.0
+    atr_s = compute_atr(df, period=period)
+    atr14_s = compute_atr(df, period=14)
+    atr14_val = float(atr14_s.iloc[-1]) if not pd.isna(atr14_s.iloc[-1]) else 0.0
+    hl2 = (df["high"] + df["low"]) / 2.0
+    final_upper = None
+    final_lower = None
+    dirs: List[int] = []
+    lines: List[float] = []
+    closes = df["close"].tolist()
+    for i in range(len(df)):
+        a = atr_s.iloc[i]
+        if pd.isna(a):
+            dirs.append(1)
+            lines.append(float(closes[i]))
+            continue
+        bu = float(hl2.iloc[i]) + multiplier * float(a)
+        bl = float(hl2.iloc[i]) - multiplier * float(a)
+        prev_c = float(closes[i - 1]) if i > 0 else float(closes[i])
+        cur_c = float(closes[i])
+        final_upper = bu if (final_upper is None or bu < final_upper or prev_c > final_upper) else final_upper
+        final_lower = bl if (final_lower is None or bl > final_lower or prev_c < final_lower) else final_lower
+        d = dirs[-1] if dirs else 1
+        if cur_c > final_upper:
+            d = 1
+        elif cur_c < final_lower:
+            d = -1
+        dirs.append(d)
+        lines.append(final_lower if d == 1 else final_upper)
+    is_up = bool(dirs[-1] == 1)
+    flip_recent = any(dirs[-1 - b] == 1 and dirs[-2 - b] == -1 for b in range(min(3, len(dirs) - 1)))
+    return is_up, flip_recent, float(lines[-1]), atr14_val
+
+
+def _run_specialized_single_pos_bot(
+    stop_event,
+    bot_id: str,
+    eval_fn,
+    tickers: Optional[List[str]] = None,
+    max_positions: int = 3,
+    order_ratio: float = 0.30,
+    interval_sec: int = 10,
+    db_path: Optional[str] = None,
+) -> None:
+    """파이썬 독립 모드 전용 개별 전략 공통 워커 루프 (Node 백엔드 기동 시 자동 양보 + 5중 가드레일 준수)."""
+    norm_id = normalize_bot_id(bot_id)
+    scan_tickers = tickers or STANDARD_14_UNIVERSE
+    logger.info("Bot process [%s (norm: %s)] specialized runner started.", bot_id, norm_id)
+
+    while not stop_event.is_set():
+        if not acquire_live_cycle_mutex(norm_id):
+            if stop_event.wait(timeout=2):
+                break
+            continue
+        try:
+            if is_backend_running() or (not is_dry_run() and not is_python_live_executor_authorized()):
+                if stop_event.wait(timeout=interval_sec):
+                    break
+                continue
+            if not is_dry_run():
+                lease_ok, _ = acquire_live_executor_lease(db_path=db_path)
+                if not lease_ok:
+                    if stop_event.wait(timeout=interval_sec):
+                        break
+                    continue
+                reconcile_python_unknown_timeout_intents(db_path=db_path)
+
+            conn = get_db_connection(db_path)
+            b_row = conn.execute("SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
+            allow_new_buys = bool(b_row["is_selected_for_live"]) and bool(b_row["is_running"]) if b_row else True
+            bot_acc = conn.execute("SELECT virtual_krw FROM bot_accounts WHERE bot_id = ?;", (norm_id,)).fetchone()
+            available_krw = float(bot_acc["virtual_krw"]) if bot_acc else 0.0
+            open_rows = conn.execute(
+                "SELECT * FROM bot_positions WHERE (bot_id = ? OR bot_id = ?) AND status = 'OPEN';",
+                (bot_id, norm_id),
+            ).fetchall()
+            conn.close()
+
+            if not allow_new_buys and len(open_rows) == 0:
+                if stop_event.wait(timeout=interval_sec):
+                    break
+                continue
+
+            open_by_ticker = {}
+            for r in open_rows:
+                d = dict(r)
+                tk = str(d.get("ticker") or d.get("market") or "")
+                if tk:
+                    open_by_ticker[tk] = d
+
+            # 1) 보유 포지션 청산 평가
+            for tk, pos_dict in list(open_by_ticker.items()):
+                cur_price = get_safe_current_price(tk)
+                if cur_price <= 0:
+                    continue
+                pos_id = pos_dict["id"]
+                highest_price = max(float(pos_dict.get("highest_price") or 0.0), float(pos_dict.get("avg_buy_price") or 0.0), cur_price)
+                if highest_price > float(pos_dict.get("highest_price") or 0.0):
+                    u_conn = get_db_connection(db_path)
+                    u_conn.execute("UPDATE bot_positions SET highest_price = ? WHERE id = ?;", (highest_price, pos_id))
+                    u_conn.commit()
+                    u_conn.close()
+                    pos_dict["highest_price"] = highest_price
+
+                sig, reason, atr_val, rvol_val = eval_fn(tk, cur_price, pos_dict, scan_tickers)
+                smart_exit = evaluate_smart_exit(
+                    norm_id, pos_dict, cur_price, atr=atr_val, rvol=rvol_val, is_live=not is_dry_run()
+                )
+                if smart_exit:
+                    execute_sell_order(pos_id, reason=smart_exit["reason"], db_path=db_path)
+                    open_by_ticker.pop(tk, None)
+                    continue
+                if sig == "SELL":
+                    execute_sell_order(pos_id, reason=reason, db_path=db_path)
+                    open_by_ticker.pop(tk, None)
+
+            # 2) 신규 진입 평가
+            if allow_new_buys and available_krw >= MIN_ORDER_KRW and len(open_by_ticker) < max_positions:
+                for tk in scan_tickers:
+                    if stop_event.is_set() or tk in open_by_ticker or len(open_by_ticker) >= max_positions or available_krw < MIN_ORDER_KRW:
+                        continue
+                    cur_price = get_safe_current_price(tk)
+                    if cur_price <= 0:
+                        continue
+                    sig, reason, _, _ = eval_fn(tk, cur_price, None, scan_tickers)
+                    if sig == "BUY":
+                        budget = max(MIN_ORDER_KRW, available_krw * order_ratio) if available_krw * order_ratio >= MIN_ORDER_KRW else available_krw
+                        can_enter, invest_krw, _ = can_enter_position(bot_id, tk, budget, db_path=db_path)
+                        if can_enter:
+                            buy_res = execute_buy_order(bot_id, tk, invest_krw, step_level=1, db_path=db_path, buy_reason=reason)
+                            if buy_res:
+                                available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))
+                                open_by_ticker[tk] = {"market": tk}
+        except Exception as loop_exc:
+            logger.error("[%s] Unexpected error in specialized loop: %s", bot_id, loop_exc, exc_info=True)
+        finally:
+            release_live_cycle_mutex(norm_id)
+
+        if stop_event.wait(timeout=interval_sec):
+            break
+
+    logger.info("Bot process [%s] gracefully stopped.", bot_id)
+
+
+def run_bot_01_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = None) -> None:
+    """bot_01 전용: 변동성 돌파 + MA 추세 필터."""
+    run_bot_vb(stop_event, bot_id=bot_id, db_path=db_path)
+
+
+def run_bot_02_supertrend(stop_event, bot_id: str = "bot_02", db_path: Optional[str] = None) -> None:
+    """bot_02 전용: 1시간/4시간봉 SuperTrend 상승 전환 + 거래량 1.4배 돌파 및 2.5×ATR 트레일링."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
+        df60 = get_cached_ohlcv(tk, interval="minute60", count=40)
+        is_up60, flip60, line60, atr60 = compute_supertrend_df(df60, 10, 3.0)
+        vol_ratio60 = 1.0
+        if df60 is not None and len(df60) >= 22:
+            v_ma = float(df60["volume"].iloc[-22:-2].mean())
+            vol_ratio60 = float(df60["volume"].iloc[-1]) / v_ma if v_ma > 0 else 1.0
+        if pos is not None:
+            peak = max(float(pos.get("highest_price") or price), price)
+            if atr60 > 0 and price <= peak - 2.5 * atr60:
+                return "SELL", "SUPERTREND_ATR_TRAILING", atr60, vol_ratio60
+            return "HOLD", "", atr60, vol_ratio60
+        if is_up60 and flip60 and price > line60 and vol_ratio60 >= 1.4:
+            return "BUY", "SUPERTREND_1H_FLIP_UP", atr60, vol_ratio60
+        df240 = get_cached_ohlcv(tk, interval="minute240", count=40)
+        is_up240, flip240, line240, _ = compute_supertrend_df(df240, 10, 3.0)
+        if df240 is not None and len(df240) >= 22:
+            v_ma4 = float(df240["volume"].iloc[-22:-2].mean())
+            vr4 = float(df240["volume"].iloc[-1]) / v_ma4 if v_ma4 > 0 else 0.0
+            if is_up240 and flip240 and price > line240 and vr4 >= 1.4:
+                return "BUY", "SUPERTREND_4H_FLIP_UP", atr60, vr4
+        return "HOLD", "", atr60, vol_ratio60
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=3, order_ratio=0.30, db_path=db_path)
+
+
+def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] = None) -> None:
+    """bot_03 전용: 유니버스 상대 모멘텀(상위 2종목) + 7일 절대 모멘텀(+1.5% 이상) 스윙."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], universe: List[str]):
+        df15 = get_cached_ohlcv(tk, interval="minute15", count=30)
+        atr15 = float(compute_atr(df15, 14).iloc[-1]) if df15 is not None and len(df15) >= 16 else 0.0
+        rvol = 1.0
+        if df15 is not None and len(df15) >= 22:
+            vm = float(df15["volume"].iloc[-22:-2].mean())
+            rvol = float(df15["volume"].iloc[-1]) / vm if vm > 0 else 1.0
+        moms = {}
+        for m in universe:
+            dfd = get_cached_ohlcv(m, interval="day", count=10)
+            if dfd is not None and len(dfd) >= 8:
+                base7 = float(dfd["close"].iloc[-8])
+                cur_c = price if m == tk else float(dfd["close"].iloc[-1])
+                if base7 > 0:
+                    moms[m] = ((cur_c - base7) / base7) * 100.0
+        if tk not in moms:
+            return "HOLD", "", atr15, rvol
+        my_mom = moms[tk]
+        if pos is not None:
+            if my_mom < 0.0:
+                return "SELL", f"DUAL_MOMENTUM_NEG({my_mom:.2f}%)", atr15, rvol
+            return "HOLD", "", atr15, rvol
+        rank = 1 + sum(1 for v in moms.values() if v > my_mom)
+        if rank <= 2 and my_mom >= 1.5:
+            if df15 is not None and len(df15) >= 20:
+                ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
+                ok_w, _ = check_upper_wick_and_overextension(df15, price, ma20=ma20)
+                if not ok_w:
+                    return "HOLD", "", atr15, rvol
+            return "BUY", f"DUAL_MOMENTUM_RANK_{rank}(+{my_mom:.2f}%)", atr15, rvol
+        return "HOLD", "", atr15, rvol
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=2, order_ratio=0.35, interval_sec=15, db_path=db_path)
+
+
+def run_bot_04_bb_squeeze(stop_event, bot_id: str = "bot_04", db_path: Optional[str] = None) -> None:
+    """bot_04 전용: 볼린저 밴드 스퀴즈(VCP) 수축 후 거래량 돌파."""
+    run_bot_momentum(stop_event, bot_id=bot_id, db_path=db_path)
+
+
+def run_bot_05_bb_reversal(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None) -> None:
+    """bot_05 전용: 15분봉 볼린저 하단 터치 양봉 반등(단일 포지션, RSI<=32, 1h 급락 패닉 차단) 및 중심선 회귀 익절."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
+        df15 = get_cached_ohlcv(tk, interval="minute15", count=40)
+        if df15 is None or len(df15) < 25:
+            return "HOLD", "", 0.0, 1.0
+        mid, _, low_b, _ = compute_bollinger_bands(df15, 20, 2.0)
+        rsi_s = compute_rsi(df15, 14)
+        atr_val = float(compute_atr(df15, 14).iloc[-1]) if len(df15) >= 16 else 0.0
+        vm = float(df15["volume"].iloc[-22:-2].mean()) if len(df15) >= 22 else 0.0
+        rvol = float(df15["volume"].iloc[-1]) / vm if vm > 0 else 1.0
+        mid_val = float(mid.iloc[-1])
+        low_val = float(low_b.iloc[-1])
+        if pos is not None:
+            avg_b = float(pos.get("avg_buy_price") or price)
+            pnl_pct = ((price - avg_b) / avg_b * 100.0) if avg_b > 0 else 0.0
+            if price >= mid_val and pnl_pct >= 1.2:
+                return "SELL", "BB_MID_REVERSION_TP", atr_val, rvol
+            return "HOLD", "", atr_val, rvol
+        df60 = get_cached_ohlcv(tk, interval="minute60", count=35)
+        if df60 is not None and len(df60) >= 20:
+            rsi60 = float(compute_rsi(df60, 14).iloc[-1])
+            ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            if rsi60 < 25.0 or (ema20_60 > 0 and ((price - ema20_60) / ema20_60 * 100.0) < -4.0):
+                return "HOLD", "", atr_val, rvol
+        min_low2 = min(float(df15["low"].iloc[-1]), float(df15["low"].iloc[-2]))
+        rsi_min3 = float(rsi_s.iloc[-3:].min())
+        cur_bull = float(df15["close"].iloc[-1]) > float(df15["open"].iloc[-1])
+        if min_low2 <= low_val and cur_bull and price > low_val and rsi_min3 <= 32.0:
+            return "BUY", "BB_REVERSAL_BOUNCE", atr_val, rvol
+        return "HOLD", "", atr_val, rvol
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=2, order_ratio=0.45, db_path=db_path)
+
+
+def run_bot_06_grid_dca(stop_event, bot_id: str = "bot_06", db_path: Optional[str] = None) -> None:
+    """bot_06 전용: 다단계 3분할 그리드 역추세 매수(DCA) 및 개별 포지션 익절."""
+    run_bot_bb(stop_event, bot_id=bot_id, db_path=db_path)
+
+
+def run_bot_07_macd_rsi(stop_event, bot_id: str = "bot_07", db_path: Optional[str] = None) -> None:
+    """bot_07 전용: 15m/60m EMA(20>60) 정배열 + MACD 골든크로스 + RSI 45~65 추세 매매."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
+        df15 = get_cached_ohlcv(tk, interval="minute15", count=50)
+        df60 = get_cached_ohlcv(tk, interval="minute60", count=65)
+        if df15 is None or len(df15) < 40 or df60 is None or len(df60) < 60:
+            return "HOLD", "", 0.0, 1.0
+        ema20_15 = df15["close"].ewm(span=20, adjust=False).mean()
+        ema60_15 = df15["close"].ewm(span=60, adjust=False).mean()
+        macd = df15["close"].ewm(span=12, adjust=False).mean() - df15["close"].ewm(span=26, adjust=False).mean()
+        sig_s = macd.ewm(span=9, adjust=False).mean()
+        atr_val = float(compute_atr(df15, 14).iloc[-1])
+        vm = float(df15["volume"].iloc[-22:-2].mean())
+        rvol = max(float(df15["volume"].iloc[-1]), float(df15["volume"].iloc[-2])) / vm if vm > 0 else 1.0
+        if pos is not None:
+            if (float(macd.iloc[-2]) >= float(sig_s.iloc[-2]) and float(macd.iloc[-1]) < float(sig_s.iloc[-1])) or float(ema20_15.iloc[-1]) < float(ema60_15.iloc[-1]):
+                return "SELL", "MACD_DEAD_CROSS_OR_EMA_BREAK", atr_val, rvol
+            return "HOLD", "", atr_val, rvol
+        ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+        ema60_60 = float(df60["close"].ewm(span=60, adjust=False).mean().iloc[-1])
+        aligned = float(ema20_15.iloc[-1]) > float(ema60_15.iloc[-1]) and ema20_60 > ema60_60 and price >= ema20_60
+        hist_now = float(macd.iloc[-1] - sig_s.iloc[-1])
+        hist_prev = float(macd.iloc[-2] - sig_s.iloc[-2])
+        crossed = hist_now > 0 and hist_now > hist_prev and (
+            (float(macd.iloc[-2]) <= float(sig_s.iloc[-2]) and float(macd.iloc[-1]) > float(sig_s.iloc[-1]))
+            or (float(macd.iloc[-3]) <= float(sig_s.iloc[-3]) and float(macd.iloc[-2]) > float(sig_s.iloc[-2]))
+        )
+        rsi_val = float(compute_rsi(df15, 14).iloc[-1])
+        if aligned and crossed and rvol >= 1.05 and 45.0 <= rsi_val <= 65.0:
+            return "BUY", f"MACD_GOLDEN_CROSS_RSI_{rsi_val:.1f}", atr_val, rvol
+        return "HOLD", "", atr_val, rvol
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=3, order_ratio=0.30, db_path=db_path)
+
+
+def run_bot_08_ma20_pullback(stop_event, bot_id: str = "bot_08", db_path: Optional[str] = None) -> None:
+    """bot_08 전용: 일봉/4시간봉 정배열 상승추세 20선 눌림목 지지 매수 및 직전 고점 익절."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
+        dfd = get_cached_ohlcv(tk, interval="day", count=65)
+        df4 = get_cached_ohlcv(tk, interval="minute240", count=65)
+        if dfd is None or len(dfd) < 60 or df4 is None or len(df4) < 60:
+            return "HOLD", "", 0.0, 1.0
+        atr_val = float(compute_atr(df4, 14).iloc[-1])
+        vm4 = float(df4["volume"].iloc[-22:-2].mean())
+        rvol4 = float(df4["volume"].iloc[-2]) / vm4 if vm4 > 0 else 1.0
+        high20 = float(dfd["high"].iloc[-21:-1].max())
+        target_high = high20 * 0.995
+        if pos is not None:
+            avg_b = float(pos.get("avg_buy_price") or price)
+            pnl_pct = ((price - avg_b) / avg_b * 100.0) if avg_b > 0 else 0.0
+            if target_high > 0 and price >= target_high and pnl_pct >= 1.2:
+                return "SELL", "MA20_PULLBACK_RECENT_HIGH_TP", atr_val, rvol4
+            return "HOLD", "", atr_val, rvol4
+        d_ma20 = float(dfd["close"].rolling(20).mean().iloc[-1])
+        d_ma60 = float(dfd["close"].rolling(60).mean().iloc[-1])
+        h4_ma5 = float(df4["close"].rolling(5).mean().iloc[-1])
+        h4_ma20 = float(df4["close"].rolling(20).mean().iloc[-1])
+        h4_ma60 = float(df4["close"].rolling(60).mean().iloc[-1])
+        trend_ok = (d_ma20 > d_ma60 or (h4_ma5 > h4_ma20 > h4_ma60)) and h4_ma20 >= h4_ma60 * 0.985
+        gap_d = ((price - d_ma20) / d_ma20 * 100.0) if d_ma20 > 0 else 999.0
+        gap_4 = ((price - h4_ma20) / h4_ma20 * 100.0) if h4_ma20 > 0 else 999.0
+        near_sup = (-1.5 <= gap_d <= 2.5) or (-1.5 <= gap_4 <= 2.5)
+        upside_ok = target_high <= 0 or (price < target_high and ((target_high - price) / price * 100.0) >= 1.2)
+        if trend_ok and near_sup and rvol4 < 1.25 and upside_ok:
+            return "BUY", "MA20_UPTREND_PULLBACK", atr_val, rvol4
+        return "HOLD", "", atr_val, rvol4
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=3, order_ratio=0.30, interval_sec=15, db_path=db_path)
+
+
+def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optional[str] = None) -> None:
+    """bot_09 전용: 15분 마감봉 거래량 1.5배 폭발 양봉 스캘핑 + 고점 대비 -1.5% 트레일링."""
+    def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
+        df15 = get_cached_ohlcv(tk, interval="minute15", count=35)
+        if df15 is None or len(df15) < 25:
+            return "HOLD", "", 0.0, 1.0
+        atr_val = float(compute_atr(df15, 14).iloc[-1])
+        vm = float(df15["volume"].iloc[-22:-2].mean())
+        closed_rvol = float(df15["volume"].iloc[-2]) / vm if vm > 0 else 0.0
+        if pos is not None:
+            avg_b = float(pos.get("avg_buy_price") or price)
+            peak = max(float(pos.get("highest_price") or price), price)
+            if peak > avg_b and price <= peak * 0.985:
+                return "SELL", "VOLUME_SPIKE_TRAILING_1.5PCT", atr_val, closed_rvol
+            return "HOLD", "", atr_val, closed_rvol
+        closed_c = float(df15["close"].iloc[-2])
+        closed_o = float(df15["open"].iloc[-2])
+        if closed_rvol >= 1.5 and closed_c > closed_o and closed_c <= price <= closed_c * 1.015:
+            ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
+            ok_w, _ = check_upper_wick_and_overextension(df15.iloc[:-1], price, ma20=ma20)
+            if ok_w:
+                return "BUY", f"VOLUME_SPIKE_{closed_rvol:.1f}X", atr_val, closed_rvol
+        return "HOLD", "", atr_val, closed_rvol
+
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=3, order_ratio=0.30, db_path=db_path)
+
+
+# [Antigravity-Doc] BOT_RUNNERS: 표준 10대 봇(bot_01~bot_10) 각각에 고유 전략 실행 함수를 1:1 매핑하는 통합 레지스트리
 BOT_RUNNERS: Dict[str, Any] = {
-    "bot_01": run_bot_vb,
-    "bot_02": run_bot_vb,
-    "bot_03": run_bot_momentum,
-    "bot_04": run_bot_momentum,
-    "bot_05": run_bot_bb,
-    "bot_06": run_bot_bb,
-    "bot_07": run_bot_momentum,
-    "bot_08": run_bot_bb,
-    "bot_09": run_bot_momentum,
+    "bot_01": run_bot_01_vb,
+    "bot_02": run_bot_02_supertrend,
+    "bot_03": run_bot_03_dual_momentum,
+    "bot_04": run_bot_04_bb_squeeze,
+    "bot_05": run_bot_05_bb_reversal,
+    "bot_06": run_bot_06_grid_dca,
+    "bot_07": run_bot_07_macd_rsi,
+    "bot_08": run_bot_08_ma20_pullback,
+    "bot_09": run_bot_09_volume_spike,
     "bot_10": run_bot_jack_kellogg,
     # 하위 호환 별칭
     "bot_vb": run_bot_vb,
