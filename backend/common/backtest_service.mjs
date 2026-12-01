@@ -27,6 +27,7 @@ import {
   PAPER_MIN_ORDER_KRW,
   DEFAULT_PAPER_CAPITAL,
   nowKSTString,
+  tradingDateKST,
   computeLinearRegressionChannel,
   buildIndicators,
   evaluateSmartExit,
@@ -205,6 +206,7 @@ export async function fetchAndCacheHistoricalCandles(
   await ensureBacktestTables(db);
   const normMarket = String(market || "KRW-BTC").trim().toUpperCase();
   const normUnit = String(unit || "15").trim();
+  const targetCount = Math.min(9000, Math.max(60, Math.floor(Number(count || 180))));
 
   if (Array.isArray(customCandles) && customCandles.length > 0) {
     const normalized = customCandles.map(normalizeCandleRow).sort((a, b) =>
@@ -222,9 +224,9 @@ export async function fetchAndCacheHistoricalCandles(
        ORDER BY candle_time_kst DESC
        LIMIT ?`
     )
-    .all(normMarket, normUnit, Math.max(60, Number(count || 180)));
+    .all(normMarket, normUnit, targetCount);
 
-  if (cachedRows && cachedRows.length >= Math.min(Number(count || 180), 80)) {
+  if (cachedRows && cachedRows.length >= targetCount) {
     return cachedRows
       .slice()
       .reverse()
@@ -242,29 +244,82 @@ export async function fetchAndCacheHistoricalCandles(
 
   if (!skipNetwork && process.env.AUTOCOIN_LIBRARY_MODE !== "1") {
     try {
-      const waitMs = Math.max(0, 125 - (Date.now() - lastCandleFetchMs));
-      if (waitMs > 0) await sleepMs(waitMs);
-      lastCandleFetchMs = Date.now();
+      const collectedMap = new Map();
+      let cursorToIso = null;
+      const maxPages = Math.min(45, Math.ceil(targetCount / 200) + 1);
 
-      const reqCount = Math.min(200, Math.max(60, Number(count || 180)));
-      const url =
-        normUnit === "day"
-          ? `https://api.upbit.com/v1/candles/days?market=${encodeURIComponent(normMarket)}&count=${reqCount}`
-          : `https://api.upbit.com/v1/candles/minutes/${encodeURIComponent(normUnit)}?market=${encodeURIComponent(normMarket)}&count=${reqCount}`;
+      for (let page = 0; page < maxPages && collectedMap.size < targetCount; page++) {
+        const waitMs = Math.max(0, 125 - (Date.now() - lastCandleFetchMs));
+        if (waitMs > 0) await sleepMs(waitMs);
+        lastCandleFetchMs = Date.now();
 
-      const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
-      if (resp.ok) {
+        const remaining = targetCount - collectedMap.size;
+        const reqCount = Math.min(200, Math.max(1, remaining));
+        const toParam = cursorToIso ? `&to=${encodeURIComponent(cursorToIso)}` : "";
+        const url =
+          normUnit === "day"
+            ? `https://api.upbit.com/v1/candles/days?market=${encodeURIComponent(normMarket)}&count=${reqCount}${toParam}`
+            : `https://api.upbit.com/v1/candles/minutes/${encodeURIComponent(normUnit)}?market=${encodeURIComponent(normMarket)}&count=${reqCount}${toParam}`;
+
+        const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
+        if (!resp.ok) break;
         const json = await resp.json();
-        if (Array.isArray(json) && json.length > 0) {
-          const ordered = json.slice().reverse().map(normalizeCandleRow);
-          await cacheHistoricalCandles(db, normMarket, normUnit, ordered);
-          return ordered;
+        if (!Array.isArray(json) || json.length === 0) break;
+
+        let oldestKst = null;
+        let added = 0;
+        for (const raw of json) {
+          const norm = normalizeCandleRow(raw);
+          if (!norm.candle_date_time_kst || !(norm.trade_price > 0)) continue;
+          if (!collectedMap.has(norm.candle_date_time_kst)) {
+            collectedMap.set(norm.candle_date_time_kst, norm);
+            added++;
+          }
+          if (!oldestKst || norm.candle_date_time_kst < oldestKst) {
+            oldestKst = norm.candle_date_time_kst;
+          }
         }
+        if (added === 0 || json.length < reqCount || !oldestKst) break;
+        const oldestMs = parseTsMs(oldestKst);
+        if (!(oldestMs > 0)) break;
+        cursorToIso = new Date(oldestMs - 1000).toISOString();
+      }
+
+      if (collectedMap.size > 0) {
+        const ordered = Array.from(collectedMap.values()).sort((a, b) =>
+          a.candle_date_time_kst.localeCompare(b.candle_date_time_kst)
+        );
+        await cacheHistoricalCandles(db, normMarket, normUnit, ordered);
+        const mergedRows = await db
+          .prepare(
+            `SELECT candle_time_kst, open, high, low, close, volume
+             FROM historical_candles
+             WHERE market = ? AND unit = ?
+             ORDER BY candle_time_kst DESC
+             LIMIT ?`
+          )
+          .all(normMarket, normUnit, targetCount);
+        if (mergedRows && mergedRows.length > ordered.length) {
+          return mergedRows
+            .slice()
+            .reverse()
+            .map((r) =>
+              normalizeCandleRow({
+                candle_date_time_kst: r.candle_time_kst,
+                opening_price: r.open,
+                high_price: r.high,
+                low_price: r.low,
+                trade_price: r.close,
+                candle_acc_trade_volume: r.volume,
+              })
+            );
+        }
+        return ordered.slice(-targetCount);
       }
     } catch {}
   }
 
-  if (cachedRows && cachedRows.length > 0) {
+  if (cachedRows && cachedRows.length >= Math.min(targetCount, 60)) {
     return cachedRows
       .slice()
       .reverse()
@@ -281,19 +336,20 @@ export async function fetchAndCacheHistoricalCandles(
   }
 
   // [Antigravity-Doc] 오프라인/네트워크 차단/단위테스트 환경에서도 백테스트가 재현 가능하도록 결정론적 합성 캔들 시퀀스 생성
-  // 오프라인/테스트 폴백: 결정론적 합성 캔들 시퀀스 생성
+  // 오프라인/테스트 폴백: 요청된 targetCount 전체 길이만큼 결정론적 합성 캔들 생성
   const synth = [];
-  const total = Math.max(80, Number(count || 120));
-  const baseMs = Date.parse("2026-11-01T00:00:00Z");
+  const total = targetCount;
   const stepMs = normUnit === "day" ? 86400000 : Number(normUnit || 15) * 60000;
+  const endMs = Date.parse("2026-11-30T00:00:00Z");
+  const baseMs = endMs - total * stepMs;
   for (let i = 0; i < total; i++) {
-    const wave = Math.sin(i / 5) * 35 + (i * 1.2);
-    const close = Number((1000 + wave).toFixed(2));
-    const open = Number((close - Math.cos(i / 4) * 4).toFixed(2));
+    const wave = Math.sin(i / 5) * 35 + Math.cos(i / 17) * 20 + i * 0.15;
+    const close = Number(Math.max(100, 1000 + wave).toFixed(2));
+    const open = Number(Math.max(100, close - Math.cos(i / 4) * 4).toFixed(2));
     const high = Number((Math.max(open, close) + 3).toFixed(2));
-    const low = Number((Math.min(open, close) - 3).toFixed(2));
+    const low = Number(Math.max(50, Math.min(open, close) - 3).toFixed(2));
     const vol = 1000 + (i % 7 === 0 ? 1800 : 200);
-    const ts = new Date(baseMs + i * stepMs).toISOString().replace("T", " ").slice(0, 19);
+    const ts = new Date(baseMs + i * stepMs + 9 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
     synth.push(
       normalizeCandleRow({
         candle_date_time_kst: ts,
@@ -349,6 +405,89 @@ function aggregateHigherTimeframeCandles(baseCandles = [], groupSize = 4) {
 }
 
 /**
+ * [Antigravity-Doc] 하위 타임프레임 캔들을 업비트 표준 일봉 경계(09:00 KST, `tradingDateKST`) 기준으로 일봉 집계
+ * - 과거 0..t 슬라이스만 입력받아 미래 일봉 고가/저가 유출(Look-Ahead Bias)을 원천 차단한다.
+ */
+function aggregateDailyCandlesKST(baseCandles = []) {
+  if (!Array.isArray(baseCandles) || baseCandles.length === 0) return [];
+  const byDay = new Map();
+  for (const c of baseCandles) {
+    const tDate = tradingDateKST(c.candle_date_time_kst);
+    if (!tDate) continue;
+    const price = Number(c.trade_price || 0);
+    const open = Number(c.opening_price ?? price);
+    const high = Number(c.high_price ?? price);
+    const low = Number(c.low_price ?? price);
+    const vol = Number(c.candle_acc_trade_volume || 0);
+    const amt = Number(c.candle_acc_trade_price ?? price * vol);
+    const existing = byDay.get(tDate);
+    if (!existing) {
+      byDay.set(tDate, {
+        candle_date_time_kst: `${tDate} 09:00:00`,
+        opening_price: open,
+        high_price: high,
+        low_price: low,
+        trade_price: price,
+        candle_acc_trade_volume: vol,
+        candle_acc_trade_price: amt,
+      });
+    } else {
+      existing.high_price = Math.max(existing.high_price, high);
+      existing.low_price = Math.min(existing.low_price, low);
+      existing.trade_price = price;
+      existing.candle_acc_trade_volume += vol;
+      existing.candle_acc_trade_price += amt;
+    }
+  }
+  return Array.from(byDay.values());
+}
+
+/**
+ * [Antigravity-Doc] 외부 일봉(`dayCandles`)과 현재 봉까지의 분봉(`intradaySlice`)을 결합해 미래 참조 없는 일봉 슬라이스 생성
+ * - 직전 마감 거래일(`< curTradingDate`)까지는 `dayCandles`를 사용하고, 진행 중인 당일(`=== curTradingDate`) 일봉은
+ *   `intradaySlice`의 당일 09:00 KST 이후 캔들만으로 합성하여 당일 미래 고가/저가 누수를 완전히 방지한다.
+ */
+function buildCausalDailySlice(dayCandles, intradaySlice, barTime) {
+  const aggregatedIntradayDays = aggregateDailyCandlesKST(intradaySlice);
+  if (!Array.isArray(dayCandles) || dayCandles.length === 0) {
+    return aggregatedIntradayDays;
+  }
+  const curTradingDate = tradingDateKST(barTime);
+  const completedPastDays = dayCandles
+    .map(normalizeCandleRow)
+    .filter((d) => tradingDateKST(d.candle_date_time_kst) < curTradingDate);
+  const todayPartial = aggregatedIntradayDays.find(
+    (d) => tradingDateKST(d.candle_date_time_kst) === curTradingDate
+  );
+  if (todayPartial) {
+    return [...completedPastDays, todayPartial];
+  }
+  return completedPastDays;
+}
+
+/**
+ * [Antigravity-Doc] 백테스트 기간(일수)과 타임프레임 단위에 맞는 실제 필요 캔들 수 산출 (지표 워밍업 봉 포함)
+ */
+export function computeBacktestCandleCount(unit = "15", days = 14) {
+  const safeDays = Math.max(1, Math.min(90, Number(days || 14)));
+  const normUnit = String(unit || "15").trim().toLowerCase();
+  if (normUnit === "day" || normUnit === "1d") {
+    return Math.min(400, safeDays + 65);
+  }
+  const mins = Math.max(1, Number(normUnit) || 15);
+  const barsPerDay = Math.max(1, Math.round(1440 / mins));
+  const warmupBars = mins <= 15 ? 96 : mins <= 60 ? 80 : 65;
+  return Math.min(9000, Math.max(80, safeDays * barsPerDay + warmupBars));
+}
+
+function getBarsPerYear(unit = "15") {
+  const normUnit = String(unit || "15").trim().toLowerCase();
+  if (normUnit === "day" || normUnit === "1d") return 365;
+  const mins = Math.max(1, Number(normUnit) || 15);
+  return 365 * (1440 / mins);
+}
+
+/**
  * [Antigravity-Doc] KST 또는 ISO 날짜 문자열을 UTC Epoch 밀리초(ms)로 안전하게 파싱
  * - 타임존 표기(`Z` 또는 `+`)가 없으면 명시적으로 `+09:00`(KST)을 부여해 서버 로컬 타임존과 무관하게 일관된 결과를 보장한다.
  * @param {string} str - 날짜/시각 문자열
@@ -371,12 +510,13 @@ function parseTsMs(str) {
  * - [정량 지표 산출] 총수익률, CAGR, MDD, 승률, 손익비(Profit Factor), Sharpe/Sortino Ratio, 평균 보유시간 및
  *   UI 차트용 최대 100포인트 다운샘플링 자산곡선(`equity_curve`)을 반환한다.
  *
- * @param {object} options - botId, market, candles, dayCandles, initialCapital, slippageBps, feeRate, params, stopLossPct, takeProfitPct, warmupBars
+ * @param {object} options - botId, market, unit, candles, dayCandles, initialCapital, slippageBps, feeRate, params, stopLossPct, takeProfitPct, warmupBars
  * @returns {object} 백테스트 정량 성과 요약 + 자산곡선 + 완료 체결 목록
  */
 export function simulateBarByBarBacktest({
   botId = "bot_01",
   market = "KRW-BTC",
+  unit = "15",
   candles = [],
   dayCandles = null,
   initialCapital = DEFAULT_PAPER_CAPITAL,
@@ -386,8 +526,10 @@ export function simulateBarByBarBacktest({
   stopLossPct = null,
   takeProfitPct = null,
   warmupBars = 40,
+  enforceMtf = true,
 } = {}) {
   const normId = normalizeBotId(botId);
+  const normUnit = String(unit || "15").trim().toLowerCase();
   const botDef = ARENA_BOT_DEFS.find((d) => d.bot_id === normId) || ARENA_BOT_DEFS[0];
   const mergedParams = { ...(botDef.config || {}), ...(params || {}) };
   const slPct = Number(stopLossPct ?? botDef.stop_loss_pct ?? 2.5);
@@ -417,42 +559,62 @@ export function simulateBarByBarBacktest({
 
   for (let t = startIdx; t < n; t++) {
     // [Antigravity-Doc] Look-Ahead Bias 차단: 시점 t에서 0..t 슬라이스만 추출하고 상위 타임프레임(m60/m240/day)도 동일 과거 범위로만 합성
-    // Look-Ahead Bias 완전 차단: 오직 0 .. t 까지의 과거/현재 슬라이스만 전달
-    const m15Slice = ordered.slice(0, t + 1);
-    const curBar = m15Slice[m15Slice.length - 1];
+    const baseSlice = ordered.slice(0, t + 1);
+    const curBar = baseSlice[baseSlice.length - 1];
     const price = Number(curBar.trade_price);
     const barHigh = Number(curBar.high_price || price);
     const barTime = curBar.candle_date_time_kst;
 
-    const m60Slice = aggregateHigherTimeframeCandles(m15Slice, 4);
-    const m240Slice = aggregateHigherTimeframeCandles(m15Slice, 16);
-    const dSlice =
-      Array.isArray(dayCandles) && dayCandles.length > 0
-        ? dayCandles.filter((d) => String(d.candle_date_time_kst) <= barTime)
-        : aggregateHigherTimeframeCandles(m15Slice, 4);
+    let m15Slice = [];
+    let m60Slice = [];
+    let m240Slice = [];
+    let dSlice = [];
 
-    // 일부 일봉/60분봉 전용 봇(bot_01, bot_02, bot_03, bot_08)을 위해 슬라이스 길이가 부족할 때 m15Slice를 폴백 제공
-    const effectiveDay = dSlice.length >= 22 ? dSlice : m15Slice;
-    const effectiveM60 = m60Slice.length >= 30 ? m60Slice : m15Slice;
-    const effectiveM240 = m240Slice.length >= 20 ? m240Slice : m15Slice;
+    if (normUnit === "day" || normUnit === "1d") {
+      dSlice = baseSlice;
+    } else if (normUnit === "240") {
+      m240Slice = baseSlice;
+      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
+    } else if (normUnit === "60") {
+      m60Slice = baseSlice;
+      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 4);
+      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
+    } else if (normUnit === "30") {
+      m15Slice = baseSlice;
+      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 2);
+      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 8);
+      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
+    } else {
+      m15Slice = baseSlice;
+      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 4);
+      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 16);
+      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
+    }
 
     const mdSlice = {
       market,
       price,
+      referenceTime: barTime,
       ticker: {
         market,
         trade_price: price,
         acc_trade_price_24h: 50000000000,
       },
       candles: {
-        day: effectiveDay,
-        m240: effectiveM240,
-        m60: effectiveM60,
+        day: dSlice,
+        m240: m240Slice,
+        m60: m60Slice,
         m15: m15Slice,
       },
     };
-    const indSlice = buildIndicators(mdSlice);
+    const indSlice = buildIndicators(mdSlice, { referenceTime: barTime });
     mdSlice.indicators = indSlice;
+
+    const momPctVal = indSlice.day?.momentum7dPct;
+    const momentumRankMap =
+      momPctVal !== null && momPctVal !== undefined && Number.isFinite(Number(momPctVal))
+        ? { [market]: { rank: 1, momPct: Number(momPctVal) } }
+        : {};
 
     let soldThisBar = false;
 
@@ -492,6 +654,7 @@ export function simulateBarByBarBacktest({
             peakPrice: perPosPeak.get(p.id) || price,
             isLive: false,
             stopLossPct: slPct,
+            referenceTime: barTime,
           });
           if (smart && smart.signal === "SELL") {
             toSell.push(p);
@@ -504,9 +667,11 @@ export function simulateBarByBarBacktest({
         const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
           params: mergedParams,
           peakPrice: groupPeak,
+          market,
           isLive: false,
-          enforceMtf: false,
-          momentumRank: { rank: 1, momPct: indSlice.day?.momentum7dPct ?? 3.5 },
+          enforceMtf,
+          referenceTime: barTime,
+          momentumRank: momentumRankMap,
         });
         if (sig.signal === "SELL") {
           const targetSet = sig.sellPositionIds ? new Set(sig.sellPositionIds) : null;
@@ -571,9 +736,11 @@ export function simulateBarByBarBacktest({
         const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
           params: mergedParams,
           peakPrice: groupPeak,
+          market,
           isLive: false,
-          enforceMtf: false,
-          momentumRank: { rank: 1, momPct: indSlice.day?.momentum7dPct ?? 3.5 },
+          enforceMtf,
+          referenceTime: barTime,
+          momentumRank: momentumRankMap,
         });
         if (sig.signal === "BUY") {
           const ratio = Number(sig.order_ratio || mergedParams.order_ratio || 0.3);
@@ -663,7 +830,7 @@ export function simulateBarByBarBacktest({
     const downsideVar =
       barReturns.reduce((a, b) => a + (b < 0 ? b * b : 0), 0) / barReturns.length;
     const downsideStd = Math.sqrt(downsideVar);
-    const annFactor = Math.sqrt(365 * 24);
+    const annFactor = Math.sqrt(getBarsPerYear(normUnit));
     if (std > 1e-9) {
       sharpeRatio = Number(Math.max(-10, Math.min(10, (mean / std) * annFactor)).toFixed(2));
     }
@@ -727,11 +894,14 @@ export async function runHistoricalBacktest(db, options = {}) {
   const rawTf = String(options.unit || options.timeframe || "15").trim().toLowerCase();
   const unit = rawTf === "1d" || rawTf === "day" ? "day" : rawTf.replace(/m$/, "") || "15";
   const days = Math.max(1, Math.min(90, Number(options.days || 14)));
-  const count = Math.min(500, Math.max(80, Number(options.candle_count || days * 24)));
+  const count = options.candle_count
+    ? Math.min(9000, Math.max(80, Number(options.candle_count)))
+    : computeBacktestCandleCount(unit, days);
   const slippageBps = Number(options.slippage_bps ?? options.slippageBps ?? 5);
   const feeRate = Number(options.fee_rate ?? options.feeRate ?? PAPER_FEE_RATE);
   const initialCapital = Number(options.initial_capital ?? options.initialCapital ?? DEFAULT_PAPER_CAPITAL);
   const injectedCandles = options.customCandles || options.candlesOverride || null;
+  const injectedDayCandles = options.dayCandles || options.dayCandlesOverride || null;
   const doWalkForward =
     options.walkForward !== undefined
       ? Boolean(options.walkForward)
@@ -745,10 +915,22 @@ export async function runHistoricalBacktest(db, options = {}) {
     skipNetwork: Boolean(options.skipNetwork || injectedCandles),
   });
 
+  let dayCandles = injectedDayCandles;
+  if (!dayCandles && unit !== "day" && !injectedCandles) {
+    dayCandles = await fetchAndCacheHistoricalCandles(db, {
+      market,
+      unit: "day",
+      count: Math.min(400, days + 70),
+      skipNetwork: Boolean(options.skipNetwork),
+    });
+  }
+
   const mainResult = simulateBarByBarBacktest({
     botId: normId,
     market,
+    unit,
     candles,
+    dayCandles,
     initialCapital,
     slippageBps,
     feeRate,
@@ -795,7 +977,9 @@ export async function runHistoricalBacktest(db, options = {}) {
       const isRes = simulateBarByBarBacktest({
         botId: normId,
         market,
+        unit,
         candles: inSampleCandles,
+        dayCandles,
         initialCapital,
         slippageBps,
         feeRate,
@@ -812,7 +996,9 @@ export async function runHistoricalBacktest(db, options = {}) {
     const oosRes = simulateBarByBarBacktest({
       botId: normId,
       market,
+      unit,
       candles: outSampleCandles,
+      dayCandles,
       initialCapital,
       slippageBps,
       feeRate,

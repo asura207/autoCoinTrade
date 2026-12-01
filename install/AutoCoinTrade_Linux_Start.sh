@@ -61,20 +61,12 @@ echo ""
 echo "[3/4] Docker 이미지 빌드 및 DB 포함 전체 서비스 기동 중..."
 "${COMPOSE_CMD[@]}" up -d --build
 
-# 4. 헬스체크 대기
+# 4. 헬스체크 대기 (백엔드는 Docker 내부망 전용 격리되어 프론트엔드 프록시를 통해 응답 확인)
 echo ""
 echo "[4/4] 서비스 정상 기동 확인 중..."
 for i in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/api/version" >/dev/null 2>&1; then
-        echo "  [OK] 백엔드 API (http://localhost:${BACKEND_PORT}) 정상 응답"
-        break
-    fi
-    sleep 1
-done
-
-for i in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}/" >/dev/null 2>&1; then
-        echo "  [OK] 웹 대시보드 (http://localhost:${FRONTEND_PORT}) 정상 응답"
+    if curl -fsS "http://127.0.0.1:${FRONTEND_PORT}/api/version" >/dev/null 2>&1; then
+        echo "  [OK] 웹 대시보드 및 내부 백엔드 API 프록시 (http://localhost:${FRONTEND_PORT}) 정상 응답"
         break
     fi
     sleep 1
@@ -86,9 +78,8 @@ echo ""
 echo "=============================================================="
 echo "🚀 AutoCoinTrade (Docker + PostgreSQL 16 + SQLite WAL) 기동 완료!"
 echo "=============================================================="
-echo "- 웹 대시보드   : http://localhost:${FRONTEND_PORT}"
-echo "- 백엔드 API    : http://localhost:${BACKEND_PORT}"
-echo "- PostgreSQL 16 : localhost:${PGPORT} (DB: ${PGDATABASE:-coin_trader})"
+echo "- 웹 대시보드   : http://localhost:${FRONTEND_PORT} (호스트 로컬 바인딩)"
+echo "- 백엔드/DB 보안: Docker 내부 네트워크 전용 격리 (외부 포트 미노출)"
 if [ ! -f "$INSTALL_DIR/config/runtime.env" ]; then
     echo "- 최초 실행 안내 : 브라우저에서 http://localhost:${FRONTEND_PORT} 접속 시"
     echo "                   [5단계 초기 환경 설정 마법사]가 자동으로 시작됩니다."

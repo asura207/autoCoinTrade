@@ -1449,7 +1449,7 @@ export async function initializeDatabase() {
       rotation_day_of_week INTEGER DEFAULT 1,
       rotation_hour_kst INTEGER DEFAULT 9,
       allocation_mode TEXT DEFAULT 'EQUAL_BY_EQUITY_TIER',
-      min_weekly_trades INTEGER DEFAULT 2,
+      min_weekly_trades INTEGER DEFAULT 5,
       capital_tier_1_max DOUBLE PRECISION DEFAULT 400000,
       capital_tier_2_max DOUBLE PRECISION DEFAULT 700000,
       max_deploy_ratio DOUBLE PRECISION DEFAULT 0.90,
@@ -3047,14 +3047,19 @@ function entryCodeVersionTag(entryCode) {
  * @returns {Promise<string>}
  */
 async function getEffectiveEntryCode() {
-  const defaultEntry = String(process.env.GATE_CODE || process.env.ENTRY_CODE || "stock").trim() || "stock";
   try {
     const eCode = await getSetting("entry_code", "");
     if (eCode && String(eCode).trim()) return String(eCode).trim();
     const gCode = await getSetting("gate_code", "");
     if (gCode && String(gCode).trim()) return String(gCode).trim();
   } catch {}
-  return defaultEntry;
+  const explicitEnv = String(process.env.GATE_CODE || process.env.ENTRY_CODE || "").trim();
+  if (explicitEnv) return explicitEnv;
+  // 프로덕션(Docker 등) 배포 시 하드코딩 기본값('stock') 허용 금지 — 반드시 설치 마법사나 환경변수로 설정해야 함
+  if (String(process.env.NODE_ENV || "").trim().toLowerCase() === "production") {
+    return "";
+  }
+  return "stock";
 }
 
 /**
@@ -7056,7 +7061,7 @@ async function getAutoRotationConfig(db) {
            id, is_enabled, rotation_day_of_week, rotation_hour_kst,
            allocation_mode, min_weekly_trades, capital_tier_1_max, capital_tier_2_max, max_deploy_ratio,
            last_rotated_at, next_rotation_at, updated_at
-         ) VALUES (1, 1, 1, 9, 'EQUAL_BY_EQUITY_TIER', 2, 400000, 700000, 0.90, NULL, ?, ?)
+         ) VALUES (1, 1, 1, 9, 'EQUAL_BY_EQUITY_TIER', 5, 400000, 700000, 0.90, NULL, ?, ?)
          ON CONFLICT (id) DO NOTHING`
       )
       .run(nextStr, nowStr);
@@ -7080,7 +7085,7 @@ async function getAutoRotationConfig(db) {
     rotation_day_of_week: dayOfWeek,
     rotation_hour_kst: hourKst,
     allocation_mode: allocMode,
-    min_weekly_trades: Math.max(0, Number(row?.min_weekly_trades ?? 2)),
+    min_weekly_trades: Math.max(0, Number(row?.min_weekly_trades ?? 5)),
     capital_tier_1_max: tier1Max,
     capital_tier_2_max: tier2Max,
     max_deploy_ratio: maxDeployRatio,
@@ -8032,6 +8037,12 @@ const server = http.createServer(async (req, res) => {
 
       const body = await readJsonBody(req);
       const expected = await getEffectiveEntryCode();
+      if (!expected) {
+        return sendJson(res, 401, {
+          authenticated: false,
+          message: "초기 보안 입장 코드가 아직 설정되지 않았습니다. 초기 환경 설정 마법사에서 입장 코드를 설정해주세요.",
+        });
+      }
       const rawInputCode = String(body.code || "").trim();
       // 기본 입장 코드('stock') 사용 중일 때만 한글 두벌식 오타('ㄴ새차') 편의 변환 지원 (사용자 지정 코드 설정 시 백도어 차단)
       const normalizedInputCode =
@@ -12797,9 +12808,22 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
       if (avgBuy <= 0) continue;
 
       const peakKey = `live-${pos.id}`;
-      const prevPeak = Number(liveBotPeakMap.get(peakKey) || pos.highest_price || avgBuy);
+      const dbPeak = Number(pos.highest_price || 0);
+      const prevPeak = Math.max(Number(liveBotPeakMap.get(peakKey) || 0), dbPeak, avgBuy);
       const curPeak = Math.max(prevPeak, price);
       liveBotPeakMap.set(peakKey, curPeak);
+      if (curPeak > dbPeak) {
+        try {
+          await db
+            .prepare(
+              "UPDATE bot_positions SET highest_price = ? WHERE id = ? AND status = 'OPEN' AND COALESCE(highest_price, 0) < ?"
+            )
+            .run(curPeak, pos.id, curPeak);
+          pos.highest_price = curPeak;
+        } catch (hpErr) {
+          console.warn(`[TickExit][${market}] highest_price 갱신 경고:`, hpErr?.message || hpErr);
+        }
+      }
 
       const pnlPct = ((price - avgBuy) / avgBuy) * 100.0;
       const stopLossPct = -Math.abs(Number(pos.stop_loss_pct || 2.5));
@@ -13026,10 +13050,24 @@ export async function runLiveTradingBotsCycle(options = {}) {
         const avgBuy = Number(pos.avg_buy_price);
         const pnlPct = avgBuy > 0 ? ((curPrice - avgBuy) / avgBuy) * 100.0 : 0;
 
-        // 트레일링 스탑용 고점 갱신
+        // 트레일링 스탑 및 본절 스탑용 고점 갱신 (메모리 + DB highest_price 영속화로 재기동 후에도 고점 보존)
         const peakKey = `live-${pos.id}`;
-        const curPeak = Math.max(Number(liveBotPeakMap.get(peakKey) || avgBuy), curPrice);
+        const dbPeak = Number(pos.highest_price || 0);
+        const prevPeak = Math.max(Number(liveBotPeakMap.get(peakKey) || 0), dbPeak, avgBuy);
+        const curPeak = Math.max(prevPeak, curPrice);
         liveBotPeakMap.set(peakKey, curPeak);
+        if (curPeak > dbPeak) {
+          try {
+            await db
+              .prepare(
+                "UPDATE bot_positions SET highest_price = ? WHERE id = ? AND status = 'OPEN' AND COALESCE(highest_price, 0) < ?"
+              )
+              .run(curPeak, pos.id, curPeak);
+            pos.highest_price = curPeak;
+          } catch (hpErr) {
+            console.warn(`[LiveCycle][${bot.bot_id}] highest_price 갱신 경고:`, hpErr?.message || hpErr);
+          }
+        }
 
         const md = mdMap.get(mkt);
 
@@ -13421,7 +13459,26 @@ async function runAlwaysOnPaperArenaCycle() {
  * [Antigravity-Doc] 서버 기동 시 DB의 OPEN 실전 포지션(`bot_positions`)을 업비트 `/v1/order?uuid=...`로 재조회하여
  * 실제 체결 수량·평균 체결가·수수료를 정확히 동기화하고 봇별 배분을 재정렬한다.
  */
+async function hydrateLivePeakMapFromDb() {
+  try {
+    const db = getDb();
+    if (!db) return;
+    const rows = await db
+      .prepare("SELECT id, highest_price, avg_buy_price FROM bot_positions WHERE status = 'OPEN'")
+      .all();
+    for (const r of rows) {
+      const peak = Math.max(Number(r.highest_price || 0), Number(r.avg_buy_price || 0));
+      if (r.id && peak > 0) {
+        liveBotPeakMap.set(`live-${r.id}`, peak);
+      }
+    }
+  } catch (err) {
+    console.warn("[Startup] hydrateLivePeakMapFromDb warning:", err?.message || err);
+  }
+}
+
 async function reconcileOpenPositionsWithUpbit() {
+  await hydrateLivePeakMapFromDb();
   if (!isLiveMode()) {
     return;
   }

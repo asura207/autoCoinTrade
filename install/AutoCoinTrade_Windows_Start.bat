@@ -55,7 +55,7 @@ if not exist "%INSTALL_DIR%config\upbit_config.json" (
 set "FRONTEND_PORT=9000"
 set "BACKEND_PORT=8001"
 set "PGPORT=5432"
-set "GATE_CODE=stock"
+set "GATE_CODE="
 if exist "%INSTALL_DIR%.env" (
     for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%INSTALL_DIR%.env") do (
         if /I "%%~A"=="FRONTEND_PORT" set "FRONTEND_PORT=%%~B"
@@ -85,9 +85,8 @@ echo.
 echo ==============================================================
 echo 🚀 AutoCoinTrade (Docker + PostgreSQL 16 + SQLite WAL) 기동 완료!
 echo ==============================================================
-echo - 웹 대시보드   : http://localhost:!FRONTEND_PORT!
-echo - 백엔드 API    : http://localhost:!BACKEND_PORT!
-echo - PostgreSQL 16 : localhost:!PGPORT!
+echo - 웹 대시보드   : http://localhost:!FRONTEND_PORT! (호스트 로컬 바인딩)
+echo - 백엔드/DB 보안: Docker 내부 네트워크 전용 격리 (외부 포트 미노출)
 if not exist "%INSTALL_DIR%config\runtime.env" (
     echo - 최초 실행 안내 : 브라우저에서 [5단계 초기 환경 설정 마법사]를 순서대로 완료해주세요!
 )

@@ -6,7 +6,7 @@ services:
     container_name: autocoin-backend
     restart: unless-stopped
     ports:
-      - "${BACKEND_PORT:-8001}:8001"
+      - "127.0.0.1:${BACKEND_PORT:-8001}:8001"
     environment:
       TZ: Asia/Seoul
       NODE_ENV: production
@@ -65,8 +65,8 @@ services:
       POSTGRES_DB: ${PGDATABASE:-coin_trader}
       POSTGRES_USER: ${PGUSER:-coin_trader}
       POSTGRES_PASSWORD: ${PGPASSWORD:-change_me_in_env}
-    ports:
-      - "${PGPORT:-5432}:5432"
+    expose:
+      - "5432"
     volumes:
       - autocoin_pgdata:/var/lib/postgresql/data
     healthcheck:

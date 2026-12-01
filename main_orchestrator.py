@@ -50,26 +50,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("supervisor")
 
-# [Antigravity-Doc] BOT_CONFIGS: 봇 ID(표준 bot_01~bot_10, AI 필터 bot_llm_filter, 레거시 별칭)와 실행 함수 매핑 레지스트리
-# 10대 알고리즘 및 AI 필터 워커 프로세스 레지스트리
+# [Antigravity-Doc] BOT_CONFIGS: bots.py의 BOT_RUNNERS 단일 레지스트리를 상속하여 Node/Python 간 봇 매핑 불일치를 방지하고 AI 필터 워커를 결합
+# 10대 알고리즘 및 AI 필터 워커 프로세스 레지스트리 (단일 원천 BOT_RUNNERS 참조)
 BOT_CONFIGS = {
-    "bot_01": run_bot_vb,
-    "bot_02": run_bot_vb,
-    "bot_03": run_bot_momentum,
-    "bot_04": run_bot_momentum,
-    "bot_05": run_bot_bb,
-    "bot_06": run_bot_bb,
-    "bot_07": run_bot_momentum,
-    "bot_08": run_bot_vb,
-    "bot_09": run_bot_momentum,
-    "bot_10": run_bot_jack_kellogg,
+    **BOT_RUNNERS,
     "bot_llm_filter": run_llm_sentiment_worker,
-    # 하위 호환 별칭
-    "bot_vb": run_bot_vb,
-    "bot_momentum": run_bot_momentum,
-    "bot_bb": run_bot_bb,
-    "bot_kellogg": run_bot_jack_kellogg,
-    "bot_jack_kellogg": run_bot_jack_kellogg,
 }
 
 
