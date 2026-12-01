@@ -69,11 +69,12 @@ export class UpbitWsHub extends EventEmitter {
     this.lastLatencyMs = 0;
     this.lastError = "";
 
-    // [Antigravity-Doc] 기본 구독 대상 KRW 마켓 10종 (대문자 정규화 및 KRW- 접두사 필터링)
+    // [Antigravity-Doc] 기본 구독 대상 KRW 마켓 14종 (대문자 정규화 및 KRW- 접두사 필터링)
     this.subscribedMarkets = new Set(
       (options.initialMarkets || [
         "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
         "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+        "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
       ])
         .map((m) => String(m || "").trim().toUpperCase())
         .filter((m) => m.startsWith("KRW-"))

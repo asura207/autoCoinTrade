@@ -43,11 +43,12 @@ services:
       NODE_ENV: production
       BACKEND_HOST: 0.0.0.0
       BACKEND_PORT: 8001
+      SETUP_COMPLETED: ${SETUP_COMPLETED:-false}
       LIVE_EXECUTOR_OWNER: ${LIVE_EXECUTOR_OWNER:-node}
       DRY_RUN: ${DRY_RUN:-True}
       INITIAL_TOTAL_CAPITAL: ${INITIAL_TOTAL_CAPITAL:-1000000}
-      GATE_CODE: ${GATE_CODE:-stock}
-      ENTRY_CODE: ${ENTRY_CODE:-stock}
+      GATE_CODE: ${GATE_CODE:-}
+      ENTRY_CODE: ${ENTRY_CODE:-}
       DB_MODE: ${DB_MODE:-postgres_hybrid}
       PG_SYNC_ENABLED: ${PG_SYNC_ENABLED:-true}
       DB_PATH: data/auto_coin_trade.db
@@ -72,7 +73,7 @@ services:
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       AUTOCOIN_MASTER_KEY: ${AUTOCOIN_MASTER_KEY:-}
       SESSION_SECRET: ${SESSION_SECRET:-}
-      USE_LOCAL_OLLAMA_NEWS: ${USE_LOCAL_OLLAMA_NEWS:-true}
+      USE_LOCAL_OLLAMA_NEWS: ${USE_LOCAL_OLLAMA_NEWS:-false}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_NEWS_MODEL: ${OLLAMA_NEWS_MODEL:-qwen3-news}
       OLLAMA_TIMEOUT_MS: ${OLLAMA_TIMEOUT_MS:-180000}
@@ -81,9 +82,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/app/data
-      - ./config:/app/config
-      - ./logs:/app/logs
+      - ./data:/app/data:z
+      - ./config:/app/config:z
+      - ./logs:/app/logs:z
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/api/version"]
       interval: 15s
@@ -109,7 +110,7 @@ services:
       BACKEND_URL: http://autocoin-backend:8001
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-7}
     volumes:
-      - ./logs:/app/logs
+      - ./logs:/app/logs:z
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/"]
       interval: 20s
@@ -155,9 +156,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/app/data
-      - ./config:/app/config
-      - ./logs:/app/logs
+      - ./data:/app/data:z
+      - ./config:/app/config:z
+      - ./logs:/app/logs:z
 
 volumes:
   autocoin_pgdata:

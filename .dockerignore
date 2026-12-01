@@ -13,6 +13,7 @@ logs
 .env.*
 !.env.example
 config/upbit_config.json
+config/runtime.env
 data/*.db
 data/*.db-wal
 data/*.db-shm

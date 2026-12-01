@@ -15,6 +15,7 @@ FROM node:22-bookworm-slim AS runtime
 
 ENV NODE_ENV=production \
     TZ=Asia/Seoul \
+    SETUP_COMPLETED=false \
     BACKEND_HOST=0.0.0.0 \
     BACKEND_PORT=8001 \
     FRONTEND_HOST=0.0.0.0 \
@@ -23,6 +24,7 @@ ENV NODE_ENV=production \
     LIVE_EXECUTOR_OWNER=node \
     DB_MODE=postgres_hybrid \
     PG_SYNC_ENABLED=true \
+    USE_LOCAL_OLLAMA_NEWS=false \
     DB_PATH=data/auto_coin_trade.db \
     PYTHONUNBUFFERED=1 \
     VIRTUAL_ENV=/app/.venv \

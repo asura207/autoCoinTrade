@@ -88,7 +88,9 @@ echo ==============================================================
 echo - 웹 대시보드   : http://localhost:!FRONTEND_PORT!
 echo - 백엔드 API    : http://localhost:!BACKEND_PORT!
 echo - PostgreSQL 16 : localhost:!PGPORT!
-echo - 기본 입장 코드 : !GATE_CODE!
+if not exist "%INSTALL_DIR%config\runtime.env" (
+    echo - 최초 실행 안내 : 브라우저에서 [5단계 초기 환경 설정 마법사]를 순서대로 완료해주세요!
+)
 echo - 로그 확인     : docker compose logs -f
 echo - 서비스 종료   : AutoCoinTrade_Windows_Stop.bat 실행
 echo ==============================================================

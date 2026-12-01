@@ -526,10 +526,17 @@ BTC 일봉 20MA 하회 BEAR 장세. 역추세·눌림목 봇(05, 06, 08, 10)만 
   const atr18Order = getSafeOrderKrw(bot100k, 0.3, 1.0, { atr14: 1800, currentPrice: 100000 });
   assert.equal(atr18Order, noAtrOrder, "ATR 1.8% must yield 1.0x multiplier matching execution_quality_service targetAtrPct=1.8");
 
-  // WS Hub default 10 markets + stale getLatestOrderbook returns null + trade-first acc_trade_price_24h=0 ignored
+  // WS Hub default 14 markets + stale getLatestOrderbook returns null + trade-first acc_trade_price_24h=0 ignored
   const defaultHub = new UpbitWsHub();
-  assert.equal(defaultHub.subscribedMarkets.size, 10, "UpbitWsHub default constructor must subscribe 10 standard markets");
-  assert.ok(defaultHub.subscribedMarkets.has("KRW-NEAR") && defaultHub.subscribedMarkets.has("KRW-SHIB"));
+  assert.equal(defaultHub.subscribedMarkets.size, 14, "UpbitWsHub default constructor must subscribe 14 standard markets");
+  assert.ok(
+    defaultHub.subscribedMarkets.has("KRW-NEAR") &&
+      defaultHub.subscribedMarkets.has("KRW-SHIB") &&
+      defaultHub.subscribedMarkets.has("KRW-ONDO") &&
+      defaultHub.subscribedMarkets.has("KRW-WLD") &&
+      defaultHub.subscribedMarkets.has("KRW-LINK") &&
+      defaultHub.subscribedMarkets.has("KRW-PEPE")
+  );
   defaultHub.orderbookMap.set("KRW-BTC", { orderbook_units: [{ ask_price: 100, bid_price: 99, ask_size: 1, bid_size: 1 }] });
   assert.equal(defaultHub.getLatestOrderbook("KRW-BTC"), null, "Stale UpbitWsHub.getLatestOrderbook() must return null");
 
@@ -541,13 +548,16 @@ BTC 일봉 20MA 하회 BEAR 장세. 역추세·눌림목 봇(05, 06, 08, 10)만 
   report.push({
     check: "SmartExitSizingWsAndBot05Parity",
     status: "PASS",
-    detail: "null-indicator TIME_STOP fixed, 5,000~5,249->5,250 floor, ATR 1.8% parity, WS 10-coin/stale-OB, bot_05 rsi_threshold",
+    detail: "null-indicator TIME_STOP fixed, 5,000~5,249->5,250 floor, ATR 1.8% parity, WS 14-coin/stale-OB, bot_05 rsi_threshold",
   });
 
-  // 5. Standard 10-coin live universe includes KRW-ADA & KRW-NEAR and bot_10 executes live buy on KRW-NEAR
-  assert.equal(DEFAULT_MONITORED_KRW_MARKETS.length, 10, "Monitored universe must contain 10 coins");
+  // 5. Standard 14-coin live universe includes KRW-ADA, KRW-NEAR, KRW-ONDO, KRW-WLD, KRW-LINK, KRW-PEPE and bot_10 executes live buy on KRW-NEAR
+  assert.equal(DEFAULT_MONITORED_KRW_MARKETS.length, 14, "Monitored universe must contain 14 coins");
   assert.ok(DEFAULT_MONITORED_KRW_MARKETS.includes("KRW-NEAR"), "KRW-NEAR must be in live universe");
   assert.ok(DEFAULT_MONITORED_KRW_MARKETS.includes("KRW-ADA"), "KRW-ADA must be in live universe");
+  for (const addedMkt of ["KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE"]) {
+    assert.ok(DEFAULT_MONITORED_KRW_MARKETS.includes(addedMkt), `${addedMkt} must be in live universe`);
+  }
 
   await db.prepare("UPDATE bots SET is_selected_for_live = 0, is_running = 0, allocation_ratio = 0, allocated_capital = 0, virtual_krw = 0").run();
   await db

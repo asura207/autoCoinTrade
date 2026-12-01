@@ -1594,17 +1594,21 @@ export default function App() {
   const [historyContent, setHistoryContent] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
 
-  // [Antigravity-Doc] 1-1) 초기 설정 마법사 (Setup Wizard) 진행 및 단계 상태
+  // [Antigravity-Doc] 1-1) 초기 설정 마법사 (Setup Wizard) 진행 및 5단계 온보딩 상태
   const [setupConfigured, setSetupConfigured] = useState(true);
   const [setupChecking, setSetupChecking] = useState(true);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState(1);
+  const [wizardMaxStep, setWizardMaxStep] = useState(1);
+  const [wizardStepError, setWizardStepError] = useState("");
+  const [showWizardEntryCode, setShowWizardEntryCode] = useState(false);
 
-  // [Antigravity-Doc] 초기 설정 마법사 4단계 폼 입력 데이터 (보안코드, 거래모드, DB, 업비트/Gemini API 키)
+  // [Antigravity-Doc] 초기 설정 마법사 5단계 폼 입력 데이터 (보안·모드, DB, 업비트 API, AI·알림, 최종 설치)
   const [wizardForm, setWizardForm] = useState({
-    entryCode: "stock",
+    entryCode: "",
     tradeMode: "paper",
     initialCapital: 10000000,
+    isDocker: false,
     dbType: "sqlite",
     dbConfig: {
       host: "127.0.0.1",
@@ -1612,15 +1616,23 @@ export default function App() {
       database: "coin_trader",
       user: "coin_trader",
       password: "",
+      hasDefaultPassword: false,
     },
     upbitAccessKey: "",
     upbitSecretKey: "",
     skipUpbit: false,
     geminiApiKey: "",
+    useLocalOllamaNews: false,
+    ollamaBaseUrl: "http://host.docker.internal:11434",
+    ollamaNewsModel: "qwen3-news",
+    telegramBotToken: "",
+    telegramChatId: "",
+    discordWebhookUrl: "",
   });
 
-  const [dbTestState, setDbTestState] = useState({ loading: false, result: null, error: null });
-  const [keysTestState, setKeysTestState] = useState({ loading: false, result: null, error: null });
+  const [dbTestState, setDbTestState] = useState({ loading: false, passed: false, result: null, error: null });
+  const [keysTestState, setKeysTestState] = useState({ loading: false, passed: false, result: null, error: null });
+  const [aiTestState, setAiTestState] = useState({ loading: false, passed: false, result: null, error: null });
   const [installState, setInstallState] = useState({
     installing: false,
     progress: 0,
@@ -1630,28 +1642,43 @@ export default function App() {
 
   /**
    * [Antigravity-Doc] 초기 설치(Setup Wizard) 완료 여부 및 현재 환경 설정 요약을 백엔드에서 조회한다.
-   * - 미설정(`is_configured === false`) 시 자동으로 초기 설정 마법사 화면을 연다.
+   * - 미설정(`is_configured === false`) 시 자동으로 Step 1부터 단계별 초기 설정 마법사를 연다.
    */
   const fetchSetupStatus = useCallback(async () => {
     try {
       const resp = await fetch(`${API_BASE}/api/setup/status`);
       if (resp.ok) {
         const data = await resp.json();
-        setSetupConfigured(Boolean(data.is_configured));
-        setShowSetupWizard(!data.is_configured);
+        const configured = Boolean(data.is_configured);
+        setSetupConfigured(configured);
+        setShowSetupWizard(!configured);
+        if (!configured) {
+          setWizardStep(1);
+          setWizardMaxStep(1);
+        }
         if (data.version) {
           setAppVersion(data.version);
         }
         if (data.current_env) {
+          const envDbCfg = data.current_env.db_config || {};
+          const envOllama = data.current_env.ollama_config || {};
           setWizardForm((prev) => ({
             ...prev,
+            isDocker: Boolean(data.current_env.is_docker),
             tradeMode: data.current_env.trade_mode || "paper",
             initialCapital: data.current_env.initial_capital || 10000000,
             dbType: data.current_env.db_mode === "postgres_hybrid" ? "server" : "sqlite",
             dbConfig: {
               ...prev.dbConfig,
-              ...(data.current_env.db_config || {}),
+              host: envDbCfg.host || prev.dbConfig.host,
+              port: envDbCfg.port || prev.dbConfig.port,
+              database: envDbCfg.database || prev.dbConfig.database,
+              user: envDbCfg.user || prev.dbConfig.user,
+              hasDefaultPassword: Boolean(envDbCfg.has_default_password),
             },
+            useLocalOllamaNews: Boolean(envOllama.use_local_ollama_news),
+            ollamaBaseUrl: envOllama.ollama_base_url || prev.ollamaBaseUrl,
+            ollamaNewsModel: envOllama.ollama_news_model || prev.ollamaNewsModel,
           }));
         }
       }
@@ -1741,7 +1768,8 @@ export default function App() {
    * [Antigravity-Doc] 초기 설정 마법사 Step 2: 입력된 PostgreSQL 서버 접속 정보로 DB 연결 테스트(`/api/setup/test-db`)를 수행한다.
    */
   const handleTestDbConnection = async () => {
-    setDbTestState({ loading: true, result: null, error: null });
+    setWizardStepError("");
+    setDbTestState({ loading: true, passed: false, result: null, error: null });
     try {
       const resp = await fetch(`${API_BASE}/api/setup/test-db`, {
         method: "POST",
@@ -1750,20 +1778,21 @@ export default function App() {
       });
       const data = await resp.json();
       if (data.ok) {
-        setDbTestState({ loading: false, result: data.message, error: null });
+        setDbTestState({ loading: false, passed: true, result: data.message, error: null });
       } else {
-        setDbTestState({ loading: false, result: null, error: data.error || "DB 서버에 연결할 수 없습니다." });
+        setDbTestState({ loading: false, passed: false, result: null, error: data.error || "DB 서버에 연결할 수 없습니다." });
       }
     } catch (err) {
-      setDbTestState({ loading: false, result: null, error: `네트워크 오류: ${err.message}` });
+      setDbTestState({ loading: false, passed: false, result: null, error: `네트워크 오류: ${err.message}` });
     }
   };
 
   /**
-   * [Antigravity-Doc] 초기 설정 마법사 Step 3: 업비트 API 키 및 Gemini API 키 유효성을 `/api/setup/test-keys`로 일괄 검증한다.
+   * [Antigravity-Doc] 초기 설정 마법사 Step 3: 업비트 Open API 키 유효성을 `/api/setup/test-keys`로 검증한다.
    */
   const handleTestApiKeys = async () => {
-    setKeysTestState({ loading: true, result: null, error: null });
+    setWizardStepError("");
+    setKeysTestState({ loading: true, passed: false, result: null, error: null });
     try {
       const resp = await fetch(`${API_BASE}/api/setup/test-keys`, {
         method: "POST",
@@ -1771,67 +1800,203 @@ export default function App() {
         body: JSON.stringify({
           upbit_access_key: wizardForm.upbitAccessKey,
           upbit_secret_key: wizardForm.upbitSecretKey,
-          gemini_api_key: wizardForm.geminiApiKey,
           skip_upbit: wizardForm.skipUpbit,
+          only_upbit: true,
         }),
       });
       const data = await resp.json();
       if (data.ok) {
         setKeysTestState({
           loading: false,
-          result: `${data.upbit?.message || "업비트 검증 통과"} | ${data.gemini?.message || "Gemini 검증 통과"}`,
+          passed: true,
+          result: data.upbit?.message || "업비트 Open API 연동 성공",
           error: null,
         });
       } else {
-        const errors = [];
-        if (!data.upbit?.ok) errors.push(`[업비트] ${data.upbit?.error || "검증 실패"}`);
-        if (!data.gemini?.ok) errors.push(`[Gemini] ${data.gemini?.error || "검증 실패"}`);
         setKeysTestState({
           loading: false,
+          passed: false,
           result: null,
-          error: errors.join(" / ") || "API 키 검증에 실패했습니다.",
+          error: data.upbit?.error || "업비트 API 키 검증에 실패했습니다.",
         });
       }
     } catch (err) {
-      setKeysTestState({ loading: false, result: null, error: `네트워크 오류: ${err.message}` });
+      setKeysTestState({ loading: false, passed: false, result: null, error: `네트워크 오류: ${err.message}` });
     }
   };
 
   /**
-   * [Antigravity-Doc] 초기 설정 마법사 Step 4: 입력한 전체 설정을 `/api/setup/complete`에 저장하고 설치 진행률 UI를 갱신한 뒤
+   * [Antigravity-Doc] 초기 설정 마법사 Step 4: Gemini API, 로컬 Ollama 서버, Telegram 봇 토큰을 `/api/setup/test-ai`로 검증한다.
+   */
+  const handleTestAiAndNotify = async () => {
+    setWizardStepError("");
+    setAiTestState({ loading: true, passed: false, result: null, error: null });
+    try {
+      const resp = await fetch(`${API_BASE}/api/setup/test-ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gemini_api_key: wizardForm.geminiApiKey,
+          use_local_ollama_news: wizardForm.useLocalOllamaNews,
+          ollama_base_url: wizardForm.ollamaBaseUrl,
+          ollama_news_model: wizardForm.ollamaNewsModel,
+          telegram_bot_token: wizardForm.telegramBotToken,
+        }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        const summaryParts = [];
+        if (data.gemini && !data.gemini.skipped) summaryParts.push(data.gemini.message);
+        if (data.ollama && !data.ollama.skipped) summaryParts.push(data.ollama.message);
+        if (data.telegram && !data.telegram.skipped) summaryParts.push(data.telegram.message);
+        setAiTestState({
+          loading: false,
+          passed: true,
+          result: summaryParts.length > 0 ? summaryParts.join(" · ") : "AI/알림 기본 구성 확인 완료",
+          error: null,
+        });
+      } else {
+        const errs = [];
+        if (data.gemini && !data.gemini.ok) errs.push(`[Gemini] ${data.gemini.error}`);
+        if (data.ollama && !data.ollama.ok) errs.push(`[Ollama] ${data.ollama.error}`);
+        if (data.telegram && !data.telegram.ok) errs.push(`[Telegram] ${data.telegram.error}`);
+        setAiTestState({
+          loading: false,
+          passed: false,
+          result: null,
+          error: errs.join(" / ") || "AI 또는 알림 연동 확인에 실패했습니다.",
+        });
+      }
+    } catch (err) {
+      setAiTestState({ loading: false, passed: false, result: null, error: `네트워크 오류: ${err.message}` });
+    }
+  };
+
+  /**
+   * [Antigravity-Doc] 초기 설정 마법사 단계 이동 가드 — 이미 통과한 단계로만 직접 이동 허용 (건너뛰기 차단)
+   */
+  const handleGoToWizardStep = (targetStep) => {
+    if (installState.installing) return;
+    if (targetStep <= wizardMaxStep) {
+      setWizardStepError("");
+      setWizardStep(targetStep);
+    }
+  };
+
+  /**
+   * [Antigravity-Doc] 초기 설정 마법사 현재 단계의 필수 항목을 검증하고 통과 시에만 다음 단계로 전진시킨다.
+   */
+  const handleNextWizardStep = () => {
+    setWizardStepError("");
+
+    if (wizardStep === 1) {
+      const code = wizardForm.entryCode.trim();
+      if (code.length < 4) {
+        setWizardStepError("보안을 위해 웹 대시보드 입장 코드는 최소 4자 이상 입력해주세요.");
+        return;
+      }
+      if (!Number.isFinite(Number(wizardForm.initialCapital)) || Number(wizardForm.initialCapital) < 100000) {
+        setWizardStepError("초기 운용 시드는 최소 100,000원 이상으로 설정해주세요.");
+        return;
+      }
+    } else if (wizardStep === 2) {
+      if (wizardForm.dbType === "server") {
+        if (!wizardForm.dbConfig.host.trim() || !wizardForm.dbConfig.database.trim() || !wizardForm.dbConfig.user.trim()) {
+          setWizardStepError("PostgreSQL 호스트, 데이터베이스명, 계정 ID를 모두 입력해주세요.");
+          return;
+        }
+        if (!dbTestState.passed) {
+          setWizardStepError("PostgreSQL 서버 연동 모드는 먼저 [🔌 DB 서버 연결 테스트]를 통과해야 다음 단계로 진행할 수 있습니다.");
+          return;
+        }
+      }
+    } else if (wizardStep === 3) {
+      const isLive = wizardForm.tradeMode === "live";
+      if (isLive) {
+        if (!wizardForm.upbitAccessKey.trim() || !wizardForm.upbitSecretKey.trim()) {
+          setWizardStepError("실거래 모드에서는 업비트 Access Key와 Secret Key 입력이 필수입니다.");
+          return;
+        }
+        if (!keysTestState.passed) {
+          setWizardStepError("실거래 안전을 위해 먼저 [🔑 업비트 API 연동 테스트]를 실행하여 계좌 연결을 확인해주세요.");
+          return;
+        }
+      } else if (!wizardForm.skipUpbit) {
+        if (!wizardForm.upbitAccessKey.trim() || !wizardForm.upbitSecretKey.trim()) {
+          setWizardStepError("업비트 API 키를 입력하거나, 모의투자만 먼저 시작하려면 '업비트 키 나중에 등록(건너뛰기)'을 선택해주세요.");
+          return;
+        }
+        if (!keysTestState.passed) {
+          setWizardStepError("입력하신 업비트 API 키의 정상 여부를 [🔑 업비트 API 연동 테스트]로 먼저 확인해주세요.");
+          return;
+        }
+      }
+    } else if (wizardStep === 4) {
+      if (wizardForm.useLocalOllamaNews) {
+        if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(wizardForm.ollamaBaseUrl.trim())) {
+          setWizardStepError("로컬 Ollama 사용 시 유효한 서버 URL(예: http://host.docker.internal:11434)을 입력해주세요.");
+          return;
+        }
+        if (!wizardForm.ollamaNewsModel.trim()) {
+          setWizardStepError("사용할 로컬 Ollama 모델명(예: qwen3-news)을 입력해주세요.");
+          return;
+        }
+      }
+      const hasTgToken = Boolean(wizardForm.telegramBotToken.trim());
+      const hasTgChat = Boolean(wizardForm.telegramChatId.trim());
+      if (hasTgToken !== hasTgChat) {
+        setWizardStepError("Telegram 알림을 연동하려면 Bot Token과 Chat ID를 모두 입력해주세요. (미사용 시 둘 다 비워두세요)");
+        return;
+      }
+    }
+
+    const next = Math.min(5, wizardStep + 1);
+    setWizardStep(next);
+    setWizardMaxStep((prev) => Math.max(prev, next));
+  };
+
+  /**
+   * [Antigravity-Doc] 초기 설정 마법사 Step 5: 입력한 전체 설정을 `/api/setup/complete`에 저장하고 설치 진행률 UI를 갱신한 뒤
    * 당일 인증 세션을 활성화하고 메인 대시보드 초기 데이터를 즉시 로드한다.
    */
   const handleCompleteSetup = async () => {
+    setWizardStepError("");
     setInstallState({ installing: true, progress: 15, currentStepIndex: 0, error: null });
 
     try {
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 350));
       setInstallState((prev) => ({ ...prev, progress: 35, currentStepIndex: 1 }));
 
       const resp = await fetch(`${API_BASE}/api/setup/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          entry_code: wizardForm.entryCode,
+          entry_code: wizardForm.entryCode.trim(),
           trade_mode: wizardForm.tradeMode,
           initial_capital: wizardForm.initialCapital,
           db_type: wizardForm.dbType,
           db_config: wizardForm.dbConfig,
-          upbit_access_key: wizardForm.upbitAccessKey,
-          upbit_secret_key: wizardForm.upbitSecretKey,
-          gemini_api_key: wizardForm.geminiApiKey,
-          skip_upbit: wizardForm.skipUpbit,
+          upbit_access_key: wizardForm.upbitAccessKey.trim(),
+          upbit_secret_key: wizardForm.upbitSecretKey.trim(),
+          skip_upbit: wizardForm.tradeMode === "live" ? false : wizardForm.skipUpbit,
+          gemini_api_key: wizardForm.geminiApiKey.trim(),
+          use_local_ollama_news: wizardForm.useLocalOllamaNews,
+          ollama_base_url: wizardForm.ollamaBaseUrl.trim(),
+          ollama_news_model: wizardForm.ollamaNewsModel.trim(),
+          telegram_bot_token: wizardForm.telegramBotToken.trim(),
+          telegram_chat_id: wizardForm.telegramChatId.trim(),
+          discord_webhook_url: wizardForm.discordWebhookUrl.trim(),
         }),
       });
 
       setInstallState((prev) => ({ ...prev, progress: 65, currentStepIndex: 2 }));
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 350));
       setInstallState((prev) => ({ ...prev, progress: 85, currentStepIndex: 3 }));
 
       const data = await resp.json();
       if (resp.ok && data.ok) {
         setInstallState((prev) => ({ ...prev, progress: 100, currentStepIndex: 4 }));
-        await new Promise((r) => setTimeout(r, 500));
+        await new Promise((r) => setTimeout(r, 450));
 
         const today = getTodayKSTDateString();
         sessionStorage.setItem("autoCoinTrade_auth", "true");
@@ -5031,20 +5196,44 @@ export default function App() {
     }
   }, [bots, selectedLiveBotIds, selectedBotId]);
 
+  // [Antigravity-Doc] 최초 마운트 시 초기 설정 여부(/api/setup/status) 확인 대기 게이트 (로그인 화면 깜빡임 방지)
+  if (setupChecking) {
+    return (
+      <div className="gate-wrapper">
+        <div className="gate-card" style={{ textAlign: "center", padding: "40px 28px" }}>
+          <span className="gate-badge">AUTO COIN TRADE</span>
+          <h2 style={{ fontSize: "18px", fontWeight: 700, color: "#f8fafc", marginTop: "14px", marginBottom: "8px" }}>
+            시스템 초기 상태를 확인하는 중입니다...
+          </h2>
+          <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+            최초 실행 환경인 경우 단계별 설정 마법사로 자동 연결됩니다.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   // ------------------------------------------------------------------
-  // [Antigravity-Doc] 초기 설정 마법사 화면 분기 (Step 1 기본/보안 → Step 2 DB → Step 3 API 키 → Step 4 자동 설치)
+  // [Antigravity-Doc] 초기 설정 마법사 화면 분기 (Step 1 보안·모드 → Step 2 DB → Step 3 업비트 API → Step 4 AI·알림 → Step 5 설치)
   // ------------------------------------------------------------------
   if (showSetupWizard) {
+    const wizardStepsMeta = [
+      { num: 1, title: "기본 & 보안" },
+      { num: 2, title: "데이터베이스" },
+      { num: 3, title: "거래소 API" },
+      { num: 4, title: "AI & 알림" },
+      { num: 5, title: "설치 및 구동" },
+    ];
     return (
       <div className="wizard-wrapper">
         {/* [Antigravity-Doc] 초기 설정 마법사(Setup Wizard) 메인 카드 컨테이너 */}
         <div className="wizard-card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "10px" }}>
             <div>
-              <span className="wizard-top-badge">🚀 AUTO COIN TRADE ONBOARDING</span>
+              <span className="wizard-top-badge">🚀 STEP-BY-STEP INITIAL ONBOARDING · STEP {wizardStep} / 5</span>
               <h1 className="wizard-title">초기 환경 설정 마법사</h1>
               <p className="wizard-desc">
-                비개발자도 클릭 몇 번으로 바로 구동할 수 있도록 시스템 환경과 데이터베이스를 자동으로 구성합니다.
+                최초 구동에 필요한 필수 정보를 1단계부터 5단계까지 순서대로 확인하고 안전하게 암호화 저장합니다.
               </p>
             </div>
             {setupConfigured && (
@@ -5059,26 +5248,24 @@ export default function App() {
             )}
           </div>
 
-          {/* Stepper Header */}
+          {/* Stepper Header (건너뛰기 방지: 검증 완료된 단계까지만 이동 가능) */}
           <div className="wizard-stepper">
-            {[
-              { num: 1, title: "기본 & 보안" },
-              { num: 2, title: "데이터베이스(DB)" },
-              { num: 3, title: "거래소 & AI 키" },
-              { num: 4, title: "설치 및 구동" },
-            ].map((step) => {
+            {wizardStepsMeta.map((step) => {
               const isActive = wizardStep === step.num;
-              const isDone = wizardStep > step.num;
+              const isDone = wizardStep > step.num || (step.num < wizardMaxStep && !isActive);
+              const isLocked = step.num > wizardMaxStep;
               return (
                 <button
                   key={step.num}
                   type="button"
                   className={`wizard-step-node ${isActive ? "active" : ""} ${isDone ? "completed" : ""}`}
-                  onClick={() => !installState.installing && setWizardStep(step.num)}
-                  disabled={installState.installing}
+                  onClick={() => handleGoToWizardStep(step.num)}
+                  disabled={installState.installing || isLocked}
+                  style={isLocked ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+                  title={isLocked ? "이전 단계 입력을 먼저 완료해주세요" : `${step.num}단계: ${step.title}`}
                 >
                   <div className="wizard-step-circle">
-                    {isDone ? "✔" : step.num}
+                    {wizardStep > step.num ? "✔" : step.num}
                   </div>
                   <span className="wizard-step-label">{step.title}</span>
                 </button>
@@ -5086,20 +5273,74 @@ export default function App() {
             })}
           </div>
 
-          {/* Step 1: 기본 및 보안 설정 */}
+          {/* 단계별 유효성 검사 안내 배너 */}
+          {wizardStepError && (
+            <div
+              style={{
+                padding: "12px 16px",
+                marginBottom: "18px",
+                background: "rgba(239, 68, 68, 0.14)",
+                border: "1px solid rgba(248, 113, 113, 0.5)",
+                borderRadius: "10px",
+                color: "#fca5a5",
+                fontSize: "13px",
+                fontWeight: 600,
+              }}
+            >
+              ⚠️ {wizardStepError}
+            </div>
+          )}
+
+          {/* Step 1: 보안 입장 코드 & 시작 거래 모드 & 초기 시드 */}
           {wizardStep === 1 && (
             <div>
+              <div style={{ marginBottom: "16px" }}>
+                <h3 style={{ fontSize: "16px", fontWeight: 700, color: "#f8fafc", marginBottom: "4px" }}>
+                  Step 1. 보안 입장 코드 및 운용 모드 설정
+                </h3>
+                <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+                  대시보드 접근을 보호할 나만의 입장 코드를 지정하고, 시작할 매매 방식(모의투자/실거래)을 선택하세요.
+                </p>
+              </div>
+
               <div className="wizard-form-group">
-                <label className="wizard-label">🔒 웹 대시보드 입장 코드 (비밀번호)</label>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px", flexWrap: "wrap", gap: "8px" }}>
+                  <label className="wizard-label" style={{ margin: 0 }}>🔒 웹 대시보드 보안 입장 코드 (필수 · 4자 이상)</label>
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ padding: "3px 10px", fontSize: "11.5px" }}
+                      onClick={() => setShowWizardEntryCode((v) => !v)}
+                    >
+                      {showWizardEntryCode ? "숨기기" : "보기"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ padding: "3px 10px", fontSize: "11.5px" }}
+                      onClick={() => {
+                        setWizardStepError("");
+                        setWizardForm({ ...wizardForm, entryCode: "stock" });
+                      }}
+                    >
+                      기본값(stock) 입력
+                    </button>
+                  </div>
+                </div>
                 <input
-                  type="text"
+                  type={showWizardEntryCode ? "text" : "password"}
                   className="wizard-input"
                   value={wizardForm.entryCode}
-                  onChange={(e) => setWizardForm({ ...wizardForm, entryCode: e.target.value })}
-                  placeholder="기본값: stock"
+                  onChange={(e) => {
+                    setWizardStepError("");
+                    setWizardForm({ ...wizardForm, entryCode: e.target.value });
+                  }}
+                  placeholder="나만의 보안 입장 코드 입력 (최소 4자 이상)"
+                  autoFocus
                 />
                 <p className="wizard-hint">
-                  웹 화면에 접속할 때 요구되는 보안 입장 코드입니다. (기본값: <code>stock</code>)
+                  웹 대시보드 로그인 시 사용되는 개인 비밀번호입니다. 외부 노출 환경이라면 반드시 고유한 비밀번호를 설정하세요.
                 </p>
               </div>
 
@@ -5108,7 +5349,10 @@ export default function App() {
                 <div className="wizard-choice-grid" style={{ marginBottom: "10px" }}>
                   <div
                     className={`wizard-choice-card ${wizardForm.tradeMode === "paper" ? "selected" : ""}`}
-                    onClick={() => setWizardForm({ ...wizardForm, tradeMode: "paper" })}
+                    onClick={() => {
+                      setWizardStepError("");
+                      setWizardForm({ ...wizardForm, tradeMode: "paper" });
+                    }}
                   >
                     <div className="wizard-choice-header">
                       <div className="wizard-choice-title">
@@ -5117,41 +5361,66 @@ export default function App() {
                       <span className="wizard-choice-badge">권장</span>
                     </div>
                     <p className="wizard-choice-desc">
-                      실제 자금 소모 없이 실시간 호가/시세 기반 10대 알고리즘 봇 경쟁 및 전략을 안전하게 테스트합니다.
+                      실제 자금 소모 없이 실시간 업비트 시세 기반 10대 알고리즘 봇 경쟁 및 전략을 안전하게 검증합니다.
                     </p>
                   </div>
 
                   <div
                     className={`wizard-choice-card ${wizardForm.tradeMode === "live" ? "selected" : ""}`}
-                    onClick={() => setWizardForm({ ...wizardForm, tradeMode: "live" })}
+                    onClick={() => {
+                      setWizardStepError("");
+                      setWizardForm({ ...wizardForm, tradeMode: "live", skipUpbit: false });
+                    }}
                   >
                     <div className="wizard-choice-header">
                       <div className="wizard-choice-title">
                         <span>⚡ 업비트 실거래 모드</span>
                       </div>
                       <span className="wizard-choice-badge" style={{ background: "rgba(239, 68, 68, 0.2)", color: "#fca5a5", borderColor: "rgba(239, 68, 68, 0.4)" }}>
-                        실전
+                        실전 (3단계 키 필수)
                       </span>
                     </div>
                     <p className="wizard-choice-desc">
-                      실제 업비트 계좌의 원화 잔고와 연동하여 1~3개 선정 봇이 실제 매수/매도 주문을 집행합니다.
+                      실제 업비트 원화 계좌와 연동하여 선출된 챔피언 봇이 실전 매수·매도 주문을 집행합니다.
                     </p>
                   </div>
                 </div>
               </div>
 
               <div className="wizard-form-group">
-                <label className="wizard-label">💰 초기 운용 시드 (KRW)</label>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px", flexWrap: "wrap", gap: "6px" }}>
+                  <label className="wizard-label" style={{ margin: 0 }}>💰 초기 운용 시드 (KRW · 최소 100,000원)</label>
+                  <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    {[1000000, 5000000, 10000000, 50000000].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className="btn btn-outline"
+                        style={{ padding: "3px 9px", fontSize: "11.5px" }}
+                        onClick={() => {
+                          setWizardStepError("");
+                          setWizardForm({ ...wizardForm, initialCapital: preset });
+                        }}
+                      >
+                        {(preset / 10000).toLocaleString("ko-KR")}만원
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <input
                   type="number"
                   className="wizard-input"
                   value={wizardForm.initialCapital}
+                  min={100000}
                   step={100000}
-                  onChange={(e) => setWizardForm({ ...wizardForm, initialCapital: Math.max(100000, Number(e.target.value) || 0) })}
+                  onChange={(e) => {
+                    setWizardStepError("");
+                    setWizardForm({ ...wizardForm, initialCapital: Number(e.target.value) || 0 });
+                  }}
                   placeholder="10000000"
                 />
                 <p className="wizard-hint">
-                  설정 금액: <strong>{Number(wizardForm.initialCapital).toLocaleString("ko-KR")}원</strong> (가상거래 기준 총 운영자본 또는 실전 운영기준치)
+                  설정 금액: <strong>{Number(wizardForm.initialCapital || 0).toLocaleString("ko-KR")}원</strong> (모의투자 기준 자본금 · 실전 전환 시에는 업비트 실제 자산 90% 상한으로 자동 동기화됨)
                 </p>
               </div>
 
@@ -5160,10 +5429,9 @@ export default function App() {
                 <button
                   type="button"
                   className="wizard-btn-next"
-                  onClick={() => setWizardStep(2)}
-                  disabled={!wizardForm.entryCode.trim()}
+                  onClick={handleNextWizardStep}
                 >
-                  다음 단계 (데이터베이스 설정) ➔
+                  다음 단계 (Step 2. 데이터베이스 설정) ➔
                 </button>
               </div>
             </div>
@@ -5174,64 +5442,82 @@ export default function App() {
             <div>
               <div style={{ marginBottom: "18px" }}>
                 <h3 style={{ fontSize: "16px", fontWeight: 700, color: "#f8fafc", marginBottom: "6px" }}>
-                  데이터베이스(DB) 방식을 선택하세요
+                  Step 2. 데이터베이스(DB) 저장소 선택
                 </h3>
-                <p style={{ fontSize: "13px", color: "#94a3b8" }}>
-                  별도의 데이터베이스 서버가 없어도 프로그램 자체 내장 초고속 파일 DB(SQLite WAL)로 모든 기능을 100% 동일하게 사용할 수 있습니다.
+                <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+                  무설치 내장 파일 DB(SQLite WAL) 또는 PostgreSQL 서버(Docker 내장 DB 포함) 하이브리드 연동 중 선택하세요.
                 </p>
               </div>
 
               <div className="wizard-choice-grid">
                 <div
                   className={`wizard-choice-card ${wizardForm.dbType === "sqlite" ? "selected" : ""}`}
-                  onClick={() => setWizardForm({ ...wizardForm, dbType: "sqlite" })}
+                  onClick={() => {
+                    setWizardStepError("");
+                    setWizardForm({ ...wizardForm, dbType: "sqlite" });
+                  }}
                 >
                   <div className="wizard-choice-header">
                     <div className="wizard-choice-title">
-                      <span>📂 DB 없음 (내장 SQLite 자동 사용)</span>
+                      <span>📂 내장 SQLite 단독 모드</span>
                     </div>
-                    <span className="wizard-choice-badge">일반 사용자 권장</span>
+                    <span className="wizard-choice-badge">간편 권장</span>
                   </div>
                   <p className="wizard-choice-desc">
-                    별도의 DB 서버 설치 없이 프로그램 내장 파일 DB(<code>data/auto_coin_trade.db</code>, SQLite WAL 고속 모드)를 자동으로 생성하고 단독으로 사용합니다. 에러나 복잡한 설정 없이 원클릭 구동이 가능합니다.
+                    별도의 DB 설정 없이 영구 볼륨 파일 DB(<code>data/auto_coin_trade.db</code>, SQLite WAL 고속 모드)를 자동 생성하여 모든 기능을 즉시 사용합니다.
                   </p>
                 </div>
 
                 <div
                   className={`wizard-choice-card ${wizardForm.dbType === "server" ? "selected" : ""}`}
-                  onClick={() => setWizardForm({ ...wizardForm, dbType: "server" })}
+                  onClick={() => {
+                    setWizardStepError("");
+                    setWizardForm({ ...wizardForm, dbType: "server" });
+                  }}
                 >
                   <div className="wizard-choice-header">
                     <div className="wizard-choice-title">
-                      <span>🗄️ DB 서버 있음 (PostgreSQL 직접 연결)</span>
+                      <span>🗄️ PostgreSQL 서버 연동</span>
                     </div>
                     <span className="wizard-choice-badge" style={{ background: "rgba(59, 130, 246, 0.2)", color: "#93c5fd", borderColor: "rgba(59, 130, 246, 0.4)" }}>
-                      고급 사용자
+                      {wizardForm.isDocker ? "Docker 내장 DB 지원" : "고급 하이브리드"}
                     </span>
                   </div>
                   <p className="wizard-choice-desc">
-                    외부 또는 로컬에 구동 중인 PostgreSQL 서버에 접속하여 14개 필수 테이블을 자동 설치(`CREATE TABLE IF NOT EXISTS`)하고 실시간 동기화(`pg_sync.mjs`)를 가동합니다.
+                    {wizardForm.isDocker && wizardForm.dbConfig.host === "postgres"
+                      ? "함께 실행된 Docker 내장 PostgreSQL 16 컨테이너(postgres:5432) 또는 외부 DB 서버에 테이블을 자동 생성하고 실시간 동기화합니다."
+                      : "외부 또는 로컬 PostgreSQL 서버에 필수 테이블을 자동 설치하고 SQLite WAL과 실시간 동기화합니다."}
                   </p>
                 </div>
               </div>
 
               {wizardForm.dbType === "server" && (
                 <div style={{ background: "#0e1526", border: "1px solid #23314f", borderRadius: "12px", padding: "20px", marginBottom: "20px" }}>
-                  <h4 style={{ fontSize: "14px", fontWeight: 700, color: "#93c5fd", marginBottom: "14px" }}>
-                    🔌 PostgreSQL 서버 접속 정보 입력
-                  </h4>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "14px" }}>
+                    <h4 style={{ fontSize: "14px", fontWeight: 700, color: "#93c5fd", margin: 0 }}>
+                      🔌 PostgreSQL 서버 접속 정보 입력 (연결 테스트 필수)
+                    </h4>
+                    {wizardForm.isDocker && wizardForm.dbConfig.hasDefaultPassword && (
+                      <span style={{ fontSize: "11.5px", color: "#34d399", fontWeight: 600 }}>
+                        🐳 Docker 내장 PostgreSQL 기본 접속정보 감지됨 (바로 연결 테스트 가능)
+                      </span>
+                    )}
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "12px", marginBottom: "12px" }}>
                     <div>
-                      <label className="wizard-label">호스트 IP / 도메인</label>
+                      <label className="wizard-label">호스트 IP / 컨테이너명</label>
                       <input
                         type="text"
                         className="wizard-input"
                         value={wizardForm.dbConfig.host}
-                        onChange={(e) => setWizardForm({
-                          ...wizardForm,
-                          dbConfig: { ...wizardForm.dbConfig, host: e.target.value }
-                        })}
-                        placeholder="127.0.0.1"
+                        onChange={(e) => {
+                          setDbTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({
+                            ...wizardForm,
+                            dbConfig: { ...wizardForm.dbConfig, host: e.target.value },
+                          });
+                        }}
+                        placeholder="postgres 또는 127.0.0.1"
                       />
                     </div>
                     <div>
@@ -5240,10 +5526,13 @@ export default function App() {
                         type="number"
                         className="wizard-input"
                         value={wizardForm.dbConfig.port}
-                        onChange={(e) => setWizardForm({
-                          ...wizardForm,
-                          dbConfig: { ...wizardForm.dbConfig, port: Number(e.target.value) || 5432 }
-                        })}
+                        onChange={(e) => {
+                          setDbTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({
+                            ...wizardForm,
+                            dbConfig: { ...wizardForm.dbConfig, port: Number(e.target.value) || 5432 },
+                          });
+                        }}
                         placeholder="5432"
                       />
                     </div>
@@ -5256,10 +5545,13 @@ export default function App() {
                         type="text"
                         className="wizard-input"
                         value={wizardForm.dbConfig.database}
-                        onChange={(e) => setWizardForm({
-                          ...wizardForm,
-                          dbConfig: { ...wizardForm.dbConfig, database: e.target.value }
-                        })}
+                        onChange={(e) => {
+                          setDbTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({
+                            ...wizardForm,
+                            dbConfig: { ...wizardForm.dbConfig, database: e.target.value },
+                          });
+                        }}
                         placeholder="coin_trader"
                       />
                     </div>
@@ -5269,10 +5561,13 @@ export default function App() {
                         type="text"
                         className="wizard-input"
                         value={wizardForm.dbConfig.user}
-                        onChange={(e) => setWizardForm({
-                          ...wizardForm,
-                          dbConfig: { ...wizardForm.dbConfig, user: e.target.value }
-                        })}
+                        onChange={(e) => {
+                          setDbTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({
+                            ...wizardForm,
+                            dbConfig: { ...wizardForm.dbConfig, user: e.target.value },
+                          });
+                        }}
                         placeholder="coin_trader"
                       />
                     </div>
@@ -5282,11 +5577,14 @@ export default function App() {
                         type="password"
                         className="wizard-input"
                         value={wizardForm.dbConfig.password}
-                        onChange={(e) => setWizardForm({
-                          ...wizardForm,
-                          dbConfig: { ...wizardForm.dbConfig, password: e.target.value }
-                        })}
-                        placeholder="비밀번호"
+                        onChange={(e) => {
+                          setDbTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({
+                            ...wizardForm,
+                            dbConfig: { ...wizardForm.dbConfig, password: e.target.value },
+                          });
+                        }}
+                        placeholder={wizardForm.dbConfig.hasDefaultPassword ? "비워두면 컨테이너 기본 암호 사용" : "DB 비밀번호 입력"}
                       />
                     </div>
                   </div>
@@ -5318,126 +5616,120 @@ export default function App() {
                 <button
                   type="button"
                   className="wizard-btn-prev"
-                  onClick={() => setWizardStep(1)}
+                  onClick={() => handleGoToWizardStep(1)}
                 >
                   ◀ 이전 단계
                 </button>
                 <button
                   type="button"
                   className="wizard-btn-next"
-                  onClick={() => setWizardStep(3)}
+                  onClick={handleNextWizardStep}
                 >
-                  다음 단계 (API 키 입력) ➔
+                  다음 단계 (Step 3. 업비트 거래소 연동) ➔
                 </button>
               </div>
             </div>
           )}
 
-          {/* Step 3: 업비트 및 Gemini API 키 설정 */}
+          {/* Step 3: 업비트(Upbit) Open API 키 설정 */}
           {wizardStep === 3 && (
             <div>
               <div style={{ marginBottom: "18px" }}>
                 <h3 style={{ fontSize: "16px", fontWeight: 700, color: "#f8fafc", marginBottom: "6px" }}>
-                  거래소 및 AI API 키 연동
+                  Step 3. 업비트(Upbit) 거래소 Open API 연동
                 </h3>
-                <p style={{ fontSize: "13px", color: "#94a3b8" }}>
-                  업비트 실거래 또는 안전 가상거래, 그리고 Gemini AI 시황/뉴스 분석을 위한 키를 입력합니다.
+                <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+                  {wizardForm.tradeMode === "live"
+                    ? "1단계에서 [실거래 모드]를 선택하셨으므로 업비트 API 키 입력 및 연동 테스트 통과가 필수입니다."
+                    : "업비트 계좌를 연동하거나, 모의투자만 먼저 체험할 경우 건너뛰기를 선택할 수 있습니다. (AES-256-GCM 암호화 저장)"}
                 </p>
               </div>
 
-              {/* Upbit Key Group */}
               <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "18px", marginBottom: "18px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px", flexWrap: "wrap", gap: "8px" }}>
                   <label className="wizard-label" style={{ margin: 0 }}>
-                    🪙 업비트(Upbit) Open API 키
+                    🪙 업비트(Upbit) Open API 키 {wizardForm.tradeMode === "live" ? "(실거래 필수)" : ""}
                   </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#94a3b8", cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={wizardForm.skipUpbit}
-                      onChange={(e) => setWizardForm({ ...wizardForm, skipUpbit: e.target.checked })}
-                    />
-                    <span>가상거래만 먼저 사용할 경우 나중에 입력하기 (건너뛰기)</span>
-                  </label>
+                  {wizardForm.tradeMode === "paper" ? (
+                    <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", color: "#93c5fd", cursor: "pointer", fontWeight: 600 }}>
+                      <input
+                        type="checkbox"
+                        checked={wizardForm.skipUpbit}
+                        onChange={(e) => {
+                          setWizardStepError("");
+                          setWizardForm({ ...wizardForm, skipUpbit: e.target.checked });
+                        }}
+                      />
+                      <span>업비트 키 나중에 등록하기 (모의투자 전용 시작)</span>
+                    </label>
+                  ) : (
+                    <span style={{ fontSize: "12px", color: "#fca5a5", fontWeight: 600 }}>
+                      ⚡ 실거래 모드에서는 건너뛸 수 없습니다
+                    </span>
+                  )}
                 </div>
 
                 {!wizardForm.skipUpbit ? (
                   <>
                     <div style={{ marginBottom: "10px" }}>
+                      <label className="wizard-label" style={{ fontSize: "12px" }}>Access Key</label>
                       <input
                         type="text"
                         className="wizard-input"
                         value={wizardForm.upbitAccessKey}
-                        onChange={(e) => setWizardForm({ ...wizardForm, upbitAccessKey: e.target.value })}
+                        onChange={(e) => {
+                          setWizardStepError("");
+                          setKeysTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({ ...wizardForm, upbitAccessKey: e.target.value });
+                        }}
                         placeholder="Upbit Access Key 입력"
                       />
                     </div>
-                    <div>
+                    <div style={{ marginBottom: "12px" }}>
+                      <label className="wizard-label" style={{ fontSize: "12px" }}>Secret Key</label>
                       <input
                         type="password"
                         className="wizard-input"
                         value={wizardForm.upbitSecretKey}
-                        onChange={(e) => setWizardForm({ ...wizardForm, upbitSecretKey: e.target.value })}
+                        onChange={(e) => {
+                          setWizardStepError("");
+                          setKeysTestState({ loading: false, passed: false, result: null, error: null });
+                          setWizardForm({ ...wizardForm, upbitSecretKey: e.target.value });
+                        }}
                         placeholder="Upbit Secret Key 입력"
                       />
                     </div>
-                    <p className="wizard-hint">
-                      * 업비트 고객센터 ➔ Open API 관리에서 발급받은 키를 입력하세요. (자산조회, 주문 권한 필수)
+                    <p className="wizard-hint" style={{ marginBottom: "12px" }}>
+                      * 업비트 [고객센터 ➔ Open API 관리]에서 <strong>자산조회·주문조회·주문하기</strong> 권한 및 현재 서버 공인 IP를 허용 목록에 등록해주세요.
                     </p>
+
+                    <div className="wizard-test-box">
+                      <button
+                        type="button"
+                        className="wizard-btn-test"
+                        onClick={handleTestApiKeys}
+                        disabled={keysTestState.loading || !wizardForm.upbitAccessKey.trim() || !wizardForm.upbitSecretKey.trim()}
+                      >
+                        {keysTestState.loading ? "업비트 계좌 확인 중..." : "🔑 업비트 API 연동 테스트"}
+                      </button>
+                      {keysTestState.result && (
+                        <span style={{ fontSize: "12.5px", color: "#34d399", fontWeight: 600 }}>
+                          ✔ {keysTestState.result}
+                        </span>
+                      )}
+                      {keysTestState.error && (
+                        <span style={{ fontSize: "12.5px", color: "#f87171", fontWeight: 600 }}>
+                          ✕ {keysTestState.error}
+                        </span>
+                      )}
+                    </div>
                   </>
                 ) : (
-                  <p style={{ margin: 0, fontSize: "12.5px", color: "#60a5fa" }}>
-                    ℹ️ 업비트 키 입력을 건너뜁니다. 언제든 가상거래 모드로 10대 봇 경쟁을 즐길 수 있으며, 추후 [설정] 메뉴에서 실제 키를 등록할 수 있습니다.
-                  </p>
-                )}
-              </div>
-
-              {/* Gemini Key Group */}
-              <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "18px", marginBottom: "18px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px", flexWrap: "wrap", gap: "8px" }}>
-                  <label className="wizard-label" style={{ margin: 0 }}>
-                    🤖 Google Gemini AI API 키 (선택/권장)
-                  </label>
-                  <a
-                    href="https://aistudio.google.com/app/apikey"
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ fontSize: "12px", color: "#818cf8", textDecoration: "none", fontWeight: 600 }}
-                  >
-                    Google AI Studio에서 무료 발급 ➔
-                  </a>
-                </div>
-                <input
-                  type="password"
-                  className="wizard-input"
-                  value={wizardForm.geminiApiKey}
-                  onChange={(e) => setWizardForm({ ...wizardForm, geminiApiKey: e.target.value })}
-                  placeholder="AI Studio에서 발급받은 Gemini API Key 입력 (미입력 시 룰베이스 분석 동작)"
-                />
-                <p className="wizard-hint">
-                  30분 주기 Flash 시황·뉴스 분석 및 1시간 주기 Pro 심층 퀀트 교차검증에 사용됩니다. (무료 발급 가능)
-                </p>
-              </div>
-
-              {/* Test Action */}
-              <div className="wizard-test-box">
-                <button
-                  type="button"
-                  className="wizard-btn-test"
-                  onClick={handleTestApiKeys}
-                  disabled={keysTestState.loading || (wizardForm.skipUpbit && !wizardForm.geminiApiKey)}
-                >
-                  {keysTestState.loading ? "API 키 검증 중..." : "🔑 API 키 연동 테스트"}
-                </button>
-                {keysTestState.result && (
-                  <span style={{ fontSize: "12.5px", color: "#34d399", fontWeight: 600 }}>
-                    ✔ {keysTestState.result}
-                  </span>
-                )}
-                {keysTestState.error && (
-                  <span style={{ fontSize: "12.5px", color: "#f87171", fontWeight: 600 }}>
-                    ✕ {keysTestState.error}
-                  </span>
+                  <div style={{ padding: "12px 14px", background: "rgba(59, 130, 246, 0.1)", borderRadius: "8px", border: "1px solid rgba(96, 165, 250, 0.3)" }}>
+                    <p style={{ margin: 0, fontSize: "13px", color: "#93c5fd" }}>
+                      ℹ️ 업비트 API 키 입력을 건너뛰고 공개 실시간 시세 기반 <strong>10대 봇 가상거래(Arena)</strong>로 시작합니다. 추후 대시보드 [⚙️ 설정] 메뉴에서 언제든 키를 등록해 실거래로 전환할 수 있습니다.
+                    </p>
+                  </div>
                 )}
               </div>
 
@@ -5445,66 +5737,255 @@ export default function App() {
                 <button
                   type="button"
                   className="wizard-btn-prev"
-                  onClick={() => setWizardStep(2)}
+                  onClick={() => handleGoToWizardStep(2)}
                 >
                   ◀ 이전 단계
                 </button>
                 <button
                   type="button"
                   className="wizard-btn-next"
-                  onClick={() => setWizardStep(4)}
+                  onClick={handleNextWizardStep}
                 >
-                  다음 단계 (최종 확인 및 자동 설치) ➔
+                  다음 단계 (Step 4. AI 분석 & 알림 설정) ➔
                 </button>
               </div>
             </div>
           )}
 
-          {/* Step 4: 요약 확인 및 원클릭 자동 설치 & 서비스 시작 */}
+          {/* Step 4: AI 시황·뉴스 엔진 & 실시간 알림 연동 */}
           {wizardStep === 4 && (
             <div>
               <div style={{ marginBottom: "18px" }}>
                 <h3 style={{ fontSize: "16px", fontWeight: 700, color: "#f8fafc", marginBottom: "6px" }}>
-                  설정 내용 최종 확인 & 원클릭 자동 설치
+                  Step 4. AI 시황·뉴스 엔진 & 알림 채널 설정 (선택)
                 </h3>
-                <p style={{ fontSize: "13px", color: "#94a3b8" }}>
-                  입력하신 구성을 확인하고 [설정 저장 및 프로그램 자동 설치·구동] 버튼을 누르면 모든 환경 구성이 완료됩니다.
+                <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+                  듀얼 AI 시장 체제 필터(Gemini / 로컬 Ollama) 및 실시간 체결 알림(Telegram / Discord)을 구성합니다. 미입력 항목은 기본 모드로 안전하게 동작합니다.
+                </p>
+              </div>
+
+              {/* Gemini Key Group */}
+              <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "16px 18px", marginBottom: "14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px", flexWrap: "wrap", gap: "8px" }}>
+                  <label className="wizard-label" style={{ margin: 0 }}>
+                    🤖 Google Gemini AI API 키 (권장 · 미입력 시 기술적 룰베이스 폴백)
+                  </label>
+                  <a
+                    href="https://aistudio.google.com/app/apikey"
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: "12px", color: "#818cf8", textDecoration: "none", fontWeight: 600 }}
+                  >
+                    Google AI Studio 무료 키 발급 ➔
+                  </a>
+                </div>
+                <input
+                  type="password"
+                  className="wizard-input"
+                  value={wizardForm.geminiApiKey}
+                  onChange={(e) => {
+                    setAiTestState({ loading: false, passed: false, result: null, error: null });
+                    setWizardForm({ ...wizardForm, geminiApiKey: e.target.value });
+                  }}
+                  placeholder="Gemini API Key 입력 (선택 사항)"
+                />
+                <p className="wizard-hint">
+                  1시간 주기 거시 시황 분석 및 30분 단기 방패 교차검증에 활용되며 볼트에 암호화 저장됩니다.
+                </p>
+              </div>
+
+              {/* Local Ollama Group */}
+              <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "16px 18px", marginBottom: "14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                  <label className="wizard-label" style={{ margin: 0 }}>
+                    🦙 로컬 Ollama 30분 뉴스 분석 서버 연동 (선택)
+                  </label>
+                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", color: "#cbd5e1", cursor: "pointer", fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={wizardForm.useLocalOllamaNews}
+                      onChange={(e) => {
+                        setWizardStepError("");
+                        setAiTestState({ loading: false, passed: false, result: null, error: null });
+                        setWizardForm({ ...wizardForm, useLocalOllamaNews: e.target.checked });
+                      }}
+                    />
+                    <span>로컬 Ollama 서버 사용</span>
+                  </label>
+                </div>
+
+                {wizardForm.useLocalOllamaNews ? (
+                  <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "12px", marginTop: "12px" }}>
+                    <div>
+                      <label className="wizard-label" style={{ fontSize: "12px" }}>Ollama 서버 URL</label>
+                      <input
+                        type="text"
+                        className="wizard-input"
+                        value={wizardForm.ollamaBaseUrl}
+                        onChange={(e) => {
+                          setWizardStepError("");
+                          setWizardForm({ ...wizardForm, ollamaBaseUrl: e.target.value });
+                        }}
+                        placeholder="http://host.docker.internal:11434"
+                      />
+                    </div>
+                    <div>
+                      <label className="wizard-label" style={{ fontSize: "12px" }}>뉴스 분석 모델명</label>
+                      <input
+                        type="text"
+                        className="wizard-input"
+                        value={wizardForm.ollamaNewsModel}
+                        onChange={(e) => {
+                          setWizardStepError("");
+                          setWizardForm({ ...wizardForm, ollamaNewsModel: e.target.value });
+                        }}
+                        placeholder="qwen3-news"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <p style={{ margin: "8px 0 0 0", fontSize: "12px", color: "#64748b" }}>
+                    별도의 로컬 LLM(Ollama) 서버가 없는 환경에서는 비활성화 상태로 두면 클라우드 AI 또는 내장 지표 룰 엔진이 자동 처리합니다.
+                  </p>
+                )}
+              </div>
+
+              {/* Telegram & Discord Optional Alerts */}
+              <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "16px 18px", marginBottom: "16px" }}>
+                <label className="wizard-label" style={{ marginBottom: "10px", display: "block" }}>
+                  🔔 실시간 매매·리스크 알림 연동 (Telegram / Discord · 선택)
+                </label>
+                <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "10px", marginBottom: "10px" }}>
+                  <input
+                    type="password"
+                    className="wizard-input"
+                    value={wizardForm.telegramBotToken}
+                    onChange={(e) => {
+                      setWizardStepError("");
+                      setWizardForm({ ...wizardForm, telegramBotToken: e.target.value });
+                    }}
+                    placeholder="Telegram Bot Token (선택)"
+                  />
+                  <input
+                    type="text"
+                    className="wizard-input"
+                    value={wizardForm.telegramChatId}
+                    onChange={(e) => {
+                      setWizardStepError("");
+                      setWizardForm({ ...wizardForm, telegramChatId: e.target.value });
+                    }}
+                    placeholder="Telegram Chat ID (선택)"
+                  />
+                </div>
+                <input
+                  type="password"
+                  className="wizard-input"
+                  value={wizardForm.discordWebhookUrl}
+                  onChange={(e) => setWizardForm({ ...wizardForm, discordWebhookUrl: e.target.value })}
+                  placeholder="Discord Webhook URL (선택)"
+                />
+              </div>
+
+              {/* AI / Notification Test Action */}
+              {(wizardForm.geminiApiKey.trim() || wizardForm.useLocalOllamaNews || wizardForm.telegramBotToken.trim()) && (
+                <div className="wizard-test-box">
+                  <button
+                    type="button"
+                    className="wizard-btn-test"
+                    onClick={handleTestAiAndNotify}
+                    disabled={aiTestState.loading}
+                  >
+                    {aiTestState.loading ? "연동 상태 점검 중..." : "🧪 입력한 AI · 알림 연동 테스트"}
+                  </button>
+                  {aiTestState.result && (
+                    <span style={{ fontSize: "12.5px", color: "#34d399", fontWeight: 600 }}>
+                      ✔ {aiTestState.result}
+                    </span>
+                  )}
+                  {aiTestState.error && (
+                    <span style={{ fontSize: "12.5px", color: "#f87171", fontWeight: 600 }}>
+                      ✕ {aiTestState.error}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="wizard-footer">
+                <button
+                  type="button"
+                  className="wizard-btn-prev"
+                  onClick={() => handleGoToWizardStep(3)}
+                >
+                  ◀ 이전 단계
+                </button>
+                <button
+                  type="button"
+                  className="wizard-btn-next"
+                  onClick={handleNextWizardStep}
+                >
+                  다음 단계 (Step 5. 최종 확인 및 자동 설치) ➔
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Step 5: 요약 확인 및 원클릭 자동 설치 & 서비스 시작 */}
+          {wizardStep === 5 && (
+            <div>
+              <div style={{ marginBottom: "18px" }}>
+                <h3 style={{ fontSize: "16px", fontWeight: 700, color: "#f8fafc", marginBottom: "6px" }}>
+                  Step 5. 단계별 설정 최종 확인 & 자동 설치·구동
+                </h3>
+                <p style={{ fontSize: "13px", color: "#94a3b8", margin: 0 }}>
+                  1~4단계에서 입력하신 구성을 확인하고 아래 버튼을 누르면 암호화 저장, DB 테이블 자동 생성 및 매매 엔진 기동이 완료됩니다.
                 </p>
               </div>
 
               {/* Summary Card */}
               <div style={{ background: "#151d30", border: "1px solid #24304d", borderRadius: "12px", padding: "18px", marginBottom: "20px" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "14px" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "14px" }}>
                   <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>보안 입장 코드</span>
-                    <strong style={{ fontSize: "14px", color: "#f8fafc" }}>{wizardForm.entryCode}</strong>
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>1. 보안 입장 코드</span>
+                    <strong style={{ fontSize: "14px", color: "#f8fafc" }}>
+                      {showWizardEntryCode ? wizardForm.entryCode : "•".repeat(Math.max(4, wizardForm.entryCode.length))} ({wizardForm.entryCode.length}자)
+                    </strong>
                   </div>
                   <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>시작 거래 모드</span>
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>1. 시작 거래 모드 / 시드</span>
                     <strong style={{ fontSize: "14px", color: wizardForm.tradeMode === "paper" ? "#34d399" : "#f87171" }}>
-                      {wizardForm.tradeMode === "paper" ? "🟢 안전 가상거래(모의투자)" : "⚡ 업비트 실거래"}
+                      {wizardForm.tradeMode === "paper" ? "🟢 모의투자" : "⚡ 실거래"} · {Number(wizardForm.initialCapital).toLocaleString("ko-KR")}원
                     </strong>
                   </div>
                   <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>운용 원금(KRW)</span>
-                    <strong style={{ fontSize: "14px", color: "#f8fafc" }}>{Number(wizardForm.initialCapital).toLocaleString("ko-KR")}원</strong>
-                  </div>
-                  <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>데이터베이스(DB) 모드</span>
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>2. 데이터베이스(DB)</span>
                     <strong style={{ fontSize: "14px", color: "#93c5fd" }}>
-                      {wizardForm.dbType === "sqlite" ? "📂 내장 SQLite 파일 DB (WAL 고속)" : `🗄️ PostgreSQL (${wizardForm.dbConfig.host}:${wizardForm.dbConfig.port})`}
+                      {wizardForm.dbType === "sqlite" ? "📂 내장 SQLite (WAL)" : `🗄️ PostgreSQL (${wizardForm.dbConfig.host}:${wizardForm.dbConfig.port})`}
                     </strong>
                   </div>
                   <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>업비트 거래소 연동</span>
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>3. 업비트 거래소 API</span>
                     <strong style={{ fontSize: "14px", color: wizardForm.skipUpbit ? "#94a3b8" : "#34d399" }}>
-                      {wizardForm.skipUpbit ? "건너뜀 (가상거래 모드 전용)" : "등록됨 (API 키 연동)"}
+                      {wizardForm.skipUpbit ? "건너뜀 (모의투자 전용)" : "✔ 연동 테스트 통과"}
                     </strong>
                   </div>
                   <div>
-                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>Gemini AI 분석</span>
-                    <strong style={{ fontSize: "14px", color: wizardForm.geminiApiKey ? "#818cf8" : "#94a3b8" }}>
-                      {wizardForm.geminiApiKey ? "등록됨 (듀얼 AI 엔진 가동)" : "미등록 (기본 룰 분석)"}
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>4. AI 시황·뉴스 엔진</span>
+                    <strong style={{ fontSize: "14px", color: wizardForm.geminiApiKey || wizardForm.useLocalOllamaNews ? "#818cf8" : "#94a3b8" }}>
+                      {[
+                        wizardForm.geminiApiKey ? "Gemini ON" : "Gemini 미등록",
+                        wizardForm.useLocalOllamaNews ? `Ollama(${wizardForm.ollamaNewsModel})` : "Ollama OFF",
+                      ].join(" · ")}
+                    </strong>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "11.5px", color: "#64748b", display: "block" }}>4. 실시간 알림 채널</span>
+                    <strong style={{ fontSize: "14px", color: wizardForm.telegramBotToken || wizardForm.discordWebhookUrl ? "#34d399" : "#94a3b8" }}>
+                      {[
+                        wizardForm.telegramBotToken ? "Telegram" : null,
+                        wizardForm.discordWebhookUrl ? "Discord" : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" + ") || "웹 대시보드 기본 알림"}
                     </strong>
                   </div>
                 </div>
@@ -5527,11 +6008,11 @@ export default function App() {
 
                   <div className="wizard-checklist">
                     {[
-                      "설정 파일 생성 완료 (.env 및 config/upbit_config.json)",
+                      "보안 볼트 암호화 저장 완료 (config/upbit_config.json & config/runtime.env)",
                       "데이터베이스 스키마 및 인덱스 자동 설치 완료",
                       "10대 알고리즘 봇 계좌 및 전략 엔진 초기화 완료",
                       "백그라운드 AI 브리핑 및 실시간 시세 워커 기동 완료",
-                      "웹 대시보드 화면 진입 준비 완료",
+                      "인증 세션 발급 및 웹 대시보드 진입 준비 완료",
                     ].map((stepText, idx) => {
                       const isDone = installState.currentStepIndex > idx;
                       const isCur = installState.currentStepIndex === idx;
@@ -5555,6 +6036,11 @@ export default function App() {
                 </div>
               ) : (
                 <div style={{ textAlign: "center", padding: "10px 0" }}>
+                  {installState.error && (
+                    <div style={{ padding: "12px", background: "rgba(239, 68, 68, 0.15)", border: "1px solid #ef4444", borderRadius: "8px", color: "#fca5a5", fontSize: "13px", marginBottom: "14px", textAlign: "left" }}>
+                      ✕ {installState.error}
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="wizard-btn-next"
@@ -5572,7 +6058,7 @@ export default function App() {
                     <span>🚀 설정 저장 및 프로그램 자동 설치·구동 시작</span>
                   </button>
                   <p style={{ fontSize: "12px", color: "#64748b", marginTop: "10px" }}>
-                    클릭 시 설정이 저장되고 DB가 즉시 초기화되며 백그라운드 엔진이 가동됩니다.
+                    클릭 시 영구 볼륨에 설정이 암호화 저장되고 DB 초기화 후 대시보드로 즉시 이동합니다.
                   </p>
                 </div>
               )}
@@ -5581,7 +6067,7 @@ export default function App() {
                 <button
                   type="button"
                   className="wizard-btn-prev"
-                  onClick={() => setWizardStep(3)}
+                  onClick={() => handleGoToWizardStep(4)}
                   disabled={installState.installing}
                 >
                   ◀ 이전 단계
@@ -13684,7 +14170,11 @@ export default function App() {
                     value={backtestForm.market}
                     onChange={(e) => setBacktestForm((p) => ({ ...p, market: e.target.value }))}
                   >
-                    {["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE", "KRW-SUI", "KRW-AVAX", "KRW-SHIB"].map(
+                    {[
+                      "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
+                      "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+                      "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
+                    ].map(
                       (m) => (
                         <option key={m} value={m}>
                           {m}
@@ -14005,7 +14495,11 @@ export default function App() {
                     fetchTradeMarkerChart(next);
                   }}
                 >
-                  {["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE", "KRW-SUI", "KRW-AVAX", "KRW-SHIB"].map(
+                  {[
+                    "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
+                    "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+                    "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
+                  ].map(
                     (m) => (
                       <option key={m} value={m}>
                         {m}

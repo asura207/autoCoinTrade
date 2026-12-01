@@ -51,6 +51,9 @@ ENV_PATH = Path(os.getenv("AUTOCOIN_ENV_PATH") or str(BASE_DIR / ".env"))
 load_dotenv(dotenv_path=ENV_PATH)
 
 CONFIG_PATH = Path(os.getenv("AUTOCOIN_CONFIG_PATH") or str(BASE_DIR / "config" / "upbit_config.json"))
+RUNTIME_ENV_PATH = Path(os.getenv("AUTOCOIN_RUNTIME_ENV_PATH") or str(CONFIG_PATH.parent / "runtime.env"))
+if RUNTIME_ENV_PATH.exists():
+    load_dotenv(dotenv_path=RUNTIME_ENV_PATH, override=True)
 EXAMPLE_CONFIG_PATH = BASE_DIR / "config" / "upbit_config.example.json"
 KST_TZ = timezone(timedelta(hours=9))
 DEFAULT_OLLAMA_BASE_URL = "http://192.168.0.100:11434"

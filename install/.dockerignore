@@ -5,6 +5,7 @@
 data/
 logs/
 config/upbit_config.json
+config/runtime.env
 app/.venv
 app/__pycache__
 app/node_modules
@@ -14,6 +15,7 @@ app/.env
 app/.env.*
 !app/.env.example
 app/config/upbit_config.json
+app/config/runtime.env
 app/data/*.db
 app/data/*.db-wal
 app/data/*.db-shm

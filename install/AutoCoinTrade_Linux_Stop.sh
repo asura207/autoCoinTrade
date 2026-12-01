@@ -28,7 +28,8 @@ echo "=============================================================="
 
 if [ "${1:-}" = "--clean" ]; then
     "${COMPOSE_CMD[@]}" --profile workers down -v
-    echo "[완료] 컨테이너 및 PostgreSQL 볼륨이 모두 정리되었습니다."
+    rm -rf "$INSTALL_DIR/data" "$INSTALL_DIR/config" "$INSTALL_DIR/logs" "$INSTALL_DIR/.env"
+    echo "[완료] 컨테이너, PostgreSQL 볼륨 및 로컬 설정/데이터(./data, ./config, ./.env)가 초기 상태로 완전 초기화되었습니다."
 else
     "${COMPOSE_CMD[@]}" --profile workers down
     echo "[완료] 모든 컨테이너가 종료되었습니다. (DB 및 ./data, ./config 데이터는 안전하게 보존됨)"

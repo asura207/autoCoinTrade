@@ -9,28 +9,46 @@
 
 ---
 
-## ⚡ 비개발자(일반인)를 위한 원클릭 초간편 설치 (`/install` 독립 패키지)
+## ⚡ 비개발자·서버 배포용 Docker 원클릭 패키지 (`/install` 독립 패키지)
 
-> **복잡한 개발 도구, 터미널 명령어, Git 구조를 전혀 몰라도 괜찮습니다!**  
-> 프로젝트 내 생성된 **`/install` 폴더 하나만 가져가면 Windows와 Linux 양쪽에서 더블클릭 한 번으로 설치부터 웹 대시보드 실행까지 자동 완료**됩니다.
+> **개인 API 키나 기존 DB 데이터가 전혀 포함되지 않은 100% 클린 상태로 배포됩니다!**  
+> 프로젝트 내 **`/install` 폴더 하나만 복사하면 Windows / Linux / macOS 어디서든 Docker만으로 백엔드(8001), 보안 프론트엔드(9000), 내장 PostgreSQL 16(5432), SQLite WAL까지 원클릭 구동**되며, 최초 접속 시 단계별 설정 마법사가 자동으로 열립니다.
 
-### 🌟 원클릭 실행 방법 (Windows / Linux)
-1. **Windows 사용자**:
-   - `install/AutoCoinTrade_Windows_Start.bat` 더블 클릭!
-   - 런타임 점검 ➔ 필수 패키지 자동 설치 ➔ 웹 브라우저(`http://localhost:9000`) 자동 실행.
-   - 종료 시: `install/AutoCoinTrade_Windows_Stop.bat` 더블 클릭.
-2. **Linux 사용자**:
-   - 터미널에서 `cd install && ./AutoCoinTrade_Linux_Start.sh` 실행.
-   - 종료 시: `./AutoCoinTrade_Linux_Stop.sh` 실행.
+### 🌟 실행 · 빌드 · 종료 · 완전 초기화 방법
 
-### 🧙 최초 실행 시 Step-by-Step 설정 마법사 자동 실행
-브라우저가 열리면 화면 안내에 따라 4단계를 완료합니다:
-- **Step 1 (기본&보안)**: 입장 코드(기본: `stock`, 원하는 코드로 설정 가능), 시작 거래 모드(안전 가상거래 권장), 운용 시드 설정
-- **Step 2 (데이터베이스)**: **`[📂 DB 없음 (내장 SQLite 자동 사용 — 일반인 권장)]`** 클릭 (별도 DB 설치 필요 없음!)
-- **Step 3 (API 키 연동)**: 업비트 및 Gemini 키 입력 (가상거래만 이용할 경우 건너뛰기 가능)
-- **Step 4 (원클릭 자동 설치)**: `[🚀 설정 저장 및 프로그램 자동 설치·구동]` 클릭 ➔ 3초 후 메인 대시보드 자동 진입!
+1. **Linux / macOS**:
+   ```bash
+   cd install
+   chmod +x *.sh
 
-👉 자세한 사전 준비 가이드(업비트 키 발급, 구글 Gemini 무료 키 발급 등)는 **[install/README.md](install/README.md)** 를 참조하세요.
+   # 1) 원클릭 빌드 및 전체 서비스 기동 (PostgreSQL 16 + Backend + Frontend)
+   ./AutoCoinTrade_Linux_Start.sh
+
+   # 2) 서비스 종료 (DB 및 설정 데이터 보존)
+   ./AutoCoinTrade_Linux_Stop.sh
+
+   # 3) 초기 상태(Step 1)로 완전 리셋 (PostgreSQL 볼륨 + ./data, ./config, ./.env 일괄 삭제)
+   ./AutoCoinTrade_Linux_Stop.sh --clean
+
+   # [선택] Docker 앱 이미지만 단독 빌드 / 오프라인 배포용 .tar 아카이브 추출
+   ./AutoCoinTrade_Linux_Build_Image.sh
+   ./AutoCoinTrade_Linux_Build_Image.sh --save
+   ```
+2. **Windows**:
+   - **시작**: `install/AutoCoinTrade_Windows_Start.bat` 더블 클릭 (컨테이너 자동 기동 후 `http://localhost:9000` 브라우저 오픈)
+   - **종료**: `install/AutoCoinTrade_Windows_Stop.bat` 더블 클릭
+   - **초기 상태 리셋**: 종료 후 `docker compose down -v` 실행 및 `install/data`, `install/config`, `install/.env` 폴더·파일 삭제
+
+### 🧙 최초 실행 시 5단계(Step-by-Step) 설정 마법사 자동 실행
+기동 후 `http://localhost:9000`에 접속하면 로그인 화면 없이 곧바로 **Step 1**부터 시작하며, **각 단계의 필수 입력 및 연동 테스트를 통과해야만 다음 단계로 진행**됩니다(상단 탭 건너뛰기 잠금 적용):
+
+- **Step 1 (기본 & 보안)**: 웹 대시보드 보안 입장 코드(최소 4자 이상 직접 지정), 시작 거래 모드(`안전 모의투자` / `업비트 실거래`), 초기 운용 시드(최소 10만원 이상, 프리셋 제공) 설정
+- **Step 2 (데이터베이스)**: **`📂 내장 SQLite 단독 모드(간편 권장)`** 또는 **`🗄️ PostgreSQL 서버 연동(Docker 내장 PostgreSQL 16 자동 감지 지원)`** 선택 — PostgreSQL 선택 시 `[🔌 DB 서버 연결 테스트]` 통과 필수
+- **Step 3 (거래소 API)**: 업비트 Access/Secret Key 입력 및 **`[🔑 업비트 API 연동 테스트]`**(가용 원화 실시간 확인) — `실거래 모드`는 키 입력·검증 필수, `모의투자 모드`는 건너뛰기 허용
+- **Step 4 (AI & 알림)**: Google Gemini API 키, 로컬 Ollama 뉴스 분석 서버 사용 여부·URL·모델, Telegram/Discord 실시간 알림(선택) 입력 및 **`[🧪 AI · 알림 연동 테스트]`** 지원
+- **Step 5 (설치 및 구동)**: 1~4단계 설정 요약 최종 확인 후 `[🚀 설정 저장 및 프로그램 자동 설치·구동 시작]` 클릭 ➔ 영구 볼륨(`./config/upbit_config.json` AES-256-GCM 암호화 + `./config/runtime.env`)에 저장되어 **컨테이너 재시작 후에도 설정이 영구 유지**되며 즉시 메인 대시보드로 진입합니다.
+
+👉 상세 컨테이너 구성 및 오프라인 이미지 로드 방법은 **[install/README.md](install/README.md)** 를 참조하세요.
 
 ---
 
@@ -84,7 +102,11 @@
   ```
 - **Docker Compose**:
   ```bash
+  # 일반 종료 (데이터 보존)
   docker compose down
+
+  # 볼륨 및 초기 설정까지 완전 초기화 후 Step 1부터 재설정할 때
+  docker compose down -v && rm -rf data config/upbit_config.json config/runtime.env
   ```
 
 ---
@@ -330,10 +352,11 @@ autoCoinTrade/
 
 ---
 
-## ⚙️ 설정 파일 (`config/upbit_config.json`)
+## ⚙️ 설정 파일 (`config/upbit_config.json` & `config/runtime.env`)
 
 ```json
 {
+  "setup_completed": false,
   "access_key": "업비트_OPEN_API_ACCESS_KEY",
   "secret_key": "업비트_OPEN_API_SECRET_KEY",
   "trade_mode": "paper",
@@ -341,7 +364,7 @@ autoCoinTrade/
   "delay_threshold_ms": 800,
   "gemini_api_key": "GOOGLE_GEMINI_API_KEY",
   "gate_code": "stock",
-  "use_local_ollama_news": true,
+  "use_local_ollama_news": false,
   "ollama_base_url": "http://192.168.0.100:11434",
   "ollama_news_model": "qwen3-news",
   "ollama_timeout_ms": 120000,
@@ -355,6 +378,7 @@ autoCoinTrade/
 }
 ```
 
+- **`setup_completed` & `config/runtime.env`**: 최초 기동 시 `false`로 시작하여 5단계 초기 설정 마법사를 유도하며, 마법사 완료 시 `true` 전환 및 영구 볼륨 내 `config/runtime.env`(`0600` 권한)에 환경변수가 보존됩니다.
 - **`trade_mode`**: `"paper"` (가상거래 모의투자 모드) 또는 `"live"` (업비트 실거래 모드)
 - **`live_executor_owner`**: `"node"` (기본값, Node.js 백엔드 단독 실전 주문 권한) — Python 이중 주문 원천 차단
 - **`access_key` / `secret_key` / `gemini_api_key`**: 저장 시 AES-256-GCM 암호화 볼트(`enc:v1:...`, 권한 `0600`)로 자동 보호됩니다.

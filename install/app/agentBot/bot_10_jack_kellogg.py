@@ -619,7 +619,11 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                 tickers_cache = get_cached_tickers()
                 krw_tickers = [t for t in tickers_cache if t.startswith("KRW-")]
                 if not krw_tickers:
-                    krw_tickers = ["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE", "KRW-ADA", "KRW-AVAX", "KRW-SUI"]
+                    krw_tickers = [
+                        "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
+                        "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+                        "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
+                    ]
 
                 top_candidates = krw_tickers[:20]
 

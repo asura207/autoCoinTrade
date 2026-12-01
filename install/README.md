@@ -81,20 +81,24 @@ docker compose up -d --no-build
 
 ---
 
-## 5. 접속 및 초기 설정
+## 5. 접속 및 최초 실행 단계별 온보딩 (5-Step Setup Wizard)
 
 - **웹 대시보드**: `http://localhost:9000`
 - **백엔드 API**: `http://localhost:8001`
-- **기본 입장 코드**: `stock` (`.env`의 `GATE_CODE` 또는 웹 대시보드 `⚙️ 설정`에서 변경 가능)
 - **PostgreSQL 16 접속**: `localhost:5432` / DB: `coin_trader` / User: `coin_trader` (비밀번호는 `.env`의 `PGPASSWORD`)
 
-> 💡 최초 실행 시 `.env.example`이 `.env`로 자동 복사됩니다. 실전 거래 API 키, Gemini API 키, DB 비밀번호 변경이 필요하면 `.env`를 수정한 뒤 `docker compose up -d`로 재적용하거나 웹 대시보드의 초기 설정 마법사를 이용하세요.
+> 🚀 **최초 실행 시 개인 키/DB가 비어 있는 클린 상태로 기동되며, `http://localhost:9000` 접속 시 자동으로 5단계 설정 마법사가 실행됩니다.**
+> 1. **Step 1 (기본 & 보안)**: 웹 대시보드 입장 코드(비밀번호), 시작 모드(모의투자/실거래), 초기 운용 시드 설정
+> 2. **Step 2 (데이터베이스)**: 내장 SQLite 단독 모드 또는 PostgreSQL 서버(Docker 내장 DB 포함) 연결 테스트 및 선택
+> 3. **Step 3 (거래소 API)**: 업비트 Open API 키 입력 및 실시간 계좌 연동 테스트 (모의투자는 건너뛰기 가능, 실거래는 필수)
+> 4. **Step 4 (AI & 알림)**: Google Gemini API 키, 로컬 Ollama 서버, Telegram/Discord 실시간 알림 연동(선택) 및 테스트
+> 5. **Step 5 (설치 및 구동)**: 입력 요약 최종 확인 후 원클릭 암호화 저장(`./config/upbit_config.json`, `./config/runtime.env`), DB 스키마 자동 설치 및 엔진 기동
 
 ---
 
 ## 6. 데이터 영구 보존 경로
 
 - `./data`: SQLite WAL DB(`auto_coin_trade.db`), 세션/암호화 볼트 키
-- `./config`: `upbit_config.json` (API 키 AES-256-GCM 암호화 저장)
+- `./config`: `upbit_config.json` (API 키 AES-256-GCM 암호화 저장), `runtime.env` (초기 마법사 완료 설정 영구 보존)
 - `./logs`: 일자별 로테이션 로그 (`backend.log`, `frontend.log`)
 - Docker Volume `autocoin_pgdata`: PostgreSQL 16 데이터베이스 영구 스토리지

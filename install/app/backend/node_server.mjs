@@ -149,22 +149,37 @@ const DB_PATH = path.join(DATA_DIR, "auto_coin_trade.db");
 const CONFIG_PATH = process.env.AUTOCOIN_CONFIG_PATH || path.join(BASE_DIR, "config", "upbit_config.json");
 const EXAMPLE_CONFIG_PATH = path.join(BASE_DIR, "config", "upbit_config.example.json");
 const ENV_PATH = process.env.AUTOCOIN_ENV_PATH || path.join(BASE_DIR, ".env");
-// [Antigravity-Doc] 외부 dotenv 패키지 없이 .env 파일을 직접 파싱해 미설정 process.env 항목만 채움
-if (fs.existsSync(ENV_PATH)) {
-  const raw = fs.readFileSync(ENV_PATH, "utf-8");
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx !== -1) {
-      const key = trimmed.slice(0, eqIdx).trim();
-      const val = trimmed.slice(eqIdx + 1).trim();
-      if (key && (process.env[key] === undefined || process.env[key] === "")) {
-        process.env[key] = val;
+const RUNTIME_ENV_PATH =
+  process.env.AUTOCOIN_RUNTIME_ENV_PATH || path.join(path.dirname(CONFIG_PATH), "runtime.env");
+
+/**
+ * [Antigravity-Doc] key=value 형식의 env 파일을 파싱하여 process.env에 반영한다.
+ * @param {string} filePath 읽을 env 파일 경로
+ * @param {boolean} [overrideExisting=false] 기존 process.env 값을 덮어쓸지 여부 (Docker 볼륨 영속 설정 복원용)
+ */
+function loadEnvFileIntoProcess(filePath, overrideExisting = false) {
+  if (!filePath || !fs.existsSync(filePath)) return;
+  try {
+    const raw = fs.readFileSync(filePath, "utf-8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx !== -1) {
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim();
+        if (!key) continue;
+        if (overrideExisting || process.env[key] === undefined || process.env[key] === "") {
+          process.env[key] = val;
+        }
       }
     }
-  }
+  } catch {}
 }
+
+// [Antigravity-Doc] 1) 루트 .env 보조 로드 -> 2) 영구 볼륨 config/runtime.env (마법사 완료 설정) 우선 덮어쓰기
+loadEnvFileIntoProcess(ENV_PATH, false);
+loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 // [Antigravity-Doc] HTTP 바인딩 호스트/포트 (기본 127.0.0.1:8001) 및 package.json 기반 앱 버전 로드
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
@@ -299,23 +314,47 @@ function todayDateString() {
 }
 
 /**
- * [Antigravity-Doc] 초기 셋업 마법사 완료 여부를 환경변수 및 `upbit_config.json` 기준으로 판별한다.
- * 미완료 시 프론트엔드가 셋업 마법사로 유도되며 일부 API만 허용된다.
+ * [Antigravity-Doc] 예제 템플릿 플레이스홀더(YOUR_*_HERE 등) 또는 빈 값인지 판별한다.
+ * @param {unknown} rawValue
+ * @param {string[]} [extraPlaceholders=[]]
+ * @returns {boolean}
+ */
+function isSetupPlaceholderValue(rawValue, extraPlaceholders = []) {
+  const v = String(rawValue || "").trim();
+  if (!v) return true;
+  const lower = v.toLowerCase();
+  if (lower.startsWith("your_") && (lower.endsWith("_here") || lower.endsWith("_key"))) return true;
+  return extraPlaceholders.some((p) => v === p || lower === String(p).toLowerCase());
+}
+
+/**
+ * [Antigravity-Doc] 초기 셋업 마법사 완료 여부를 영구 볼륨(`upbit_config.json`, `runtime.env`) 및 명시적 환경변수 기준으로 판별한다.
+ * Docker 기본 환경변수(`ENTRY_CODE=stock`, `PGHOST=postgres` 등)만으로는 완료 처리하지 않아 최초 실행 시 반드시 단계별 온보딩 마법사로 유도한다.
  * @returns {boolean}
  */
 function checkSetupCompleted() {
-  if (process.env.SETUP_COMPLETED === "true") return true;
   if (fs.existsSync(CONFIG_PATH)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
       if (cfg.setup_completed === true) return true;
-      if (cfg.access_key && cfg.access_key !== "YOUR_UPBIT_ACCESS_KEY" && cfg.access_key !== "") return true;
-      if (cfg.gemini_api_key && cfg.gemini_api_key !== "YOUR_GEMINI_API_KEY_HERE" && cfg.gemini_api_key !== "") return true;
+      if (cfg.setup_completed === false) return false;
+      if (!isSetupPlaceholderValue(cfg.access_key, ["YOUR_UPBIT_ACCESS_KEY"])) return true;
+      if (!isSetupPlaceholderValue(cfg.gemini_api_key, ["YOUR_GEMINI_API_KEY_HERE"])) return true;
     } catch {}
   }
-  if (process.env.UPBIT_ACCESS_KEY && process.env.UPBIT_ACCESS_KEY !== "your_upbit_access_key_here" && process.env.UPBIT_ACCESS_KEY !== "") return true;
-  if (process.env.ENTRY_CODE) return true;
-  if (process.env.LOCATION || process.env.PGHOST || process.env.DATABASE_URL) return true;
+  if (fs.existsSync(RUNTIME_ENV_PATH)) {
+    try {
+      const rawRuntime = fs.readFileSync(RUNTIME_ENV_PATH, "utf-8");
+      if (/^SETUP_COMPLETED\s*=\s*(true|1)\s*$/im.test(rawRuntime)) return true;
+    } catch {}
+  }
+  const envFlag = String(process.env.SETUP_COMPLETED || "").trim().toLowerCase();
+  if (envFlag === "true" || envFlag === "1") return true;
+  if (envFlag === "false" || envFlag === "0") return false;
+
+  if (!isSetupPlaceholderValue(process.env.UPBIT_ACCESS_KEY, ["YOUR_UPBIT_ACCESS_KEY", "your_upbit_access_key_here"])) {
+    return true;
+  }
   return false;
 }
 
@@ -345,10 +384,11 @@ export function getDb() {
 const ALL_BOT_IDS = Array.from({ length: 10 }, (_, idx) => `bot_${String(idx + 1).padStart(2, "0")}`);
 const TREND_BREAKOUT_BOT_IDS = new Set(["bot_01", "bot_02", "bot_03", "bot_04", "bot_07", "bot_09"]);
 const MEAN_REVERSION_GRID_BOT_IDS = new Set(["bot_05", "bot_06", "bot_08", "bot_10"]);
-// 실전 매매 루프 · 가상 아레나 · WebSocket 허브가 공통 감시하는 표준 10종목 유니버스
+// 실전 매매 루프 · 가상 아레나 · WebSocket 허브가 공통 감시하는 표준 14종목 유니버스
 const DEFAULT_MONITORED_KRW_MARKETS = [
   "KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE",
   "KRW-SUI", "KRW-AVAX", "KRW-SHIB", "KRW-ADA", "KRW-NEAR",
+  "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
 ];
 const LEGACY_BOT_OVERRIDE_ALIAS = {
   bot_vb: "bot_01",
@@ -8040,30 +8080,48 @@ const server = http.createServer(async (req, res) => {
       }
       const dbMode = (process.env.DB_MODE || "sqlite").trim().toLowerCase();
       const isOuter = (process.env.LOCATION || "local").trim().toLowerCase() === "outer";
+      const isDocker = fs.existsSync("/.dockerenv") || String(process.env.PGHOST || "").trim() === "postgres";
       let entryCodeConfigured = false;
       try {
         const row = await db.prepare("SELECT value FROM system_settings WHERE key = 'entry_code'").get();
         if (row?.value) entryCodeConfigured = true;
       } catch {}
 
+      const rawHost = isOuter
+        ? (process.env.OUTER_PG_HOST || process.env.PGHOST || "127.0.0.1")
+        : (process.env.LOCAL_PG_HOST || process.env.PGHOST || "127.0.0.1");
+
       return sendJson(res, 200, {
         ok: true,
         version: APP_VERSION,
         is_configured: configured,
         current_env: {
+          is_docker: isDocker,
           db_mode: dbMode,
           pg_sync_enabled: process.env.PG_SYNC_ENABLED !== "false",
           trade_mode: isLiveMode() ? "live" : "paper",
           entry_code_configured: entryCodeConfigured,
-          upbit_configured: !!(cfg.access_key && cfg.access_key !== "YOUR_UPBIT_ACCESS_KEY"),
-          gemini_configured: !!(cfg.gemini_api_key && cfg.gemini_api_key !== "YOUR_GEMINI_API_KEY_HERE"),
+          upbit_configured: !isSetupPlaceholderValue(cfg.access_key, ["YOUR_UPBIT_ACCESS_KEY"]),
+          gemini_configured: !isSetupPlaceholderValue(cfg.gemini_api_key, ["YOUR_GEMINI_API_KEY_HERE"]),
           initial_capital: Number(process.env.INITIAL_TOTAL_CAPITAL || 10000000),
           db_config: {
-            host: isOuter ? (process.env.OUTER_PG_HOST || process.env.PGHOST || "127.0.0.1") : (process.env.LOCAL_PG_HOST || process.env.PGHOST || "127.0.0.1"),
+            host: rawHost,
             port: Number(isOuter ? (process.env.OUTER_PG_PORT || process.env.PGPORT || 5432) : (process.env.LOCAL_PG_PORT || process.env.PGPORT || 5432)),
             database: isOuter ? (process.env.OUTER_PG_DATABASE || process.env.PGDATABASE || "coin_trader") : (process.env.LOCAL_PG_DATABASE || process.env.PGDATABASE || "coin_trader"),
             user: isOuter ? (process.env.OUTER_PG_USER || process.env.PGUSER || "coin_trader") : (process.env.LOCAL_PG_USER || process.env.PGUSER || "coin_trader"),
-          }
+            has_default_password: Boolean(process.env.PGPASSWORD && rawHost === String(process.env.PGHOST || "").trim()),
+          },
+          ollama_config: {
+            use_local_ollama_news:
+              cfg.use_local_ollama_news !== undefined
+                ? Boolean(cfg.use_local_ollama_news)
+                : parseBoolFlag(process.env.USE_LOCAL_OLLAMA_NEWS, false),
+            ollama_base_url:
+              cfg.ollama_base_url ||
+              process.env.OLLAMA_BASE_URL ||
+              (isDocker ? "http://host.docker.internal:11434" : DEFAULT_OLLAMA_BASE_URL),
+            ollama_news_model: cfg.ollama_news_model || process.env.OLLAMA_NEWS_MODEL || DEFAULT_OLLAMA_NEWS_MODEL,
+          },
         }
       });
     }
@@ -8077,6 +8135,7 @@ const server = http.createServer(async (req, res) => {
       const isOnboardingMutation =
         pathname === "/api/setup/test-db" ||
         pathname === "/api/setup/test-keys" ||
+        pathname === "/api/setup/test-ai" ||
         pathname === "/api/setup/complete";
       const allowOnboardingUnauth = isOnboardingMutation && !isConfigured;
       if (!authed && !allowOnboardingUnauth) {
@@ -8098,7 +8157,12 @@ const server = http.createServer(async (req, res) => {
       const port = Number(body.port || 5432);
       const database = String(body.database || "coin_trader").trim();
       const user = String(body.user || "coin_trader").trim();
-      const password = String(body.password || "");
+      const rawPassword = String(body.password || "");
+      const password =
+        rawPassword ||
+        (host === String(process.env.PGHOST || "").trim() && process.env.PGPASSWORD
+          ? String(process.env.PGPASSWORD)
+          : "");
 
       const startMs = Date.now();
       const client = new pg.Client({
@@ -8163,13 +8227,14 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // [Antigravity-Doc] POST /api/setup/test-keys — 업비트 Open API(/v1/accounts) 및 Google Gemini API 키 유효성 검증
+    // [Antigravity-Doc] POST /api/setup/test-keys — 업비트 Open API(/v1/accounts) 및 선택적 Google Gemini API 키 유효성 검증
     if (pathname === "/api/setup/test-keys" && req.method === "POST") {
       const body = await readJsonBody(req);
       const upbitAccess = String(body.upbit_access_key || "").trim();
       const upbitSecret = String(body.upbit_secret_key || "").trim();
       const geminiKey = String(body.gemini_api_key || "").trim();
       const skipUpbit = !!body.skip_upbit;
+      const onlyUpbit = !!body.only_upbit;
 
       let upbitResult = { ok: true, skipped: true, message: "업비트 연동 건너뜀 (가상거래 모드)" };
       if (!skipUpbit && upbitAccess && upbitSecret) {
@@ -8184,9 +8249,11 @@ const server = http.createServer(async (req, res) => {
           clearTimeout(timer);
           if (resp.status === 200) {
             const accounts = await resp.json();
+            const krwRow = Array.isArray(accounts) ? accounts.find((a) => a.currency === "KRW") : null;
+            const krwBal = krwRow ? Math.floor(Number(krwRow.balance || 0)).toLocaleString("ko-KR") : "0";
             upbitResult = {
               ok: true,
-              message: `업비트 API 연동 성공 (보유 자산 항목: ${Array.isArray(accounts) ? accounts.length : 0}개)`,
+              message: `업비트 API 연동 성공 (가용 원화: ${krwBal}원 · 보유 항목 ${Array.isArray(accounts) ? accounts.length : 0}개)`,
             };
           } else {
             const errJson = await resp.json().catch(() => ({}));
@@ -8200,6 +8267,13 @@ const server = http.createServer(async (req, res) => {
         }
       } else if (!skipUpbit && (!upbitAccess || !upbitSecret)) {
         upbitResult = { ok: false, error: "업비트 Access Key와 Secret Key를 모두 입력해주세요." };
+      }
+
+      if (onlyUpbit) {
+        return sendJson(res, 200, {
+          ok: upbitResult.ok,
+          upbit: upbitResult,
+        });
       }
 
       let geminiResult = { ok: true, skipped: true, message: "Gemini API 키 미입력 (기본 모드)" };
@@ -8233,11 +8307,101 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // [Antigravity-Doc] POST /api/setup/test-ai — 초기 마법사 Step 4: Gemini API / 로컬 Ollama 서버 / Telegram 봇 연결 검증
+    if (pathname === "/api/setup/test-ai" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const geminiKey = String(body.gemini_api_key || "").trim();
+      const useOllama = Boolean(body.use_local_ollama_news);
+      const ollamaUrl = String(body.ollama_base_url || "").trim().replace(/\/+$/, "");
+      const ollamaModel = String(body.ollama_news_model || "qwen3-news").trim();
+      const tgToken = String(body.telegram_bot_token || "").trim();
+
+      let geminiResult = { ok: true, skipped: true, message: "Gemini 미입력 (룰베이스/보조 엔진 사용)" };
+      if (geminiKey) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 6000);
+          const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`, {
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (resp.status === 200) {
+            geminiResult = { ok: true, message: "Gemini API 인증 성공" };
+          } else {
+            const errJson = await resp.json().catch(() => ({}));
+            geminiResult = { ok: false, error: errJson.error?.message || `Gemini HTTP ${resp.status} 오류` };
+          }
+        } catch (err) {
+          geminiResult = { ok: false, error: `Gemini 연결 실패: ${err.message}` };
+        }
+      }
+
+      let ollamaResult = { ok: true, skipped: true, message: "로컬 Ollama 비활성화" };
+      if (useOllama) {
+        if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(ollamaUrl)) {
+          ollamaResult = { ok: false, error: "유효한 Ollama URL을 입력해주세요 (예: http://host.docker.internal:11434)" };
+        } else {
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            const resp = await fetch(`${ollamaUrl}/api/tags`, { signal: controller.signal });
+            clearTimeout(timer);
+            if (resp.status === 200) {
+              const tagsJson = await resp.json().catch(() => ({}));
+              const models = Array.isArray(tagsJson.models) ? tagsJson.models.map((m) => String(m.name || "")) : [];
+              const hasModel = models.some((m) => m === ollamaModel || m.startsWith(`${ollamaModel}:`));
+              ollamaResult = hasModel
+                ? { ok: true, message: `Ollama 연결 및 모델(${ollamaModel}) 확인 완료` }
+                : { ok: true, message: `Ollama 서버 응답 확인 (모델 '${ollamaModel}'은 설치 목록에서 미감지 — 추후 pull 필요)` };
+            } else {
+              ollamaResult = { ok: false, error: `Ollama 서버 응답 오류 (HTTP ${resp.status})` };
+            }
+          } catch (err) {
+            ollamaResult = { ok: false, error: `Ollama 서버(${ollamaUrl}) 연결 실패: ${err.message}` };
+          }
+        }
+      }
+
+      let telegramResult = { ok: true, skipped: true, message: "Telegram 미입력" };
+      if (tgToken) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/getMe`, {
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          const tgJson = await resp.json().catch(() => ({}));
+          if (resp.status === 200 && tgJson.ok) {
+            telegramResult = { ok: true, message: `Telegram 봇(@${tgJson.result?.username || "확인됨"}) 인증 성공` };
+          } else {
+            telegramResult = { ok: false, error: tgJson.description || "유효하지 않은 Telegram Bot Token" };
+          }
+        } catch (err) {
+          telegramResult = { ok: false, error: `Telegram 연결 실패: ${err.message}` };
+        }
+      }
+
+      const overallOk = geminiResult.ok && ollamaResult.ok && telegramResult.ok;
+      return sendJson(res, 200, {
+        ok: overallOk,
+        gemini: geminiResult,
+        ollama: ollamaResult,
+        telegram: telegramResult,
+      });
+    }
+
     // [Antigravity-Doc] POST /api/setup/complete — 초기 설치 마법사 최종 완료:
-    // config/upbit_config.json 암호화 저장 -> .env 기록(0600) -> DB 스키마 초기화·시드 -> PG 동기화 연결 -> 워커 핫스타트 -> 세션 쿠키 발급
+    // 입력 검증 -> config/upbit_config.json 암호화 저장 -> config/runtime.env & .env 기록 -> DB 초기화·시드 -> 워커 기동 -> 세션 쿠키 발급
     if (pathname === "/api/setup/complete" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const entryCode = String(body.entry_code || "stock").trim();
+      const entryCode = String(body.entry_code || "").trim();
+      if (entryCode.length < 4) {
+        return sendJson(res, 400, {
+          ok: false,
+          message: "보안 입장 코드는 최소 4자 이상 입력해주세요.",
+        });
+      }
       const tradeMode = body.trade_mode === "live" ? "live" : "paper";
       const initialCapital = Math.max(100000, Number(body.initial_capital || 10000000));
       const dbType = body.db_type === "server" ? "server" : "sqlite";
@@ -8245,13 +8409,37 @@ const server = http.createServer(async (req, res) => {
       const upbitAccess = String(body.upbit_access_key || "").trim();
       const upbitSecret = String(body.upbit_secret_key || "").trim();
       const geminiKey = String(body.gemini_api_key || "").trim();
-      const skipUpbit = !!body.skip_upbit;
+      const skipUpbit = tradeMode === "live" ? false : !!body.skip_upbit;
 
-      // 1. config/upbit_config.json 저장 (AES-256-GCM 암호화 볼트 적용)
+      if (tradeMode === "live" && (!upbitAccess || !upbitSecret)) {
+        return sendJson(res, 400, {
+          ok: false,
+          message: "실거래 모드에서는 업비트 Access Key와 Secret Key 입력이 필수입니다.",
+        });
+      }
+
       let existingConfig = {};
       if (fs.existsSync(CONFIG_PATH)) {
         try { existingConfig = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8")); } catch {}
       }
+
+      const useLocalOllama =
+        body.use_local_ollama_news !== undefined
+          ? parseBoolFlag(body.use_local_ollama_news, false)
+          : (existingConfig.use_local_ollama_news ?? false);
+      const ollamaBaseUrl = String(
+        body.ollama_base_url || existingConfig.ollama_base_url || process.env.OLLAMA_BASE_URL || DEFAULT_OLLAMA_BASE_URL
+      )
+        .trim()
+        .replace(/\/+$/, "");
+      const ollamaNewsModel = String(
+        body.ollama_news_model || existingConfig.ollama_news_model || process.env.OLLAMA_NEWS_MODEL || DEFAULT_OLLAMA_NEWS_MODEL
+      ).trim() || DEFAULT_OLLAMA_NEWS_MODEL;
+      const ollamaTimeoutMs = Number(
+        body.ollama_timeout_ms || existingConfig.ollama_timeout_ms || process.env.OLLAMA_TIMEOUT_MS || DEFAULT_OLLAMA_TIMEOUT_MS
+      );
+
+      // 1. config/upbit_config.json 저장 (AES-256-GCM 암호화 볼트 적용, Docker ./config 볼륨 영속)
       saveRuntimeConfig({
         ...existingConfig,
         access_key: skipUpbit ? "" : upbitAccess,
@@ -8260,32 +8448,38 @@ const server = http.createServer(async (req, res) => {
         request_timeout_sec: 5.0,
         delay_threshold_ms: 800,
         gemini_api_key: geminiKey,
-        use_local_ollama_news: existingConfig.use_local_ollama_news ?? true,
-        ollama_base_url: existingConfig.ollama_base_url || process.env.OLLAMA_BASE_URL || DEFAULT_OLLAMA_BASE_URL,
-        ollama_news_model: existingConfig.ollama_news_model || process.env.OLLAMA_NEWS_MODEL || DEFAULT_OLLAMA_NEWS_MODEL,
-        ollama_timeout_ms: Number(existingConfig.ollama_timeout_ms || process.env.OLLAMA_TIMEOUT_MS || DEFAULT_OLLAMA_TIMEOUT_MS),
+        use_local_ollama_news: useLocalOllama,
+        ollama_base_url: ollamaBaseUrl,
+        ollama_news_model: ollamaNewsModel,
+        ollama_timeout_ms: ollamaTimeoutMs,
         setup_completed: true,
       });
 
-      // 2. .env 파일 생성/갱신
-      let envLines = [];
-      if (fs.existsSync(ENV_PATH)) {
-        const rawEnv = fs.readFileSync(ENV_PATH, "utf-8");
-        envLines = rawEnv.split(/\r?\n/);
-      }
+      // 2. .env 및 Docker 영구 볼륨(config/runtime.env) 환경변수 생성/갱신
       const envMap = new Map();
-      for (const line of envLines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-        const eqIdx = trimmed.indexOf("=");
-        if (eqIdx !== -1) {
-          envMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
+      for (const candidatePath of [ENV_PATH, RUNTIME_ENV_PATH]) {
+        if (fs.existsSync(candidatePath)) {
+          try {
+            const rawEnv = fs.readFileSync(candidatePath, "utf-8");
+            for (const line of rawEnv.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed || trimmed.startsWith("#")) continue;
+              const eqIdx = trimmed.indexOf("=");
+              if (eqIdx !== -1) {
+                envMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
+              }
+            }
+          } catch {}
         }
       }
 
       envMap.set("SETUP_COMPLETED", "true");
       envMap.set("DRY_RUN", tradeMode === "paper" ? "True" : "False");
       envMap.set("INITIAL_TOTAL_CAPITAL", String(initialCapital));
+      envMap.set("USE_LOCAL_OLLAMA_NEWS", useLocalOllama ? "true" : "false");
+      envMap.set("OLLAMA_BASE_URL", ollamaBaseUrl);
+      envMap.set("OLLAMA_NEWS_MODEL", ollamaNewsModel);
+      envMap.set("OLLAMA_TIMEOUT_MS", String(ollamaTimeoutMs));
       if (!skipUpbit && upbitAccess) envMap.set("UPBIT_ACCESS_KEY", upbitAccess);
       if (!skipUpbit && upbitSecret) envMap.set("UPBIT_SECRET_KEY", upbitSecret);
       if (geminiKey) envMap.set("GEMINI_API_KEY", geminiKey);
@@ -8301,8 +8495,13 @@ const server = http.createServer(async (req, res) => {
         const port = String(dbConfig.port || "5432").trim();
         const database = String(dbConfig.database || "coin_trader").trim();
         const user = String(dbConfig.user || "coin_trader").trim();
-        const password = String(dbConfig.password || "").trim();
-        const isLocal = host === "127.0.0.1" || host === "localhost";
+        const rawPass = String(dbConfig.password || "").trim();
+        const password =
+          rawPass ||
+          (host === String(process.env.PGHOST || "").trim() && process.env.PGPASSWORD
+            ? String(process.env.PGPASSWORD)
+            : "");
+        const isLocal = host === "127.0.0.1" || host === "localhost" || host === "postgres";
         envMap.set("LOCATION", isLocal ? "local" : "outer");
         envMap.set("PGHOST", host);
         envMap.set("PGPORT", port);
@@ -8322,13 +8521,25 @@ const server = http.createServer(async (req, res) => {
         process.env[k] = v;
       }
 
-      // .env 파일 기록
       let newEnvContent = "";
       for (const [k, v] of envMap.entries()) {
         newEnvContent += `${k}=${v}\n`;
       }
-      fs.writeFileSync(ENV_PATH, newEnvContent, { encoding: "utf-8", mode: 0o600 });
-      fs.chmodSync(ENV_PATH, 0o600);
+
+      // 영구 볼륨 config/runtime.env 기록 (컨테이너 재생성 후에도 설정 보존)
+      try {
+        fs.mkdirSync(path.dirname(RUNTIME_ENV_PATH), { recursive: true });
+        fs.writeFileSync(RUNTIME_ENV_PATH, newEnvContent, { encoding: "utf-8", mode: 0o600 });
+        fs.chmodSync(RUNTIME_ENV_PATH, 0o600);
+      } catch (rtErr) {
+        console.warn("[SetupComplete] runtime.env write warning:", rtErr.message);
+      }
+
+      // 루트 .env 기록 (로컬 직접 구동 환경 호환)
+      try {
+        fs.writeFileSync(ENV_PATH, newEnvContent, { encoding: "utf-8", mode: 0o600 });
+        fs.chmodSync(ENV_PATH, 0o600);
+      } catch {}
 
       // 3. DB 초기화 분기 실행
       const targetDb = getDb();
@@ -8338,14 +8549,50 @@ const server = http.createServer(async (req, res) => {
 
       // 기본 설정 저장 (entry_code 변경 시 구 gate_code 잔존 충돌 방지)
       const now = nowKSTString();
-      await targetDb.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('entry_code', ?, ?)").run(entryCode, now);
+      const upsertSetting = targetDb.prepare(
+        "INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)"
+      );
+      await upsertSetting.run("entry_code", entryCode, now);
       await targetDb.prepare("DELETE FROM system_settings WHERE key = 'gate_code'").run();
-      await targetDb.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('trade_mode', ?, ?)").run(tradeMode, now);
-      await targetDb.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('total_capital', ?, ?)").run(String(initialCapital), now);
-      await targetDb.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('capital_configured', '1', ?)").run(now);
+      await upsertSetting.run("trade_mode", tradeMode, now);
+      await upsertSetting.run("total_capital", String(initialCapital), now);
+      await upsertSetting.run("capital_configured", "1", now);
+      await upsertSetting.run("use_local_ollama_news", String(useLocalOllama), now);
+      await upsertSetting.run("ollama_base_url", ollamaBaseUrl, now);
+      await upsertSetting.run("ollama_news_model", ollamaNewsModel, now);
+      await upsertSetting.run("ollama_timeout_ms", String(ollamaTimeoutMs), now);
+      await upsertSetting.run("ollama_ui_configured", "1", now);
+      invalidateOllamaStatusCache();
+
       if (geminiKey) {
-        await targetDb.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('gemini_api_key', ?, ?)").run(encryptSecret(geminiKey), now);
+        await upsertSetting.run("gemini_api_key", encryptSecret(geminiKey), now);
       }
+
+      // 선택적 알림 설정 저장 (Telegram / Discord)
+      const tgToken = String(body.telegram_bot_token || "").trim();
+      const tgChatId = String(body.telegram_chat_id || "").trim();
+      const discordWebhook = String(body.discord_webhook_url || "").trim();
+      if (tgToken || tgChatId || discordWebhook) {
+        try {
+          await saveNotificationSettings(
+            targetDb,
+            {
+              telegram_bot_token: tgToken,
+              telegram_chat_id: tgChatId,
+              telegram_enabled: Boolean(tgToken && tgChatId),
+              discord_webhook_url: discordWebhook,
+              discord_enabled: Boolean(discordWebhook),
+              notify_on_trade: true,
+              notify_on_risk: true,
+              notify_daily_report: true,
+            },
+            now
+          );
+        } catch (notifErr) {
+          console.warn("[SetupComplete] Notification settings save warning:", notifErr.message);
+        }
+      }
+
       if (initialCapital > 0) {
         try {
           await recalculateAndApplyBotAllocations(Math.floor(initialCapital), null, "live");
@@ -13496,6 +13743,7 @@ if (process.env.AUTOCOIN_LIBRARY_MODE !== "1" && isConfigured) {
 }
 
 export {
+  checkSetupCompleted,
   evaluateWeeklyStrategyChampions,
   getDualAiCandidateModels,
   getSetting,

@@ -11,10 +11,12 @@ FROM node:22-slim AS runtime
 
 ENV NODE_ENV=production \
     TZ=Asia/Seoul \
+    SETUP_COMPLETED=false \
     BACKEND_HOST=0.0.0.0 \
     BACKEND_PORT=8001 \
     DB_MODE=sqlite \
     PG_SYNC_ENABLED=false \
+    USE_LOCAL_OLLAMA_NEWS=false \
     PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
