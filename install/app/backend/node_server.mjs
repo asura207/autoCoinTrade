@@ -10837,10 +10837,13 @@ function getUpbitKrwTickSize(price) {
   if (p >= 500000) return 100;
   if (p >= 100000) return 50;
   if (p >= 10000) return 10;
-  if (p >= 1000) return 1;
+  if (p >= 100) return 1;
   if (p >= 10) return 0.1;
-  if (p >= 1) return 0.001;
-  return 0.0001;
+  if (p >= 1) return 0.01;
+  if (p >= 0.1) return 0.001;
+  if (p >= 0.01) return 0.0001;
+  if (p >= 0.001) return 0.00001;
+  return 0.000001;
 }
 
 /**

@@ -309,6 +309,15 @@ async function postWithRetry(url, bodyObj, { timeoutMs = 4000, maxRetries = 2 } 
  * - data {object} [{}]: 이벤트 상세 수치 및 메타데이터
  * 반환값: {{title: string, text: string}} 포맷된 알림 제목과 본문
  */
+export function formatCoinUnitPriceKrw(rawPrice) {
+  const p = Number(rawPrice || 0);
+  if (!Number.isFinite(p) || p === 0) return "0";
+  const abs = Math.abs(p);
+  if (abs >= 100) return p.toLocaleString("ko-KR", { maximumFractionDigits: 2 });
+  if (abs >= 1) return p.toLocaleString("ko-KR", { maximumFractionDigits: 4 });
+  return p.toLocaleString("ko-KR", { maximumFractionDigits: 8 });
+}
+
 export function formatNotificationMessage(eventType, data = {}) {
   const type = String(eventType || "TEST").toUpperCase();
   const title = data.title || `[autoCoinTrade] ${type}`;
@@ -323,7 +332,7 @@ export function formatNotificationMessage(eventType, data = {}) {
         title: `🔴 [실전 매수 체결] ${data.market || ""}`,
         text: [
           `🔴 [실전 매수 체결] ${data.market || ""} (${data.bot_nickname || data.bot_id || ""})`,
-          `• 체결단가: ${Number(data.price || 0).toLocaleString("ko-KR")}원`,
+          `• 체결단가: ${formatCoinUnitPriceKrw(data.price)}원`,
           `• 주문금액: ${Math.floor(Number(data.amount_krw || 0)).toLocaleString("ko-KR")}원 (수량: ${data.volume || 0})`,
           data.slippage_bps !== undefined ? `• 슬리피지: ${Number(data.slippage_bps).toFixed(2)} bps` : null,
           data.reason ? `• 사유: ${data.reason}` : null,
@@ -338,7 +347,7 @@ export function formatNotificationMessage(eventType, data = {}) {
         title: `${icon} [실전 매도 정산] ${data.market || ""}`,
         text: [
           `${icon} [실전 매도 정산] ${data.market || ""} (${data.bot_nickname || data.bot_id || ""})`,
-          `• 매도단가: ${Number(data.price || 0).toLocaleString("ko-KR")}원`,
+          `• 매도단가: ${formatCoinUnitPriceKrw(data.price)}원`,
           `• 실현손익: ${pnl >= 0 ? "+" : ""}${pnl.toLocaleString("ko-KR")}원 (${Number(data.profit_pct || 0) >= 0 ? "+" : ""}${Number(data.profit_pct || 0).toFixed(2)}%)`,
           data.reason ? `• 청산사유: ${data.reason}` : null,
         ]

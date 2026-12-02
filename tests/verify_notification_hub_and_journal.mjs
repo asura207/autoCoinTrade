@@ -161,16 +161,20 @@ try {
       eventType: "LIVE_SELL",
       botId: "bot_10",
       botName: "잭 켈로그 올라운더봇",
-      market: "KRW-BTC",
-      price: 103500000,
-      profitKrw: 3400,
-      profitPct: 3.4,
-      reason: "LRC 상단 익절",
+      market: "KRW-PEPE",
+      price: 0.00464,
+      profitKrw: 340,
+      profitPct: 4.35,
+      reason: "LRC 중심선 익절",
     },
     { telegramApiBaseUrl: mockBase, webPushBroadcastFn: wpMock }
   );
   assert.equal(sellRes.telegram.sent, true);
   assert.equal(sellRes.discord.sent, true);
+  assert.ok(
+    receivedTelegram[1].body.text.includes("0.00464원"),
+    `Sub-1-KRW price must preserve precision instead of rounding to 0.005원: ${receivedTelegram[1].body.text}`
+  );
   assert.equal(webPushCalls, 2);
   results.push({
     check: "Telegram + Discord + WebPush Dispatch",

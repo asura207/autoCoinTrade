@@ -1579,7 +1579,13 @@ const buy = (reason, extra = {}) => ({ signal: "BUY", reason, ...extra });
 const sell = (reason, extra = {}) => ({ signal: "SELL", reason, ...extra });
 const pctChange = (a, b) => (b > 0 ? ((a - b) / b) * 100 : 0);
 const fmt = (n, d = 2) => Number(n).toFixed(d);
-const ko = (n) => Math.floor(Number(n || 0)).toLocaleString("ko-KR");
+// 100원 미만 저가 코인(PEPE 0.00467원 등)은 정수 내림 시 "0"으로 표시되므로 유효숫자 3자리로 표기
+const ko = (n) => {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v === 0) return "0";
+  if (Math.abs(v) >= 100 || Number.isInteger(v)) return Math.floor(v).toLocaleString("ko-KR");
+  return v.toLocaleString("ko-KR", { maximumSignificantDigits: 3 });
+};
 
 // [Antigravity-Doc] 10대 순수 알고리즘 전략 맵 — LLM/시황 필터 없이 오직 캔들·지표 수식으로만 BUY/SELL/HOLD 판정
 const STRATEGIES = {
