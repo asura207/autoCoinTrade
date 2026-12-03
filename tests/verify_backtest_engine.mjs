@@ -30,8 +30,8 @@ function generateSyntheticCandles(count = 160, mutateAfterIdx = -1) {
     const kstMs = startMs + i * 15 * 60 * 1000 + 9 * 3600 * 1000;
     const iso = new Date(kstMs).toISOString().replace("T", " ").slice(0, 19);
 
-    let wave = Math.sin(i / 6) * 2800 + (i % 19 === 0 ? 3500 : 0) - (i % 13 === 0 ? 2900 : 0);
-    let vol = 1000 + (i % 11 === 0 ? 2400 : (i % 5) * 180);
+    let wave = Math.sin(i / 6) * 2400 + (i % 19 === 0 ? 1800 : 0) - (i % 13 === 0 ? 2900 : 0);
+    let vol = 1000 + (i % 11 === 0 || i % 13 === 0 ? 2400 : (i % 5) * 180);
 
     if (mutateAfterIdx >= 0 && i >= mutateAfterIdx) {
       // Wildly altered future candles to prove zero Look-Ahead Bias
@@ -41,8 +41,8 @@ function generateSyntheticCandles(count = 160, mutateAfterIdx = -1) {
 
     const open = Math.max(5000, Math.round(price));
     const close = Math.max(5000, Math.round(100000 + wave + i * 35));
-    const high = Math.max(open, close) + 700;
-    const low = Math.max(1000, Math.min(open, close) - 650);
+    const high = Math.max(open, close) + 180;
+    const low = Math.max(1000, Math.min(open, close) - 350);
     price = close;
 
     candles.push({

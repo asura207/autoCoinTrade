@@ -13394,6 +13394,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           momentumRank: rankMap,
           market: mkt,
           isLive: true,
+          marketRegime: regimeInfo.marketRegime,
         });
 
         if (sig.signal === "BUY") {

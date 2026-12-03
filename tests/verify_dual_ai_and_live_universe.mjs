@@ -80,6 +80,7 @@ try {
     fetchUpbitTickersMap,
     DEFAULT_MONITORED_KRW_MARKETS,
   } = await import("../backend/node_server.mjs");
+  const { evaluateStrategy } = await import("../backend/common/algo_lab_service.mjs");
   const {
     claimLiveBuyIntentAtomic,
     refundFailedOrCanceledBuyIntentAtomic,
@@ -582,30 +583,103 @@ BTC 일봉 20MA 하회 BEAR 장세. 역추세·눌림목 봇(05, 06, 08, 10)만 
   const tickerMap = new Map([
     ["KRW-NEAR", { market: "KRW-NEAR", trade_price: 4610, signed_change_rate: 0.026, acc_trade_price_24h: 22700000000 }],
   ]);
+  const setupANearMd = {
+    market: "KRW-NEAR",
+    price: 4610,
+    ticker: tickerMap.get("KRW-NEAR"),
+    indicators: {
+      m15: { atr14: 45, ema20: 4540 },
+      kellogg: {
+        today_open: 4480,
+        prev_close: 4490,
+        prev_high: 4600,
+        prev_low: 4320,
+        vwap: 4520,
+        vwap_disparity_pct: 1.99,
+        lrc: { lower: 4400, mid: 4550, upper: 4700, slope: 12.5 },
+        rvol: 1.7,
+        recent_high_20: 4605,
+        recent_low_20: 4350,
+        cur: { opening_price: 4580, high_price: 4615, low_price: 4575, trade_price: 4610 },
+        closed: { opening_price: 4550, high_price: 4585, low_price: 4545, trade_price: 4580 },
+        curBullish: true,
+        closedBullish: true,
+      },
+    },
+  };
+
+  // 5-1. Under BEAR regime (or htfStronglyBearish), Setup A breakout MUST be suppressed while Setup B remains active
+  const bearSetupASig = evaluateStrategy("bot_10", setupANearMd, setupANearMd.indicators, [], {
+    isLive: true,
+    marketRegime: "BEAR",
+  });
+  assert.equal(bearSetupASig.signal, "HOLD", "bot_10 Setup A breakout must be suppressed during BEAR market regime");
+  assert.ok(bearSetupASig.reason.includes("Setup A 보류"), `Expected Setup A hold reason, got: ${bearSetupASig.reason}`);
+
+  const htfBearMd = structuredClone(setupANearMd);
+  htfBearMd.indicators.mtf = { htfStronglyBearish: true };
+  const htfBearSig = evaluateStrategy("bot_10", htfBearMd, htfBearMd.indicators, [], { isLive: true });
+  assert.equal(htfBearSig.signal, "HOLD", "bot_10 Setup A breakout must be suppressed when 1h/4h MTF is strongly bearish");
+
+  // 5-2. Under SIDEWAYS/BULL regime, healthy Setup A (+1.99% VWAP) is allowed, while overextended (+5.40% VWAP) or upper-wick bull trap is blocked
+  const sidewaysOkSig = evaluateStrategy("bot_10", setupANearMd, setupANearMd.indicators, [], {
+    isLive: true,
+    marketRegime: "SIDEWAYS",
+  });
+  assert.equal(sidewaysOkSig.signal, "BUY", "Healthy Setup A breakout must succeed in non-BEAR regime");
+  assert.equal(sidewaysOkSig.setup, "A");
+
+  const overextMd = structuredClone(setupANearMd);
+  overextMd.price = 4490;
+  overextMd.indicators.kellogg.vwap = 4260;
+  overextMd.indicators.kellogg.vwap_disparity_pct = 5.4;
+  overextMd.indicators.kellogg.lrc.upper = 4600;
+  overextMd.indicators.kellogg.recent_high_20 = 4480;
+  overextMd.indicators.kellogg.cur = { opening_price: 4400, high_price: 4495, low_price: 4395, trade_price: 4490 };
+  const overextSig = evaluateStrategy("bot_10", overextMd, overextMd.indicators, [], {
+    isLive: true,
+    marketRegime: "SIDEWAYS",
+  });
+  assert.equal(overextSig.signal, "HOLD", "Overextended Setup A (+5.4% above VWAP) must be blocked");
+  assert.ok(overextSig.reason.includes("Setup A 과열 차단"), `Expected overextension reason, got: ${overextSig.reason}`);
+
+  const wickTrapMd = structuredClone(setupANearMd);
+  wickTrapMd.indicators.kellogg.cur = { opening_price: 4580, high_price: 4680, low_price: 4575, trade_price: 4610 }; // 66.7% upper wick
+  const wickTrapSig = evaluateStrategy("bot_10", wickTrapMd, wickTrapMd.indicators, [], {
+    isLive: true,
+    marketRegime: "SIDEWAYS",
+  });
+  assert.equal(wickTrapSig.signal, "HOLD", "Upper-wick bull trap Setup A must be blocked");
+  assert.ok(wickTrapSig.reason.includes("가짜돌파 차단"), `Expected bull-trap reason, got: ${wickTrapSig.reason}`);
+
+  // 5-3. Under BEAR / REDUCE_SIZE (50%), bot_10 executes Setup B dip-reversion live buy on KRW-NEAR
+  const dipTickerMap = new Map([
+    ["KRW-NEAR", { market: "KRW-NEAR", trade_price: 4405, signed_change_rate: -0.025, acc_trade_price_24h: 22700000000 }],
+  ]);
   const mdMap = new Map([
     [
       "KRW-NEAR",
       {
         market: "KRW-NEAR",
-        price: 4610,
-        ticker: tickerMap.get("KRW-NEAR"),
+        price: 4405,
+        ticker: dipTickerMap.get("KRW-NEAR"),
         indicators: {
           m15: { atr14: 45 },
           kellogg: {
-            today_open: 4480,
-            prev_close: 4490,
+            today_open: 4520,
+            prev_close: 4520,
             prev_high: 4600,
             prev_low: 4320,
             vwap: 4520,
-            vwap_disparity_pct: 1.99,
-            lrc: { lower: 4400, mid: 4550, upper: 4700, slope: 12.5 },
-            rvol: 1.7, // >= live threshold 1.6 (previously missed under 2.0)
-            recent_high_20: 4605,
-            recent_low_20: 4350,
-            cur: { opening_price: 4580, high_price: 4615, low_price: 4575, trade_price: 4610 },
-            closed: { opening_price: 4550, high_price: 4585, low_price: 4545, trade_price: 4580 },
+            vwap_disparity_pct: -2.54,
+            lrc: { lower: 4400, mid: 4490, upper: 4580, slope: -4.2 },
+            rvol: 2.1,
+            recent_high_20: 4580,
+            recent_low_20: 4395,
+            cur: { opening_price: 4396, high_price: 4410, low_price: 4395, trade_price: 4405 },
+            closed: { opening_price: 4430, high_price: 4435, low_price: 4398, trade_price: 4400 },
             curBullish: true,
-            closedBullish: true,
+            closedBullish: false,
           },
         },
       },
@@ -616,20 +690,21 @@ BTC 일봉 20MA 하회 BEAR 장세. 역추세·눌림목 봇(05, 06, 08, 10)만 
     skipUpbitApi: true,
     skipDelay: true,
     ignoreCooldown: true,
-    tickerMapOverride: tickerMap,
+    tickerMapOverride: dipTickerMap,
     mdMapOverride: mdMap,
-    rankMapOverride: { "KRW-NEAR": { rank: 1, momentumPct: 2.6 } },
+    rankMapOverride: { "KRW-NEAR": { rank: 1, momentumPct: -2.5 } },
   });
 
   const nearTrade = await db
-    .prepare("SELECT bot_id, market, buy_amount, status FROM trades WHERE bot_id = 'bot_10' AND market = 'KRW-NEAR' ORDER BY id DESC LIMIT 1")
+    .prepare("SELECT bot_id, market, buy_amount, buy_reason, status FROM trades WHERE bot_id = 'bot_10' AND market = 'KRW-NEAR' ORDER BY id DESC LIMIT 1")
     .get();
-  assert.ok(nearTrade, "bot_10 MUST execute live buy on KRW-NEAR under REDUCE_SIZE (50%) + RVOL 1.7x");
+  assert.ok(nearTrade, "bot_10 MUST execute Setup B live buy on KRW-NEAR under BEAR / REDUCE_SIZE (50%)");
+  assert.ok(String(nearTrade.buy_reason || "").includes("Setup B"), `Expected Setup B buy, got: ${nearTrade.buy_reason}`);
   assert.ok(Number(nearTrade.buy_amount) >= 5000, `Expected >= 5,000 KRW order, got ${nearTrade.buy_amount}`);
   report.push({
     check: "LiveUniverseKrwNearAndBot10Buy",
     status: "PASS",
-    detail: `bot_10 live bought ${nearTrade.market} (${nearTrade.buy_amount} KRW) under BEAR/REDUCE_SIZE 50%`,
+    detail: `BEAR Setup A blocked, overext/wick blocked, Setup B live bought ${nearTrade.market} (${nearTrade.buy_amount} KRW)`,
   });
 
   console.log("\n=== Dual AI Risk-Alert Fix & 10-Coin Live Universe Verification ===");

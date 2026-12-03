@@ -1533,6 +1533,7 @@ export const ARENA_BOT_DEFS = [
       rvol_dip: 1.3,
       vwap_gap_arena: 2.0,
       vwap_gap_live: 2.0,
+      max_vwap_breakout_gap_pct: 4.2,
       min_lrc_tp_pct: 1.1,
       trailing_stop_pct: 1.0,
       order_ratio: 0.3,
@@ -1975,8 +1976,16 @@ const STRATEGIES = {
     // ==========================================
     // 2. 신규 매수 진입 평가 (Setup A & Setup B)
     // ==========================================
+    const maxBreakoutVwapGapPct = Number.isFinite(Number(params.max_vwap_breakout_gap_pct))
+      ? Math.abs(Number(params.max_vwap_breakout_gap_pct))
+      : 4.2;
+    const normRegime = String(options.marketRegime || "").trim().toUpperCase();
+    const isBearRegime = normRegime === "BEAR";
+    const isHtfBearish = options.enforceMtf !== false && Boolean(ind?.mtf?.htfStronglyBearish);
+    const allowSetupA = !isBearRegime && !isHtfBearish;
+    let setupABlockReason = "";
 
-    // Setup A [Breakout Long - 추세 돌파 진입]
+    // Setup A [Breakout Long - 추세 돌파 진입 (약세장/상위타임프레임 하락추세 및 VWAP 과열·윗꼬리 가짜돌파 차단)]
     const roomToUpperPct = price > 0 ? ((k.lrc.upper - price) / price) * 100 : 0;
     const setupA_trend = (k.today_open > 0 ? price > k.today_open : true) && price > k.vwap;
     const setupA_slope = k.lrc.slope > 0 && price < k.lrc.upper && roomToUpperPct >= minLrcTpPct;
@@ -1985,14 +1994,26 @@ const STRATEGIES = {
     const setupA_vol = k.rvol >= rvolBreakoutTh;
 
     if (setupA_trend && setupA_slope && setupA_break && setupA_vol) {
-      return buy(
-        `[Setup A 돌파] VWAP 지지(${ko(k.vwap)}) & 전고점 돌파 · RVOL ${fmt(k.rvol, 1)}배 · LRC 기울기 +${fmt(k.lrc.slope, 2)}`,
-        {
-          setup: "A",
-          splitIndex: 1,
-          order_ratio: 0.3,
-        }
-      );
+      const vwapGapPct = k.vwap > 0 ? ((price - k.vwap) / k.vwap) * 100 : Number(k.vwap_disparity_pct || 0);
+      const wickFilter = checkUpperWickAndOverextension(k.cur || k.closed, price, ind.m15?.ema20 || null, k.vwap);
+      if (!allowSetupA) {
+        setupABlockReason = isBearRegime
+          ? `[Setup A 보류] AI 약세장(BEAR) 돌파 추격 차단 · Setup B 반등만 감시`
+          : `[Setup A 보류] 상위 타임프레임(1h/4h) 하락 추세 돌파 차단 · Setup B 반등만 감시`;
+      } else if (vwapGapPct >= maxBreakoutVwapGapPct) {
+        setupABlockReason = `[Setup A 과열 차단] VWAP 대비 +${fmt(vwapGapPct)}% ≥ +${fmt(maxBreakoutVwapGapPct, 1)}% 고점 추격 금지`;
+      } else if (!wickFilter.ok) {
+        setupABlockReason = `[Setup A 가짜돌파 차단] ${wickFilter.reason}`;
+      } else {
+        return buy(
+          `[Setup A 돌파] VWAP 지지(${ko(k.vwap)}) & 전고점 돌파 · RVOL ${fmt(k.rvol, 1)}배 · LRC 기울기 +${fmt(k.lrc.slope, 2)}`,
+          {
+            setup: "A",
+            splitIndex: 1,
+            order_ratio: 0.3,
+          }
+        );
+      }
     }
 
     // Setup B [Dip Reversion Long - 과매도 이격 반등 1차 진입]
@@ -2013,6 +2034,10 @@ const STRATEGIES = {
           order_ratio: 0.15,
         }
       );
+    }
+
+    if (setupABlockReason) {
+      return hold(setupABlockReason);
     }
 
     return hold(

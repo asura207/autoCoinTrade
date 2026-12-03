@@ -251,6 +251,8 @@ def evaluate_jack_kellogg_strategy(
     is_live: bool = False,
     peak_price: float = 0.0,
     params: Optional[Dict[str, Any]] = None,
+    market_regime: str = "",
+    htf_bearish: bool = False,
 ) -> Dict[str, Any]:
     """
     잭 켈로그 순수 수식 매매 시그널 판별 (가상/실전 공용)
@@ -266,6 +268,7 @@ def evaluate_jack_kellogg_strategy(
     if raw_dip_gap is None:
         raw_dip_gap = params.get("vwap_gap", 2.0)
     dip_gap_th = -abs(float(raw_dip_gap))
+    max_breakout_vwap_gap_pct = abs(float(params.get("max_vwap_breakout_gap_pct", 4.2)))
     trailing_pct = float(params.get("trailing_stop_pct", 1.0))
     min_lrc_tp_pct = float(params.get("min_lrc_tp_pct", 1.1))
 
@@ -384,26 +387,51 @@ def evaluate_jack_kellogg_strategy(
     lrc = k["lrc"]
 
     # [Antigravity-Doc] Setup A 조건: 당일시가·VWAP 상단 + LRC 양의 기울기 & 상단 미도달 + 최근 20봉/전일 고점 돌파(0.2% 허용) + RVOL 돌파 임계치 이상
-    # Setup A [Breakout Long - 추세 돌파 진입]
+    # (단, 약세장 BEAR / 상위 타임프레임 하락 추세이거나 VWAP 과열(+4.2% 이상) / 윗꼬리 가짜돌파 구간에서는 돌파 추격 차단)
+    norm_regime = str(market_regime or "").strip().upper()
+    allow_setup_a = (norm_regime != "BEAR") and (not bool(htf_bearish))
+    setup_a_block_reason = ""
+    room_to_upper_pct = ((lrc["upper"] - price) / price) * 100.0 if price > 0 else 0.0
     setup_a_trend = (price > k["today_open"] if k["today_open"] > 0 else True) and (price > k["vwap"])
-    setup_a_slope = lrc["slope"] > 0 and price < lrc["upper"]
+    setup_a_slope = lrc["slope"] > 0 and price < lrc["upper"] and room_to_upper_pct >= min_lrc_tp_pct
     setup_a_break = (k["recent_high_20"] > 0 and price >= k["recent_high_20"] * 0.998) or (k["prev_high"] > 0 and price >= k["prev_high"] * 0.998)
     setup_a_vol = k["rvol"] >= rvol_breakout_th
 
     if setup_a_trend and setup_a_slope and setup_a_break and setup_a_vol:
-        return {
-            "signal": "BUY",
-            "reason": f"[Setup A 돌파] VWAP({k['vwap']:,.0f}) 지지 & 전고점 돌파 · RVOL {k['rvol']:.1f}배 · LRC 기울기 +{lrc['slope']:.2f}",
-            "setup": "A",
-            "split_index": 1,
-            "order_ratio": 0.3,
-        }
+        vwap_gap_pct = ((price - k["vwap"]) / k["vwap"]) * 100.0 if k["vwap"] > 0 else float(k.get("vwap_disparity_pct", 0.0))
+        c_high = float(k.get("cur_high", price))
+        c_low = float(k.get("cur_low", price))
+        c_open = float(k.get("cur_open", price))
+        c_close = float(k.get("cur_close", price))
+        c_len = c_high - c_low
+        upper_wick_ratio = ((c_high - max(c_open, c_close)) / c_len) if c_len > 0 else 0.0
+        top_close_dist = ((c_high - c_close) / c_len) if c_len > 0 else 0.0
+
+        if not allow_setup_a:
+            setup_a_block_reason = (
+                "[Setup A 보류] AI 약세장(BEAR) 돌파 추격 차단 · Setup B 반등만 감시"
+                if norm_regime == "BEAR"
+                else "[Setup A 보류] 상위 타임프레임 하락 추세 돌파 차단 · Setup B 반등만 감시"
+            )
+        elif vwap_gap_pct >= max_breakout_vwap_gap_pct:
+            setup_a_block_reason = f"[Setup A 과열 차단] VWAP 대비 +{vwap_gap_pct:.2f}% ≥ +{max_breakout_vwap_gap_pct:.1f}% 고점 추격 금지"
+        elif upper_wick_ratio > 0.45 or top_close_dist > 0.35:
+            setup_a_block_reason = f"[Setup A 가짜돌파 차단] 윗꼬리 {upper_wick_ratio * 100:.1f}% / 고점대비 {top_close_dist * 100:.1f}%"
+        else:
+            return {
+                "signal": "BUY",
+                "reason": f"[Setup A 돌파] VWAP({k['vwap']:,.0f}) 지지 & 전고점 돌파 · RVOL {k['rvol']:.1f}배 · LRC 기울기 +{lrc['slope']:.2f}",
+                "setup": "A",
+                "split_index": 1,
+                "order_ratio": 0.3,
+            }
 
     # [Antigravity-Doc] Setup B 조건: VWAP 과대 하락 이격 + LRC 하단(-2σ) 터치 + 양봉 전환/직전 종가 상회 반등 확인 + RVOL 반등 임계치 이상
     # Setup B [Dip Reversion Long - 과매도 이격 반등 1차 진입]
+    room_to_mid_pct = ((lrc["mid"] - price) / price) * 100.0 if price > 0 else 0.0
     min_low = min(k["cur_low"], k["closed_low"])
     setup_b_dip = k["vwap_disparity_pct"] <= dip_gap_th
-    setup_b_lrc = min_low <= lrc["lower"] * 1.002
+    setup_b_lrc = min_low <= lrc["lower"] * 1.002 and price < lrc["mid"] and room_to_mid_pct >= min_lrc_tp_pct
     setup_b_rebound = k["cur_bullish"] or (price > k["closed_close"])
     setup_b_vol = k["rvol"] >= rvol_dip_th
 
@@ -414,6 +442,12 @@ def evaluate_jack_kellogg_strategy(
             "setup": "B",
             "split_index": 1,
             "order_ratio": 0.15,
+        }
+
+    if setup_a_block_reason:
+        return {
+            "signal": "HOLD",
+            "reason": setup_a_block_reason,
         }
 
     return {
@@ -626,6 +660,16 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                     ]
 
                 top_candidates = krw_tickers[:20]
+                cur_market_regime = ""
+                try:
+                    with get_db_connection(db_path) as rconn:
+                        rrow = rconn.execute(
+                            "SELECT market_regime FROM market_regime_filter ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                        if rrow:
+                            cur_market_regime = str(rrow[0] or "").strip().upper()
+                except Exception:
+                    cur_market_regime = ""
 
                 for ticker in top_candidates:
                     if stop_event.is_set():
@@ -651,11 +695,25 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                     if not k:
                         continue
 
+                    day_bearish = (
+                        df_day is not None
+                        and len(df_day) >= 20
+                        and cur_price < float(df_day["close"].tail(20).mean())
+                    )
+                    df_60m = get_cached_ohlcv(ticker, interval="minute60", count=65)
+                    m60_bearish = False
+                    if df_60m is not None and len(df_60m) >= 60:
+                        ema20_60 = float(df_60m["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                        ema60_60 = float(df_60m["close"].ewm(span=60, adjust=False).mean().iloc[-1])
+                        m60_bearish = ema20_60 < ema60_60
+
                     eval_res = evaluate_jack_kellogg_strategy(
                         k,
                         cur_price,
                         open_positions=[],
                         is_live=not is_dry_run(),
+                        market_regime=cur_market_regime,
+                        htf_bearish=bool(day_bearish and m60_bearish),
                     )
 
                     # [Antigravity-Doc] BUY 시그널 발생 시 Setup A(30%) 또는 Setup B(15%) 비율로 예산 산정 -> can_enter_position 검증 -> execute_buy_order 실행
