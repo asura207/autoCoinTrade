@@ -297,6 +297,44 @@ class TestPythonQaVerification(unittest.TestCase):
         )
         self.assertIn(eval_res["signal"], ("HOLD", "SELL", "BUY"))
 
+        # Setup B tightened -1.3% stop-loss & HIGH_VOLATILITY_SHOCK panic-block verification
+        k_dip = {
+            "today_open": 1000.0,
+            "prev_high": 1020.0,
+            "prev_low": 900.0,
+            "recent_high_20": 1010.0,
+            "vwap": 1000.0,
+            "vwap_disparity_pct": -3.0,
+            "rvol": 2.0,
+            "cur_open": 965.0,
+            "cur_high": 972.0,
+            "cur_low": 958.0,
+            "cur_close": 970.0,
+            "closed_low": 959.0,
+            "closed_close": 966.0,
+            "cur_bullish": True,
+            "lrc": {"lower": 960.0, "mid": 985.0, "upper": 1010.0, "slope": -0.5},
+        }
+        shock_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_dip, 970.0, open_positions=[], is_live=True, market_regime="HIGH_VOLATILITY_SHOCK"
+        )
+        self.assertEqual(shock_res["signal"], "HOLD")
+        self.assertIn("HIGH_VOLATILITY_SHOCK", shock_res["reason"])
+
+        bear_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_dip, 970.0, open_positions=[], is_live=True, market_regime="BEAR"
+        )
+        self.assertEqual(bear_res["signal"], "BUY")
+
+        stop_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_dip,
+            986.5,
+            open_positions=[{"avg_buy_price": 1000.0, "volume": 1.0, "buy_amount": 1000.0, "buy_reason": "[Setup B 반등 1차]"}],
+            is_live=True,
+        )
+        self.assertEqual(stop_res["signal"], "SELL")
+        self.assertIn("-1.3%", stop_res["reason"])
+
     def test_07_llm_filter_worker_bool_parsing_and_btc_failsafe(self):
         raw_json = json.dumps(
             {

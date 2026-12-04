@@ -1535,6 +1535,8 @@ export const ARENA_BOT_DEFS = [
       vwap_gap_live: 2.0,
       max_vwap_breakout_gap_pct: 4.2,
       min_lrc_tp_pct: 1.1,
+      setup_b_stop_loss_pct: 1.3,
+      setup_b_scale_in_pct: 0.8,
       trailing_stop_pct: 1.0,
       order_ratio: 0.3,
       max_positions: 3,
@@ -1883,6 +1885,14 @@ const STRATEGIES = {
       : -2.0;
     const trailingPct = Number.isFinite(Number(params.trailing_stop_pct)) ? Number(params.trailing_stop_pct) : 1.0;
     const minLrcTpPct = Number.isFinite(Number(params.min_lrc_tp_pct)) ? Number(params.min_lrc_tp_pct) : 1.1;
+    const setupBStopLossPct = Number.isFinite(Number(params.setup_b_stop_loss_pct))
+      ? Math.abs(Number(params.setup_b_stop_loss_pct))
+      : 1.3;
+    const setupBScaleInPct = Number.isFinite(Number(params.setup_b_scale_in_pct))
+      ? Math.abs(Number(params.setup_b_scale_in_pct))
+      : 0.8;
+    const normRegime = String(options.marketRegime || "").trim().toUpperCase();
+    const isShockRegime = normRegime === "HIGH_VOLATILITY_SHOCK";
 
     // ==========================================
     // 1. 보유 포지션 매도 / 익절 / 손절 평가
@@ -1899,7 +1909,7 @@ const STRATEGIES = {
       const isBreakout = hasExplicitBreakout || (!hasExplicitDip && !inferredDip);
       const isDip = hasExplicitDip || inferredDip;
 
-      // (1) 기계적 기준선 손절 (Key Level Hard Stop — 손익비 개선: Setup A -1.4%, Setup B -1.8%)
+      // (1) 기계적 기준선 손절 (Key Level Hard Stop — 손익비 개선: Setup A -1.4%, Setup B -1.3%)
       if (isBreakout) {
         const brokeBelowKeyLevels =
           k.today_open > 0 &&
@@ -1922,14 +1932,14 @@ const STRATEGIES = {
         if (brokePrevLow) {
           return sell(`[Setup B 손절] 전일 저가(${ko(k.prev_low)}) 하향 이탈 손절 (수익률 ${fmt(totalPnlPct)}%)`);
         }
-        if (totalPnlPct <= -1.8) {
-          return sell(`[Setup B 손절] 평단가 대비 -1.8% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
+        if (totalPnlPct <= -setupBStopLossPct) {
+          return sell(`[Setup B 손절] 평단가 대비 -${fmt(setupBStopLossPct, 1)}% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
         }
       }
 
       if (!isBreakout && !isDip) {
-        if (totalPnlPct <= -1.8) {
-          return sell(`[기계적 기준선 손절] 평단가 대비 -1.8% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
+        if (totalPnlPct <= -setupBStopLossPct) {
+          return sell(`[기계적 기준선 손절] 평단가 대비 -${fmt(setupBStopLossPct, 1)}% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
         }
       }
 
@@ -1956,12 +1966,12 @@ const STRATEGIES = {
         return sell(`[트레일링 스탑] 고점 대비 -${trailingPct}% 반락 익절 (수익률 ${totalPnlPct >= 0 ? "+" : ""}${fmt(totalPnlPct)}%)`);
       }
 
-      // (5) Setup B 2차 분할 매수 (Scaling-In): -1.8% 손절 이전(-1.2%~-1.8%) 전일 저가 지지 반등 시 추가 분할 매수
-      if (isDip && held.length === 1) {
+      // (5) Setup B 2차 분할 매수 (Scaling-In): 충격장(HIGH_VOLATILITY_SHOCK)에서는 추가 물타기 차단, 평시 -0.8%~-1.3% 전일 저가 지지 반등 시 분할 매수
+      if (isDip && held.length === 1 && !isShockRegime) {
         const firstBuyPrice = Number(held[0].avg_buy_price);
         const dropPct = pctChange(price, firstBuyPrice);
         const hasRebound = k.curBullish || price > Number(k.closed.trade_price);
-        if (dropPct <= -1.2 && totalPnlPct > -1.8 && hasRebound && (k.prev_low === 0 || price >= k.prev_low)) {
+        if (dropPct <= -setupBScaleInPct && totalPnlPct > -setupBStopLossPct && hasRebound && (k.prev_low === 0 || price >= k.prev_low)) {
           return buy(`[Setup B 2차 분할 매수] 1차 진입가 대비 ${fmt(dropPct)}% 추가 하락 지지 반등 분할 매수 (Scaling-In)`, {
             setup: "B",
             splitIndex: 2,
@@ -1979,8 +1989,7 @@ const STRATEGIES = {
     const maxBreakoutVwapGapPct = Number.isFinite(Number(params.max_vwap_breakout_gap_pct))
       ? Math.abs(Number(params.max_vwap_breakout_gap_pct))
       : 4.2;
-    const normRegime = String(options.marketRegime || "").trim().toUpperCase();
-    const isBearRegime = normRegime === "BEAR";
+    const isBearRegime = normRegime === "BEAR" || isShockRegime;
     const isHtfBearish = options.enforceMtf !== false && Boolean(ind?.mtf?.htfStronglyBearish);
     const allowSetupA = !isBearRegime && !isHtfBearish;
     let setupABlockReason = "";
@@ -2026,6 +2035,9 @@ const STRATEGIES = {
     const setupB_vol = k.rvol >= rvolDipTh;
 
     if (setupB_dip && setupB_lrc && setupB_rebound && setupB_vol) {
+      if (isShockRegime) {
+        return hold(`[Setup B 보류] 충격장(HIGH_VOLATILITY_SHOCK) 패닉 투매 칼날 잡기 차단`);
+      }
       return buy(
         `[Setup B 반등 1차] LRC 하단(-2σ ${ko(k.lrc.lower)}) 터치 반등 · VWAP 이격 ${fmt(k.vwap_disparity_pct)}% · RVOL ${fmt(k.rvol, 1)}배`,
         {

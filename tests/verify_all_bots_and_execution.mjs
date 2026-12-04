@@ -548,19 +548,48 @@ async function runTests() {
       "HOLD",
       "bot_10 must HOLD immediately after Setup B 1차 BUY"
     );
-    // Setup B 2차 scaling-in (-1.38% drop with bounce above prev_low) MUST now be reachable!
+    // HIGH_VOLATILITY_SHOCK must block Setup B 1차 entry (prevent catching falling knives)
+    const b10ShockBlock = evaluateStrategy("bot_10", packs.mdBot10, packs.mdBot10.indicators, [], {
+      isLive: true,
+      marketRegime: "HIGH_VOLATILITY_SHOCK",
+    });
+    assert.equal(b10ShockBlock.signal, "HOLD", `bot_10 Setup B 1차 MUST be blocked in HIGH_VOLATILITY_SHOCK, got: ${b10ShockBlock.reason}`);
+    assert.ok(String(b10ShockBlock.reason || "").includes("HIGH_VOLATILITY_SHOCK"));
+
+    // Setup B 2차 scaling-in (-0.96% drop with bounce above prev_low) MUST be reachable in normal/BEAR regime
     const b10ScaleInd = structuredClone(packs.mdBot10.indicators);
     b10ScaleInd.kellogg.prev_low = 920;
     b10ScaleInd.kellogg.curBullish = true;
     const b10ScaleBuy = evaluateStrategy(
+      "bot_10",
+      { market: "KRW-SUI", price: 930 },
+      b10ScaleInd,
+      [{ id: 1, avg_buy_price: 939, buy_amount: 10000, volume: "10.649627", buy_reason: b10Buy1.reason }],
+      { isLive: true, marketRegime: "BEAR" }
+    );
+    assert.equal(b10ScaleBuy.signal, "BUY", `bot_10 Setup B 2차 scaling-in at -0.96% should BUY, got: ${b10ScaleBuy.reason}`);
+    assert.equal(b10ScaleBuy.splitIndex, 2);
+
+    // Setup B 2차 scaling-in MUST be blocked in HIGH_VOLATILITY_SHOCK
+    const b10ScaleShockHold = evaluateStrategy(
+      "bot_10",
+      { market: "KRW-SUI", price: 930 },
+      b10ScaleInd,
+      [{ id: 1, avg_buy_price: 939, buy_amount: 10000, volume: "10.649627", buy_reason: b10Buy1.reason }],
+      { isLive: true, marketRegime: "HIGH_VOLATILITY_SHOCK" }
+    );
+    assert.equal(b10ScaleShockHold.signal, "HOLD", `bot_10 Setup B 2차 MUST be blocked in HIGH_VOLATILITY_SHOCK, got: ${b10ScaleShockHold.reason}`);
+
+    // Setup B tightened hard stop (-1.3%): -1.38% drop (926 vs 939) MUST now trigger SELL
+    const b10TightStop = evaluateStrategy(
       "bot_10",
       { market: "KRW-SUI", price: 926 },
       b10ScaleInd,
       [{ id: 1, avg_buy_price: 939, buy_amount: 10000, volume: "10.649627", buy_reason: b10Buy1.reason }],
       { isLive: true }
     );
-    assert.equal(b10ScaleBuy.signal, "BUY", `bot_10 Setup B 2차 scaling-in at -1.38% should BUY, got: ${b10ScaleBuy.reason}`);
-    assert.equal(b10ScaleBuy.splitIndex, 2);
+    assert.equal(b10TightStop.signal, "SELL", `bot_10 Setup B at -1.38% MUST trigger -1.3% stop-loss, got: ${b10TightStop.reason}`);
+    assert.ok(String(b10TightStop.reason || "").includes("-1.3%"));
 
     // Setup A 돌파: LRC 상단 여지 >= 0.6% 시 매수, < 0.6% 차단, 익절 시 +0.6% 마진 확인
     const mkSetupAInd = ({ price, lrcUpper }) => ({
