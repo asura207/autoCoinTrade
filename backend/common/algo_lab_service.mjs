@@ -1525,7 +1525,7 @@ export const ARENA_BOT_DEFS = [
     strategy_rule: "VWAP/회귀 채널 멀티 레짐 ALLOW, 패닉 쇼크 BLOCK",
     description: "4대 핵심 지표(VWAP, 20봉 선형회귀 채널 LRC ±2σ, 거래량 폭발 RVOL, 당일시가/전일고저) 기반 돌파 및 과매도 2분할 반등 매매",
     min_volume_krw: 5000000000,
-    stop_loss_pct: 1.8,
+    stop_loss_pct: 1.4,
     take_profit_pct: 5.0,
     config: {
       rvol_breakout_arena: 1.4,
@@ -1989,12 +1989,13 @@ const STRATEGIES = {
     const maxBreakoutVwapGapPct = Number.isFinite(Number(params.max_vwap_breakout_gap_pct))
       ? Math.abs(Number(params.max_vwap_breakout_gap_pct))
       : 4.2;
-    const isBearRegime = normRegime === "BEAR" || isShockRegime;
+    const isBearOnlyRegime = normRegime === "BEAR";
+    const isBearOrShockRegime = isBearOnlyRegime || isShockRegime;
     const isHtfBearish = options.enforceMtf !== false && Boolean(ind?.mtf?.htfStronglyBearish);
-    const allowSetupA = !isBearRegime && !isHtfBearish;
+    const allowSetupA = !isBearOrShockRegime && !isHtfBearish;
     let setupABlockReason = "";
 
-    // Setup A [Breakout Long - 추세 돌파 진입 (약세장/상위타임프레임 하락추세 및 VWAP 과열·윗꼬리 가짜돌파 차단)]
+    // Setup A [Breakout Long - 추세 돌파 진입 (약세장/충격장/상위타임프레임 하락추세 및 VWAP 과열·윗꼬리 가짜돌파 차단)]
     const roomToUpperPct = price > 0 ? ((k.lrc.upper - price) / price) * 100 : 0;
     const setupA_trend = (k.today_open > 0 ? price > k.today_open : true) && price > k.vwap;
     const setupA_slope = k.lrc.slope > 0 && price < k.lrc.upper && roomToUpperPct >= minLrcTpPct;
@@ -2006,7 +2007,9 @@ const STRATEGIES = {
       const vwapGapPct = k.vwap > 0 ? ((price - k.vwap) / k.vwap) * 100 : Number(k.vwap_disparity_pct || 0);
       const wickFilter = checkUpperWickAndOverextension(k.cur || k.closed, price, ind.m15?.ema20 || null, k.vwap);
       if (!allowSetupA) {
-        setupABlockReason = isBearRegime
+        setupABlockReason = isShockRegime
+          ? `[Setup A 보류] 충격장(HIGH_VOLATILITY_SHOCK) 돌파·반등 신규 진입 전면 차단`
+          : isBearOnlyRegime
           ? `[Setup A 보류] AI 약세장(BEAR) 돌파 추격 차단 · Setup B 반등만 감시`
           : `[Setup A 보류] 상위 타임프레임(1h/4h) 하락 추세 돌파 차단 · Setup B 반등만 감시`;
       } else if (vwapGapPct >= maxBreakoutVwapGapPct) {
@@ -2302,7 +2305,7 @@ export async function seedArenaBots(db, { hadSelectionColumn = true } = {}) {
   // 가상거래 상시 가동(항상 1) 보장
   await db.prepare("UPDATE bots SET paper_is_running = 1").run();
 
-  // bot_10 잭 켈로그 전략명/별명 마이그레이션 적용
+  // bot_10 잭 켈로그 전략명/별명 및 구 기본 손절값(1.8% -> 1.4%) 안전 마이그레이션 적용
   await db.prepare(`
     UPDATE bots
     SET nickname = '잭 켈로그 프라이스액션',
@@ -2310,6 +2313,11 @@ export async function seedArenaBots(db, { hadSelectionColumn = true } = {}) {
         strategy_type = 'JACK_KELLOGG_PRICE_ACTION',
         min_volume_krw = 5000000000
     WHERE bot_id = 'bot_10' AND (nickname = 'VWAP봇-이오타' OR nickname = '' OR nickname LIKE '%이오타%' OR name LIKE '%RSI%')
+  `).run();
+  await db.prepare(`
+    UPDATE bots
+    SET stop_loss_pct = 1.4
+    WHERE bot_id = 'bot_10' AND stop_loss_pct IN (1.8, 2.5)
   `).run();
 
   // 실전 담당 봇 초기 선택 (기존 실전 3대 봇: 돌파봇-알파 40%, 모멘텀봇-베타 40%, 볼린저봇-감마 20%)

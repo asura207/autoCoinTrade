@@ -206,6 +206,19 @@ class SqliteConnectionWrapper:
     def close(self) -> None:
         self.conn.close()
 
+    def __enter__(self) -> "SqliteConnectionWrapper":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+        return False
+
 
 # [Antigravity-Doc] 클래스 역할: SQLite 문법으로 작성된 쿼리를 PostgreSQL 문법(BIGSERIAL, ON CONFLICT, %s)으로 자동 변환해 실행하는 커넥션 래퍼
 class PgConnectionWrapper:
@@ -275,6 +288,19 @@ class PgConnectionWrapper:
 
     def close(self) -> None:
         self.conn.close()
+
+    def __enter__(self) -> "PgConnectionWrapper":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+        return False
 
 
 # [Antigravity-Doc] 역할: 현재 DB 모드에 따라 SQLite(WAL, busy_timeout=5000ms) 또는 PostgreSQL(LOCAL/OUTER 분기) 커넥션 래퍼 생성·반환
@@ -876,7 +902,7 @@ def init_database(db_path: Optional[str] = None) -> None:
                 rotation_day_of_week INTEGER DEFAULT 1,
                 rotation_hour_kst INTEGER DEFAULT 9,
                 allocation_mode TEXT DEFAULT 'EQUAL_BY_EQUITY_TIER',
-                min_weekly_trades INTEGER DEFAULT 2,
+                min_weekly_trades INTEGER DEFAULT 5,
                 capital_tier_1_max {real_type} DEFAULT 400000,
                 capital_tier_2_max {real_type} DEFAULT 700000,
                 max_deploy_ratio {real_type} DEFAULT 0.90,
@@ -1047,7 +1073,7 @@ def init_database(db_path: Optional[str] = None) -> None:
             INSERT OR IGNORE INTO auto_rotation_config (
                 id, is_enabled, rotation_day_of_week, rotation_hour_kst,
                 allocation_mode, min_weekly_trades, last_rotated_at, next_rotation_at, updated_at
-            ) VALUES (1, 1, 1, 9, 'RANK_WEIGHTED_40_35_25', 2, NULL, ?, ?);
+            ) VALUES (1, 1, 1, 9, 'EQUAL_BY_EQUITY_TIER', 5, NULL, ?, ?);
             """,
             (next_rot, now_kst),
         )

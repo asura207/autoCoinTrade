@@ -300,20 +300,38 @@ def evaluate_jack_kellogg_strategy(
             if inferred_dip:
                 is_dip = True
 
-        # [Antigravity-Doc] 청산 규칙 (1) 기계적 기준선 손절: Setup A는 당일시가&VWAP 동시 이탈/-1.4%, Setup B는 전일저가 이탈 또는 평단가 -1.3%
-        # (1) 기계적 기준선 손절 (Key Level Hard Stop)
+        # [Antigravity-Doc] 청산 규칙 (1) 기계적 기준선 손절: Setup A는 당일시가&VWAP 동시 이탈(-0.5% 버퍼 & -0.8% 손실 동반)/-1.4%, Setup B는 전일저가 이탈(-0.5% 버퍼 & -1.0% 손실 동반) 또는 평단가 -1.3%
+        # (1) 기계적 기준선 손절 (Key Level Hard Stop — JS algo_lab_service.mjs와 100% 노이즈 버퍼 동기화)
+        def _fmt_ko(val: float) -> str:
+            v = float(val or 0.0)
+            return f"{int(v):,}" if abs(v) >= 100 else f"{v:.4g}"
+
         if is_breakout:
-            if (k["today_open"] > 0 and price < k["today_open"] and price < k["vwap"]) or total_pnl_pct <= -1.4:
+            broke_below_key_levels = (
+                k["today_open"] > 0
+                and avg_buy_price >= k["today_open"]
+                and avg_buy_price >= k["vwap"]
+                and price < k["today_open"] * 0.995
+                and price < k["vwap"] * 0.995
+                and total_pnl_pct <= -0.8
+            )
+            if broke_below_key_levels or total_pnl_pct <= -1.4:
                 return {
                     "signal": "SELL",
-                    "reason": f"[Setup A 손절] 시가({k['today_open']:,.0f}) & VWAP({k['vwap']:,.0f}) 동시 이탈 / -1.4% 도달 (수익률 {total_pnl_pct:.2f}%)",
+                    "reason": f"[Setup A 손절] 시가({_fmt_ko(k['today_open'])}) & VWAP({_fmt_ko(k['vwap'])}) 동시 이탈 / -1.4% 도달 (수익률 {total_pnl_pct:.2f}%)",
                 }
 
         if is_dip:
-            if k["prev_low"] > 0 and price < k["prev_low"]:
+            broke_prev_low = (
+                k["prev_low"] > 0
+                and avg_buy_price >= k["prev_low"] * 1.005
+                and price < k["prev_low"] * 0.995
+                and total_pnl_pct <= -1.0
+            )
+            if broke_prev_low:
                 return {
                     "signal": "SELL",
-                    "reason": f"[Setup B 손절] 전일 저가({k['prev_low']:,.0f}) 하향 이탈 손절 (수익률 {total_pnl_pct:.2f}%)",
+                    "reason": f"[Setup B 손절] 전일 저가({_fmt_ko(k['prev_low'])}) 하향 이탈 손절 (수익률 {total_pnl_pct:.2f}%)",
                 }
             if total_pnl_pct <= -setup_b_stop_loss_pct:
                 return {
@@ -322,10 +340,10 @@ def evaluate_jack_kellogg_strategy(
                 }
 
         if not is_breakout and not is_dip:
-            if (k["today_open"] > 0 and price < k["today_open"] and price < k["vwap"]) or total_pnl_pct <= -setup_b_stop_loss_pct:
+            if total_pnl_pct <= -setup_b_stop_loss_pct:
                 return {
                     "signal": "SELL",
-                    "reason": f"[기계적 기준선 손절] 시가/VWAP 동시 이탈 또는 -{setup_b_stop_loss_pct:.1f}% 손절 (수익률 {total_pnl_pct:.2f}%)",
+                    "reason": f"[기계적 기준선 손절] 평단가 대비 -{setup_b_stop_loss_pct:.1f}% 손절 (수익률 {total_pnl_pct:.2f}%)",
                 }
 
         # [Antigravity-Doc] 청산 규칙 (2) 선형 회귀 채널 익절: 수익률 >= min_lrc_tp_pct(기본 +1.1%)이면서 LRC 상단(+2σ) 도달 시 전량 익절 (Setup B는 중심선 회귀 시에도 익절)
@@ -370,10 +388,11 @@ def evaluate_jack_kellogg_strategy(
             first_buy = float(held[0].get("avg_buy_price") or 0.0)
             if first_buy > 0:
                 drop_pct = ((price - first_buy) / first_buy) * 100.0
-                if drop_pct <= -setup_b_scale_in_pct and total_pnl_pct > -setup_b_stop_loss_pct and (k["prev_low"] <= 0 or price >= k["prev_low"]):
+                has_rebound = bool(k.get("cur_bullish")) or (price > float(k.get("closed_close", price)))
+                if drop_pct <= -setup_b_scale_in_pct and total_pnl_pct > -setup_b_stop_loss_pct and has_rebound and (k["prev_low"] <= 0 or price >= k["prev_low"]):
                     return {
                         "signal": "BUY",
-                        "reason": f"[Setup B 2차 분할 매수] 1차 진입가 대비 {drop_pct:.2f}% 추가 하락 분할 매수 (Scaling-In)",
+                        "reason": f"[Setup B 2차 분할 매수] 1차 진입가 대비 {drop_pct:.2f}% 추가 하락 지지 반등 분할 매수 (Scaling-In)",
                         "setup": "B",
                         "split_index": 2,
                         "order_ratio": 0.15,
@@ -411,11 +430,12 @@ def evaluate_jack_kellogg_strategy(
         top_close_dist = ((c_high - c_close) / c_len) if c_len > 0 else 0.0
 
         if not allow_setup_a:
-            setup_a_block_reason = (
-                "[Setup A 보류] AI 약세장(BEAR) 돌파 추격 차단 · Setup B 반등만 감시"
-                if norm_regime == "BEAR"
-                else "[Setup A 보류] 상위 타임프레임 하락 추세 돌파 차단 · Setup B 반등만 감시"
-            )
+            if is_shock_regime:
+                setup_a_block_reason = "[Setup A 보류] 충격장(HIGH_VOLATILITY_SHOCK) 돌파·반등 신규 진입 전면 차단"
+            elif norm_regime == "BEAR":
+                setup_a_block_reason = "[Setup A 보류] AI 약세장(BEAR) 돌파 추격 차단 · Setup B 반등만 감시"
+            else:
+                setup_a_block_reason = "[Setup A 보류] 상위 타임프레임 하락 추세 돌파 차단 · Setup B 반등만 감시"
         elif vwap_gap_pct >= max_breakout_vwap_gap_pct:
             setup_a_block_reason = f"[Setup A 과열 차단] VWAP 대비 +{vwap_gap_pct:.2f}% ≥ +{max_breakout_vwap_gap_pct:.1f}% 고점 추격 금지"
         elif upper_wick_ratio > 0.45 or top_close_dist > 0.35:
@@ -545,15 +565,23 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
 
             # [Antigravity-Doc] 2단계: 기존 OPEN 포지션을 마켓별로 그룹화하여 고점 갱신 -> 3단계 스마트 청산 -> 켈로그 전략 청산/2차 분할 매수 수행
             cur_market_regime = ""
+            rconn = None
             try:
-                with get_db_connection(db_path) as rconn:
-                    rrow = rconn.execute(
-                        "SELECT market_regime FROM market_regime_filter ORDER BY id DESC LIMIT 1"
-                    ).fetchone()
-                    if rrow:
-                        cur_market_regime = str(rrow[0] or "").strip().upper()
+                rconn = get_db_connection(db_path)
+                rrow = rconn.execute(
+                    "SELECT market_regime FROM market_regime_filter ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if rrow:
+                    rdict = dict(rrow)
+                    cur_market_regime = str(rdict.get("market_regime") or "").strip().upper()
             except Exception:
                 cur_market_regime = ""
+            finally:
+                if rconn is not None:
+                    try:
+                        rconn.close()
+                    except Exception:
+                        pass
 
             # 1. 기존 오픈 포지션 청산/익절/손절 점검
             pos_by_ticker: Dict[str, List[Dict[str, Any]]] = {}

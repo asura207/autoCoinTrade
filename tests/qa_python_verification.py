@@ -394,6 +394,55 @@ class TestPythonQaVerification(unittest.TestCase):
         for bid in std_ids:
             self.assertIs(main_orchestrator.BOT_CONFIGS[bid], bots.BOT_RUNNERS[bid])
 
+    def test_09_db_wrapper_context_manager_and_bot10_parity(self):
+        # Verify SqliteConnectionWrapper supports `with` context manager and column-name access (`market_regime`)
+        with init_db.get_db_connection(self.db_path) as conn:
+            conn.execute("UPDATE market_regime_filter SET market_regime = 'HIGH_VOLATILITY_SHOCK' WHERE id = 1;")
+        with init_db.get_db_connection(self.db_path) as conn2:
+            rrow = conn2.execute("SELECT market_regime FROM market_regime_filter ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(dict(rrow).get("market_regime"), "HIGH_VOLATILITY_SHOCK")
+
+        # Verify Setup A block reason distinguishes HIGH_VOLATILITY_SHOCK vs BEAR vs HTF bearish
+        k_break = {
+            "today_open": 1000.0,
+            "prev_high": 1015.0,
+            "prev_low": 980.0,
+            "recent_high_20": 1015.0,
+            "vwap": 1005.0,
+            "vwap_disparity_pct": 1.49,
+            "rvol": 2.0,
+            "cur_open": 1010.0,
+            "cur_high": 1021.0,
+            "cur_low": 1009.0,
+            "cur_close": 1020.0,
+            "closed_low": 1005.0,
+            "closed_close": 1010.0,
+            "cur_bullish": True,
+            "lrc": {"lower": 990.0, "mid": 1015.0, "upper": 1040.0, "slope": 1.5},
+        }
+        shock_a = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_break, 1020.0, open_positions=[], is_live=True, market_regime="HIGH_VOLATILITY_SHOCK"
+        )
+        self.assertEqual(shock_a["signal"], "HOLD")
+        self.assertIn("HIGH_VOLATILITY_SHOCK", shock_a["reason"])
+        self.assertNotIn("Setup B 반등만 감시", shock_a["reason"])
+
+        bear_a = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_break, 1020.0, open_positions=[], is_live=True, market_regime="BEAR"
+        )
+        self.assertEqual(bear_a["signal"], "HOLD")
+        self.assertIn("BEAR", bear_a["reason"])
+
+        # Verify Setup B prev_low noise guard (near-breakeven slight dip below prev_low should NOT false-trigger before -1.0% PnL)
+        k_near_prev_low = dict(k_break, prev_low=1000.0)
+        hold_near_be = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_near_prev_low,
+            998.0,  # -0.8% from avg_buy_price=1006, above -1.0% noise threshold
+            open_positions=[{"avg_buy_price": 1006.0, "volume": 1.0, "buy_amount": 1006.0, "buy_reason": "[Setup B 반등 1차]"}],
+            is_live=True,
+        )
+        self.assertEqual(hold_near_be["signal"], "HOLD")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

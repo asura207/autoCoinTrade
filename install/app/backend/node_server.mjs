@@ -184,7 +184,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.33";
+let APP_VERSION = "0.0.34";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -7767,10 +7767,9 @@ export async function executeWeeklyBotRotation({
           `[${c.strategy_group}] ${c.nickname}(${c.allocation_ratio_pct}%, 점수 ${c.rotation_score >= 0 ? "+" : ""}${c.rotation_score})`
       )
       .join(" · ");
-    const capMetaText =
-      config.allocation_mode === "EQUAL_BY_CAPITAL_TIER"
-        ? ` | 원금 ${principalKrw.toLocaleString("ko-KR")}원 → ${electedSummaryItems.length}봇 균등(목표 ${Number(applyRes.per_bot_target_krw || 0).toLocaleString("ko-KR")}원) · 90% 상한(${Number(applyRes.global_cap_krw || 0).toLocaleString("ko-KR")}원) 중 ${Number(applyRes.utilization_pct || 0)}% 사용 · Draining 차감 ${Number(applyRes.total_draining_locked_krw || 0).toLocaleString("ko-KR")}원`
-        : "";
+    const capMetaText = isEquityTierMode
+      ? ` | 기준자산 ${principalKrw.toLocaleString("ko-KR")}원 → ${electedSummaryItems.length}봇 균등(목표 ${Number(applyRes.per_bot_target_krw || 0).toLocaleString("ko-KR")}원) · 90% 상한(${Number(applyRes.global_cap_krw || 0).toLocaleString("ko-KR")}원) 중 ${Number(applyRes.utilization_pct || 0)}% 사용 · Draining 차감 ${Number(applyRes.total_draining_locked_krw || 0).toLocaleString("ko-KR")}원`
+      : "";
     const summaryText = `${triggerType === "SCHEDULED_WEEKLY" ? "주간 자동" : "수동 즉시"} 로테이션 (${config.allocation_mode}): ${champText}${capMetaText}${evaluation.selection_reason ? ` | ${evaluation.selection_reason}` : ""} | 보호 포지션 ${applyRes.draining_positions_count}건 · 가용 원화 풀 ${immediateTransferredKrw.toLocaleString("ko-KR")}원(탈락 회수 ${Number(applyRes.reclaimed_virtual_krw || 0).toLocaleString("ko-KR")}원) 이관`;
 
     await db
@@ -9147,8 +9146,8 @@ const server = http.createServer(async (req, res) => {
               profit_krw, 
               profit_pct, 
               status, 
-              NULL AS buy_reason, 
-              NULL AS sell_reason,
+              buy_reason, 
+              sell_reason,
               expected_price,
               slippage_bps,
               atr_sizing_mult
@@ -9202,8 +9201,8 @@ const server = http.createServer(async (req, res) => {
               profit_krw, 
               profit_pct, 
               status, 
-              NULL AS buy_reason, 
-              NULL AS sell_reason,
+              buy_reason, 
+              sell_reason,
               expected_price,
               slippage_bps,
               atr_sizing_mult
@@ -9256,8 +9255,8 @@ const server = http.createServer(async (req, res) => {
               profit_krw, 
               profit_pct::numeric AS profit_pct, 
               status, 
-              NULL::text AS buy_reason, 
-              NULL::text AS sell_reason,
+              buy_reason, 
+              sell_reason,
               expected_price::numeric AS expected_price,
               slippage_bps::numeric AS slippage_bps,
               atr_sizing_mult::numeric AS atr_sizing_mult
@@ -9311,8 +9310,8 @@ const server = http.createServer(async (req, res) => {
               profit_krw, 
               profit_pct::numeric AS profit_pct, 
               status, 
-              NULL::text AS buy_reason, 
-              NULL::text AS sell_reason,
+              buy_reason, 
+              sell_reason,
               expected_price::numeric AS expected_price,
               slippage_bps::numeric AS slippage_bps,
               atr_sizing_mult::numeric AS atr_sizing_mult

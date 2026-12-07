@@ -74,6 +74,20 @@ function formatKRW(val) {
 }
 
 /**
+ * [Antigravity-Doc] 코인 개당 단가(KRW)를 가격대별 유효 소수점(>=100원: 최대 2자리, >=1원: 최대 4자리, <1원: 최대 8자리)으로 포맷한다.
+ * - KRW-PEPE(0.00464원), KRW-SHIB 등 1원 미만 코인이 `0원` 또는 `0.005원`으로 뭉개지는 현상을 방지한다.
+ */
+function formatCoinUnitPrice(val) {
+  if (val === null || val === undefined || val === "") return "0";
+  const num = Number(String(val).replace(/,/g, ""));
+  if (!Number.isFinite(num) || num === 0) return "0";
+  const abs = Math.abs(num);
+  if (abs >= 100) return num.toLocaleString("ko-KR", { maximumFractionDigits: 2 });
+  if (abs >= 1) return num.toLocaleString("ko-KR", { maximumFractionDigits: 4 });
+  return num.toLocaleString("ko-KR", { maximumFractionDigits: 8 });
+}
+
+/**
  * [Antigravity-Doc] 입력 필드 표시용 천 단위 콤마 포맷터 (음수 부호 "-" 입력 중간 상태 허용).
  * @param {number|string|null|undefined} val - 숫자 또는 문자열 입력값
  * @returns {string} 콤마가 적용된 정수 문자열
@@ -1589,7 +1603,7 @@ export default function App() {
   const [gateError, setGateError] = useState("");
 
   // [Antigravity-Doc] 프로젝트 버전 및 변경 이력(history.md) 모달 상태
-  const [appVersion, setAppVersion] = useState("0.0.33");
+  const [appVersion, setAppVersion] = useState("0.0.34");
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [historyContent, setHistoryContent] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -8044,7 +8058,7 @@ export default function App() {
                                       >
                                         <span>
                                           <strong style={{ color: "#f8fafc" }}>{pos.market}</strong>{" "}
-                                          {Number(pos.volume || 0).toFixed(6)}개 · 매수 {Math.round(Number(pos.avg_buy_price || 0)).toLocaleString("ko-KR")}원 → 현재 {Math.round(Number(pos.current_price || 0)).toLocaleString("ko-KR")}원
+                                          {Number(pos.volume || 0).toFixed(6)}개 · 매수 {formatCoinUnitPrice(pos.avg_buy_price)}원 → 현재 {formatCoinUnitPrice(pos.current_price)}원
                                         </span>
                                         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                                           <strong style={{ color: pnlColor, whiteSpace: "nowrap" }}>
@@ -8580,10 +8594,10 @@ export default function App() {
                                 </td>
                                 <td style={{ textAlign: "right" }}>
                                   <div style={{ fontSize: "12.5px", color: "#cbd5e1" }}>
-                                    매수 {Math.round(avgBuy).toLocaleString("ko-KR")}원
+                                    매수 {formatCoinUnitPrice(avgBuy)}원
                                   </div>
                                   <div style={{ fontSize: "12.5px", fontWeight: 700, color: "#f8fafc", marginTop: "2px" }}>
-                                    현재 {Math.round(curPrice).toLocaleString("ko-KR")}원
+                                    현재 {formatCoinUnitPrice(curPrice)}원
                                   </div>
                                 </td>
                                 <td style={{ textAlign: "right" }}>
@@ -8617,11 +8631,11 @@ export default function App() {
                                 <td style={{ textAlign: "right", fontSize: "11.5px" }}>
                                   <div style={{ color: "#4ade80" }}>
                                     익절({tpPct > 0 ? `+${tpPct}%` : "-"}):{" "}
-                                    {tpPrice > 0 ? `${Math.round(tpPrice).toLocaleString("ko-KR")}원` : "-"}
+                                    {tpPrice > 0 ? `${formatCoinUnitPrice(tpPrice)}원` : "-"}
                                   </div>
                                   <div style={{ color: "#f87171", marginTop: "2px" }}>
                                     손절({slPct > 0 ? `-${slPct}%` : "-"}):{" "}
-                                    {slPrice > 0 ? `${Math.round(slPrice).toLocaleString("ko-KR")}원` : "-"}
+                                    {slPrice > 0 ? `${formatCoinUnitPrice(slPrice)}원` : "-"}
                                   </div>
                                 </td>
                                 <td style={{ fontSize: "12px", color: "#94a3b8" }}>
@@ -8791,7 +8805,7 @@ export default function App() {
                             <td>
                               <div style={{ fontWeight: 700 }}>{formatKRW(t.buy_amount)}</div>
                               <div style={{ fontSize: "12px", color: "#94a3b8" }}>
-                                단가 {Number(t.buy_price).toLocaleString()}원 | 수량 {t.buy_volume}
+                                단가 {formatCoinUnitPrice(t.buy_price)}원 | 수량 {t.buy_volume}
                               </div>
                               {hasSlip && (
                                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "3px" }}>
@@ -8816,7 +8830,7 @@ export default function App() {
                                 <>
                                   <div style={{ fontWeight: 700 }}>{formatKRW(t.sell_amount)}</div>
                                   <div style={{ fontSize: "12px", color: "#94a3b8" }}>
-                                    단가 {Number(t.sell_price).toLocaleString()}원 | 수량 {t.sell_volume}
+                                    단가 {formatCoinUnitPrice(t.sell_price)}원 | 수량 {t.sell_volume}
                                   </div>
                                 </>
                               ) : (
@@ -9601,7 +9615,7 @@ export default function App() {
                             <td>
                               <div style={{ fontWeight: 700, color: "#f1f5f9" }}>{formatKRW(t.buy_amount)}</div>
                               <div style={{ fontSize: "11.5px", color: "#94a3b8", marginTop: "2px" }}>
-                                {Number(t.buy_price || 0).toLocaleString()}원 | 수량 {t.buy_volume}
+                                {formatCoinUnitPrice(t.buy_price)}원 | 수량 {t.buy_volume}
                               </div>
                               <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
                                 {String(t.buy_date || "").slice(0, 19).replace("T", " ")}
@@ -9623,7 +9637,7 @@ export default function App() {
                                 <>
                                   <div style={{ fontWeight: 700, color: "#f1f5f9" }}>{formatKRW(t.sell_amount)}</div>
                                   <div style={{ fontSize: "11.5px", color: "#94a3b8", marginTop: "2px" }}>
-                                    {Number(t.sell_price || 0).toLocaleString()}원 | 수량 {t.sell_volume}
+                                    {formatCoinUnitPrice(t.sell_price)}원 | 수량 {t.sell_volume}
                                   </div>
                                   <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
                                     {String(t.sell_date || "").slice(0, 19).replace("T", " ")}
@@ -10539,10 +10553,10 @@ export default function App() {
                                 </td>
                                 <td style={{ textAlign: "right" }}>
                                   <div style={{ fontSize: "12px", color: "#94a3b8" }}>
-                                    매수 {Math.round(Number(pos.avg_buy_price || 0)).toLocaleString("ko-KR")}원
+                                    매수 {formatCoinUnitPrice(pos.avg_buy_price)}원
                                   </div>
                                   <div style={{ fontSize: "12.5px", fontWeight: 700, color: "#f8fafc" }}>
-                                    현재 {Math.round(Number(pos.current_price || pos.avg_buy_price || 0)).toLocaleString("ko-KR")}원
+                                    현재 {formatCoinUnitPrice(pos.current_price || pos.avg_buy_price)}원
                                   </div>
                                 </td>
                                 <td style={{ textAlign: "right" }}>
@@ -10649,7 +10663,7 @@ export default function App() {
                           <td>
                             <div>{formatKRW(t.buy_amount)}</div>
                             <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                              {Number(t.buy_price).toLocaleString()}원
+                              {formatCoinUnitPrice(t.buy_price)}원
                             </div>
                           </td>
                           <td>
@@ -10657,7 +10671,7 @@ export default function App() {
                               <>
                                 <div>{formatKRW(t.sell_amount)}</div>
                                 <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                                  {Number(t.sell_price).toLocaleString()}원
+                                  {formatCoinUnitPrice(t.sell_price)}원
                                 </div>
                               </>
                             ) : (
@@ -14661,7 +14675,7 @@ export default function App() {
                           <g key={idx}>
                             <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="rgba(148,163,184,0.12)" strokeDasharray="3,3" />
                             <text x={padL - 8} y={y + 4} textAnchor="end" fill="#94a3b8" fontSize="10">
-                              {pVal >= 1000 ? Math.floor(pVal).toLocaleString() : pVal.toFixed(2)}
+                              {pVal >= 1000 ? Math.floor(pVal).toLocaleString() : formatCoinUnitPrice(pVal)}
                             </text>
                           </g>
                         );

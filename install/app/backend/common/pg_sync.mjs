@@ -388,8 +388,9 @@ export class PgSyncManager {
              id, bot_id, market, buy_order_uuid, sell_order_uuid,
              buy_price, buy_volume, buy_amount, buy_date,
              sell_price, sell_volume, sell_amount, sell_date,
-             profit_krw, profit_pct, status
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             profit_krw, profit_pct, status,
+             buy_reason, sell_reason, expected_price, slippage_bps, atr_sizing_mult
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
            ON CONFLICT (id) DO UPDATE SET
              sell_order_uuid = EXCLUDED.sell_order_uuid,
              sell_price = EXCLUDED.sell_price,
@@ -398,7 +399,12 @@ export class PgSyncManager {
              sell_date = EXCLUDED.sell_date,
              profit_krw = EXCLUDED.profit_krw,
              profit_pct = EXCLUDED.profit_pct,
-             status = EXCLUDED.status`,
+             status = EXCLUDED.status,
+             buy_reason = COALESCE(EXCLUDED.buy_reason, trades.buy_reason),
+             sell_reason = COALESCE(EXCLUDED.sell_reason, trades.sell_reason),
+             expected_price = COALESCE(EXCLUDED.expected_price, trades.expected_price),
+             slippage_bps = COALESCE(EXCLUDED.slippage_bps, trades.slippage_bps),
+             atr_sizing_mult = COALESCE(EXCLUDED.atr_sizing_mult, trades.atr_sizing_mult)`,
           [
             t.id, t.bot_id, t.market, t.buy_order_uuid, t.sell_order_uuid ?? null,
             Number(t.buy_price), String(t.buy_volume), Math.floor(Number(t.buy_amount)), t.buy_date,
@@ -408,7 +414,12 @@ export class PgSyncManager {
             t.sell_date ?? null,
             t.profit_krw !== null && t.profit_krw !== undefined ? Math.floor(Number(t.profit_krw)) : null,
             t.profit_pct !== null && t.profit_pct !== undefined ? Number(t.profit_pct) : null,
-            t.status || "HOLDING"
+            t.status || "HOLDING",
+            t.buy_reason ?? null,
+            t.sell_reason ?? null,
+            t.expected_price !== null && t.expected_price !== undefined ? Number(t.expected_price) : null,
+            t.slippage_bps !== null && t.slippage_bps !== undefined ? Number(t.slippage_bps) : null,
+            t.atr_sizing_mult !== null && t.atr_sizing_mult !== undefined ? Number(t.atr_sizing_mult) : null,
           ]
         );
       }
@@ -926,8 +937,8 @@ export class PgSyncManager {
             is_enabled INT DEFAULT 1,
             rotation_day_of_week INT DEFAULT 1,
             rotation_hour_kst INT DEFAULT 9,
-            allocation_mode VARCHAR(64) DEFAULT 'EQUAL_BY_CAPITAL_TIER',
-            min_weekly_trades INT DEFAULT 2,
+            allocation_mode VARCHAR(64) DEFAULT 'EQUAL_BY_EQUITY_TIER',
+            min_weekly_trades INT DEFAULT 5,
             capital_tier_1_max DOUBLE PRECISION DEFAULT 400000,
             capital_tier_2_max DOUBLE PRECISION DEFAULT 700000,
             max_deploy_ratio DOUBLE PRECISION DEFAULT 0.90,
