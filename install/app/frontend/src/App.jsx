@@ -2463,7 +2463,7 @@ export default function App() {
   const [gateError, setGateError] = useState("");
 
   // [Antigravity-Doc] 프로젝트 버전 및 변경 이력(history.md) 모달 상태
-  const [appVersion, setAppVersion] = useState("0.0.35");
+  const [appVersion, setAppVersion] = useState("0.0.36");
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [historyContent, setHistoryContent] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);

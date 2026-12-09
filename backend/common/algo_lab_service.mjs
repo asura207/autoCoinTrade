@@ -629,10 +629,90 @@ function parseKstTimestampMs(timeStr) {
 }
 
 /**
- * [Antigravity-Doc] 횡보장 자금 잠김(Position Lock) 해소 및 수익 보호용 3단계 스마트 청산(Smart Exit) 엔진
- * 1) 본절 스탑(Breakeven Stop): 최고가 +1.2% 이상 도달 후 +0.25% 이하 반락 시 수익 반납 방지 청산
- * 2) 시간 제한 청산(Time-Stop): 단타 봇(`bot_01`/`04`/`05`/`09`/`10`)이 실전 4h/가상 2h 경과 후 -0.6%~+0.8% 박스권 & RVOL < 1.0이면 자금 회수
- * 3) ATR 동적 스탑: 진입가 -2.2×ATR 하드 손절(`bot_06`·`bot_10 Setup B` 제외), 최고 +1.0% 이상 후 `peak - 1.8×ATR`(>평단가) 트레일링 익절
+ * [Antigravity-Doc] 대장주(KRW-BTC) 15분봉 실시간 급락 투매(Falling Knife / Waterfall Dump) 감지기
+ * - BTC가 현재 15분봉에서 -1.2% 이하 장대음봉으로 저가권(하위 35% 미만) 투매 진행 중이거나,
+ *   직전 봉(-1.0% 이하) + 현재 봉(-0.5% 이하, 저가권 45% 미만) 연속 폭포수 하락 중일 때 역추세 칼날 잡기를 보류한다.
+ */
+export function computeBtcWaterfallContext(btcMdOrInd) {
+  const ind = btcMdOrInd?.indicators || btcMdOrInd || null;
+  const cur = ind?.m15?.cur || ind?.kellogg?.cur || null;
+  const closed = ind?.m15?.closed || ind?.kellogg?.closed || null;
+  if (!cur) {
+    return { isWaterfallDump: false, curChangePct: 0, closedChangePct: 0, reason: "" };
+  }
+  const curOpen = Number(cur.opening_price || 0);
+  const curClose = Number(btcMdOrInd?.price || cur.trade_price || 0);
+  const curHigh = Math.max(Number(cur.high_price || curClose), curClose);
+  const curLow = Math.min(Number(cur.low_price || curClose), curClose);
+  const curRange = curHigh - curLow;
+  const curChangePct = curOpen > 0 ? ((curClose - curOpen) / curOpen) * 100.0 : 0;
+  const curClosePos = curRange > 0 ? (curClose - curLow) / curRange : 0.5;
+
+  const closedOpen = Number(closed?.opening_price || 0);
+  const closedClose = Number(closed?.trade_price || 0);
+  const closedChangePct = closedOpen > 0 ? ((closedClose - closedOpen) / closedOpen) * 100.0 : 0;
+
+  const isHeavySingleDump = curChangePct <= -1.2 && curClosePos < 0.35;
+  const isConsecutiveWaterfall = closedChangePct <= -1.0 && curChangePct <= -0.5 && curClosePos < 0.45;
+
+  if (isHeavySingleDump || isConsecutiveWaterfall) {
+    return {
+      isWaterfallDump: true,
+      curChangePct,
+      closedChangePct,
+      reason: isHeavySingleDump
+        ? `BTC 15분봉 장대음봉 투매 진행 중(${fmt(curChangePct)}%) · 양봉 진정 확인 대기`
+        : `BTC 15분봉 연속 급락 진행 중(직전 ${fmt(closedChangePct)}% → 현재 ${fmt(curChangePct)}%) · 투매 진정 대기`,
+    };
+  }
+  return { isWaterfallDump: false, curChangePct, closedChangePct, reason: "" };
+}
+
+/**
+ * [Antigravity-Doc] 포지션 또는 진입 시그널이 역추세 과매도 반등(`bot_05` 볼린저 반등 / `bot_10 Setup B`) 유형인지 판별한다.
+ * - 시장 동반 급락 시 상관관계가 0.9 이상으로 수렴하므로, 동일 봇이 여러 코인에 동시에 역추세 진입해 연쇄 손절당하는 현상을 방지한다.
+ */
+export function isDipReversionPositionOrSignal(botId, posOrSig) {
+  const normId = normalizeBotId(botId);
+  if (normId === "bot_05") return true;
+  if (normId === "bot_10") {
+    if (String(posOrSig?.setup || "").toUpperCase() === "B") return true;
+    const rsn = String(posOrSig?.buy_reason || posOrSig?.reason || "");
+    if (rsn.includes("Setup B") || rsn.includes("반등")) return true;
+  }
+  return false;
+}
+
+/**
+ * [Antigravity-Doc] 동일 사이클 내 복수 역추세(`Setup B` / `bot_05`) 매수 후보 발생 시 최우선 1종목 선별 점수 산출기
+ * - 대장주(`KRW-BTC` > `KRW-ETH`) 유동성 가산점 + 반등 거래량(RVOL) + 현재 양봉 몸통 회복 탄력을 종합 평가한다.
+ */
+export function scoreDipEntryCandidate(market, ind) {
+  const mkt = String(market || "").toUpperCase();
+  let score = 0;
+  if (mkt === "KRW-BTC") score += 30;
+  else if (mkt === "KRW-ETH") score += 15;
+  else if (mkt === "KRW-SOL" || mkt === "KRW-XRP") score += 6;
+
+  const k = ind?.kellogg || ind?.m15?.kellogg;
+  const rvol = Number(k?.curRvol ?? k?.rvol ?? ind?.m15?.curVolRatio ?? 0);
+  if (Number.isFinite(rvol)) score += Math.min(20, rvol * 4);
+
+  const cur = k?.cur || ind?.m15?.cur;
+  if (cur && Number(cur.opening_price) > 0) {
+    const bodyPct = ((Number(cur.trade_price) - Number(cur.opening_price)) / Number(cur.opening_price)) * 100.0;
+    if (Number.isFinite(bodyPct)) score += Math.max(-5, Math.min(15, bodyPct * 10));
+  }
+  return score;
+}
+
+/**
+ * [Antigravity-Doc] 횡보장 자금 잠김(Position Lock) 해소 및 손익비 개선용 3단계 스마트 청산(Smart Exit) 엔진
+ * 1) 2단계 계단식 본절·수익잠금 스탑(Stepped Breakeven & Profit-Lock):
+ *    - 최고 +1.95% 이상 도달 후 +0.95% 이하 반락 시 상단 수익 잠금 청산
+ *    - 최고 +1.40% 이상 도달 후 +0.55% 이하 반락 시 수수료 차감 후 실질 순수익(+0.45%↑) 보존 청산 (+1.2% 조기 커트 방지)
+ * 2) 시간 제한 청산(Time-Stop): 단타 봇(`bot_01`/`04`/`05`/`09`/`10`)이 실전 4h/가상 2h 경과 후 -0.5%~+0.45% 정체 박스권 & RVOL < 1.0이면 자금 회수 (+0.5% 이상 수익 순항 포지션은 조기 청산 금지)
+ * 3) ATR 동적 스탑: 진입가 -1.6×ATR 하드 손절(≤-1.0% 노이즈 가드, `bot_06`·`bot_10 Setup B` 제외), 최고 +1.4% 이상 후 `peak - 1.2×ATR`(≥평단가+0.55%) 트레일링 익절
  *    (ATR 산출 불가 시 고정 `stopLossPct`로 폴백)
  */
 export function evaluateSmartExit({
@@ -655,12 +735,19 @@ export function evaluateSmartExit({
   const curPeak = Math.max(Number(peakPrice || avgBuy), curPrice);
   const peakPnlPct = pctChange(curPeak, avgBuy);
 
-  // 1. 본절 스탑 (Breakeven Stop — 수익 반납 방지, 왕복 수수료 0.1% 감안 +0.30% 이상 보호)
-  if (peakPnlPct >= 1.2 && pnlPct <= 0.3) {
+  // 1. 2단계 계단식 본절·수익잠금 스탑 (Stepped Breakeven Stop — +1.2% 조기 청산 방지 및 보존 수익폭 +0.55%/+0.95% 상향)
+  if (peakPnlPct >= 1.95 && pnlPct <= 0.95) {
     return {
       signal: "SELL",
       exitType: "BREAKEVEN_STOP",
-      reason: `본절 스탑(Breakeven-Exit): 최고 +${fmt(peakPnlPct)}% 도달 후 ${pnlPct >= 0 ? "+" : ""}${fmt(pnlPct)}% 하락 반납 방지 청산`,
+      reason: `본절 스탑(Breakeven-Exit): 최고 +${fmt(peakPnlPct)}% 도달 후 +${fmt(pnlPct)}% 상단 수익잠금(+0.95%) 청산`,
+    };
+  }
+  if (peakPnlPct >= 1.4 && pnlPct <= 0.55) {
+    return {
+      signal: "SELL",
+      exitType: "BREAKEVEN_STOP",
+      reason: `본절 스탑(Breakeven-Exit): 최고 +${fmt(peakPnlPct)}% 도달 후 ${pnlPct >= 0 ? "+" : ""}${fmt(pnlPct)}% 수익보존(+0.55%) 청산`,
     };
   }
 
@@ -680,7 +767,8 @@ export function evaluateSmartExit({
         const holdHours = Math.max(0, evalNowMs - entryTs) / (3600 * 1000);
         const maxHoldHours = isLive ? 4.0 : 2.0;
 
-        const inBox = pnlPct >= -0.6 && pnlPct <= 0.8;
+        // +0.5% 이상 순항 중인 수익 포지션은 조기 시간 청산하지 않고 익절 목표까지 유지
+        const inBox = pnlPct >= -0.5 && pnlPct <= 0.45;
         const rawRvol =
           indicators?.kellogg?.rvol ??
           indicators?.m15?.curVolRatio ??
@@ -705,7 +793,7 @@ export function evaluateSmartExit({
   // 3. ATR 기반 동적 트레일링 스탑 (Dynamic ATR Trailing Stop)
   const atr = Number(indicators?.m15?.atr14 || indicators?.m60?.atr14 || indicators?.atr || 0);
   if (atr > 0) {
-    // 3-1. 진입가 대비 2.2 * ATR 하락 시 손절
+    // 3-1. 진입가 대비 1.6 * ATR 하락 시 손절
     // (분할 그리드 bot_06 및 Jack Kellogg Setup B 2분할 반등 포지션은 자체 분할/기준선 손절을 사용하므로 15m ATR 선손절 제외)
     const buyReasonStr = String(position?.buy_reason || "");
     const vwapRef = Number(indicators?.kellogg?.vwap || 0);
@@ -724,10 +812,10 @@ export function evaluateSmartExit({
       }
     }
 
-    // 3-2. 최고가 +1.4% 이상 수익 도달 후 최소 순수익 확보선(+0.35% 이상) 위에서 -1.2 * ATR 하락 시 트레일링 익절
+    // 3-2. 최고가 +1.4% 이상 수익 도달 후 최소 순수익 확보선(+0.55% 이상) 위에서 -1.2 * ATR 하락 시 트레일링 익절
     if (peakPnlPct >= 1.4) {
       const trailingStopPrice = curPeak - 1.2 * atr;
-      if (trailingStopPrice >= avgBuy * 1.0035 && curPrice <= trailingStopPrice) {
+      if (trailingStopPrice >= avgBuy * 1.0055 && curPrice <= trailingStopPrice) {
         return {
           signal: "SELL",
           exitType: "ATR_TRAILING_STOP",
@@ -1697,9 +1785,9 @@ const STRATEGIES = {
     return hold(`스퀴즈 ${squeezed ? "형성" : "미형성"} / 상단 ${ko(m.bb.upper)}`);
   },
 
-  // [Antigravity-Doc] bot_05 (볼린저 역추세 반등): 1h 급락 패닉 차단 + 15m 직전 2봉 저가 BB 하단 터치 + 양봉 복귀 + 최근 3봉 RSI ≤ 32 진입, 보유 중 BB 중심선 도달(+1.2% 이상) 시 회귀 익절
+  // [Antigravity-Doc] bot_05 (볼린저 역추세 반등): 1h 급락 패닉 차단 + BTC 투매 칼날 회피 + 15m 직전 2봉 저가 BB 하단 터치 + 양봉 복귀 + 최근 3봉 RSI ≤ 32 진입, 보유 중 BB 중심선 도달(+1.2% 이상) 시 회귀 익절
   // bot_05: 볼린저 역추세 반등
-  bot_05({ price, ind, held, params }) {
+  bot_05({ price, ind, held, params, options = {} }) {
     const m = ind.m15;
     if (!m || !m.bb) return hold("15분봉 데이터 부족");
     if (held.length > 0) {
@@ -1719,6 +1807,9 @@ const STRATEGIES = {
     const rsiTh = Number(params.rsi_threshold ?? 32);
     const touched = m.minLow2 <= m.bb.lower;
     if (touched && m.curBullish && price > m.bb.lower && m.rsiMin3 <= rsiTh) {
+      if (options?.btcContext?.isWaterfallDump) {
+        return hold(`[BTC 급락 칼날 회피] ${options.btcContext.reason}`);
+      }
       return buy(`BB 하단 터치 후 양봉 복귀 · RSI ${fmt(m.rsiMin3, 1)} ≤ ${rsiTh} 과매도 반등`);
     }
     return hold(`BB 하단 ${ko(m.bb.lower)} / RSI ${fmt(m.rsi, 1)} (기준 ≤ ${rsiTh})`);
@@ -1966,12 +2057,15 @@ const STRATEGIES = {
         return sell(`[트레일링 스탑] 고점 대비 -${trailingPct}% 반락 익절 (수익률 ${totalPnlPct >= 0 ? "+" : ""}${fmt(totalPnlPct)}%)`);
       }
 
-      // (5) Setup B 2차 분할 매수 (Scaling-In): 충격장(HIGH_VOLATILITY_SHOCK)에서는 추가 물타기 차단, 평시 -0.8%~-1.3% 전일 저가 지지 반등 시 분할 매수
+      // (5) Setup B 2차 분할 매수 (Scaling-In): 충격장(HIGH_VOLATILITY_SHOCK) 또는 BTC 급락 투매 중에는 추가 물타기 차단, 평시 -0.8%~-1.3% 전일 저가 지지 반등 시 분할 매수
       if (isDip && held.length === 1 && !isShockRegime) {
         const firstBuyPrice = Number(held[0].avg_buy_price);
         const dropPct = pctChange(price, firstBuyPrice);
         const hasRebound = k.curBullish || price > Number(k.closed.trade_price);
         if (dropPct <= -setupBScaleInPct && totalPnlPct > -setupBStopLossPct && hasRebound && (k.prev_low === 0 || price >= k.prev_low)) {
+          if (options?.btcContext?.isWaterfallDump) {
+            return hold(`[Setup B 2차 보류 · BTC 급락 칼날 회피] ${options.btcContext.reason}`);
+          }
           return buy(`[Setup B 2차 분할 매수] 1차 진입가 대비 ${fmt(dropPct)}% 추가 하락 지지 반등 분할 매수 (Scaling-In)`, {
             setup: "B",
             splitIndex: 2,
@@ -2040,6 +2134,27 @@ const STRATEGIES = {
     if (setupB_dip && setupB_lrc && setupB_rebound && setupB_vol) {
       if (isShockRegime) {
         return hold(`[Setup B 보류] 충격장(HIGH_VOLATILITY_SHOCK) 패닉 투매 칼날 잡기 차단`);
+      }
+      if (options?.btcContext?.isWaterfallDump) {
+        return hold(`[Setup B 보류 · BTC 급락 칼날 회피] ${options.btcContext.reason}`);
+      }
+      // 직전 15분봉이 -1.5% 이하 장대음봉 투매였을 때, 새 봉 시작 수초 내 +0.05% 1틱 착시(음봉 거래량 상속)로 매수하는 현상 차단
+      const closedOpen = Number(k.closed?.opening_price || 0);
+      const closedClose = Number(k.closed?.trade_price || 0);
+      const closedChangePct = closedOpen > 0 ? ((closedClose - closedOpen) / closedOpen) * 100.0 : 0;
+      if (closedChangePct <= -1.5) {
+        const curOpen = Number(k.cur?.opening_price || price);
+        const curHigh = Math.max(Number(k.cur?.high_price || price), price);
+        const curLow = Math.min(Number(k.cur?.low_price || price), price);
+        const curRange = curHigh - curLow;
+        const curBodyPct = curOpen > 0 ? ((price - curOpen) / curOpen) * 100.0 : 0;
+        const curClosePos = curRange > 0 ? (price - curLow) / curRange : 1.0;
+        const hasCurVol = k.curRvol === undefined || k.curRvol === null || Number(k.curRvol) >= 0.35;
+        if (curBodyPct < 0.3 || curClosePos < 0.5 || !hasCurVol) {
+          return hold(
+            `[Setup B 칼날회피] 직전 장대음봉(${fmt(closedChangePct)}%) 직후 반등 양봉 강도(+${fmt(Math.max(0, curBodyPct))}%)·거래량 확인 대기`
+          );
+        }
       }
       return buy(
         `[Setup B 반등 1차] LRC 하단(-2σ ${ko(k.lrc.lower)}) 터치 반등 · VWAP 이격 ${fmt(k.vwap_disparity_pct)}% · RVOL ${fmt(k.rvol, 1)}배`,
@@ -2438,6 +2553,9 @@ async function paperSell(db, bot, positions, price, reason, options = {}) {
     peakMap.delete(`paper-${p.id}`);
   }
   cooldownMap.set(`${bot.bot_id}|${positions[0].market}`, Date.now());
+  if (totalProfit < 0 && positions.some((p) => isDipReversionPositionOrSignal(bot.bot_id, p))) {
+    cooldownMap.set(`${bot.bot_id}|__DIP_STOP__`, Date.now());
+  }
   return totalProfit;
 }
 
@@ -2460,10 +2578,11 @@ const COOLDOWN_MS = 15 * 60 * 1000;
 /**
  * [Antigravity-Doc] 단일 가상 봇의 1사이클 평가 및 가상 체결 실행기 (`paper_trades`/`paper_bot_positions` 전용)
  * - (1) 보유 포지션 청산: 포지션별 독립 고점(`perPosPeak`)으로 3단계 스마트 청산 → 고정 SL/TP → 전략 SELL 시그널 순으로 평가.
- * - (2) 신규/분할 진입: 동일 사이클 매도 마켓 및 15분 쿨다운 마켓 제외, 호가 품질 가드(`analyzeOrderbookQuality`) 통과 시 가상 매수.
+ * - (2) 신규/분할 진입: 동일 사이클 매도 마켓 및 15분 쿨다운 마켓 제외, BTC 급락 투매 회피·동시 역추세 1종목 제한·호가 품질 가드 통과 시 가상 매수.
  */
 export async function runPaperBot(db, bot, ctx) {
   const { mdMap, universe, rankMap, tickerMap, getOrderbook } = ctx;
+  const btcContext = computeBtcWaterfallContext(mdMap.get("KRW-BTC"));
   const cfg = parseCfg(bot);
   const params = {
     ...cfg,
@@ -2566,9 +2685,13 @@ export async function runPaperBot(db, bot, ctx) {
     .prepare("SELECT * FROM paper_bot_positions WHERE bot_id = ? AND status = 'OPEN' ORDER BY id ASC")
     .all(bot.bot_id);
   const heldByMarket = new Map();
+  const openDipMarkets = new Set();
   for (const p of nowHolds) {
     if (!heldByMarket.has(p.market)) heldByMarket.set(p.market, []);
     heldByMarket.get(p.market).push(p);
+    if (isDipReversionPositionOrSignal(bot.bot_id, p)) {
+      openDipMarkets.add(p.market);
+    }
   }
 
   let candidates = universe.filter((m) => {
@@ -2577,9 +2700,15 @@ export async function runPaperBot(db, bot, ctx) {
   });
   if (bot.bot_id === "bot_03") {
     candidates = candidates.sort((a, b) => (rankMap[a]?.rank || 99) - (rankMap[b]?.rank || 99));
+  } else if (bot.bot_id === "bot_10" || bot.bot_id === "bot_05") {
+    // 동반 급락 시 알트코인보다 대장주(KRW-BTC/ETH) 및 반등 거래량·양봉 탄력이 가장 강한 후보를 우선 평가
+    candidates = [...candidates].sort(
+      (a, b) => scoreDipEntryCandidate(b, mdMap.get(b)?.indicators) - scoreDipEntryCandidate(a, mdMap.get(a)?.indicators)
+    );
   }
 
   const canScaleIn = bot.bot_id === "bot_06" || bot.bot_id === "bot_10";
+  const dipStopCdAt = cooldownMap.get(`${bot.bot_id}|__DIP_STOP__`) || 0;
   for (const market of candidates) {
     if (soldMarketsThisCycle.has(market)) continue;
     const held = heldByMarket.get(market) || [];
@@ -2595,9 +2724,27 @@ export async function runPaperBot(db, bot, ctx) {
       momentumRank: rankMap,
       market,
       isLive: false,
+      btcContext,
     });
     if (!firstNote && sig.signal === "HOLD") firstNote = `${market.replace("KRW-", "")}: ${sig.reason}`;
     if (sig.signal !== "BUY") continue;
+
+    // 동시 역추세(Setup B / bot_05) 신규 종목 1개 집중 제한 및 손절 직후 15분 연쇄 진입 방지 (보유 종목의 2차 분할 매수는 허용)
+    if (held.length === 0 && isDipReversionPositionOrSignal(bot.bot_id, sig)) {
+      if (openDipMarkets.size >= 1 && !openDipMarkets.has(market)) {
+        const activeDipMkt = Array.from(openDipMarkets)[0];
+        if (!firstNote) {
+          firstNote = `${market.replace("KRW-", "")}: [동시 역추세 진입 제한] ${activeDipMkt} 반등 포지션 우선 집중 감시`;
+        }
+        continue;
+      }
+      if (dipStopCdAt > 0 && Date.now() - dipStopCdAt < COOLDOWN_MS) {
+        if (!firstNote) {
+          firstNote = `${market.replace("KRW-", "")}: [역추세 연쇄손절 쿨다운] 직전 손절 후 15분 시장 안정 대기`;
+        }
+        continue;
+      }
+    }
 
     let ratio = normalizedOrderRatio(cfg, 0.3);
     if (sig.order_ratio) {

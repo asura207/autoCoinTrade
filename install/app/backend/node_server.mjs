@@ -72,6 +72,9 @@ import {
   seedArenaBots,
   evaluateStrategy,
   evaluateSmartExit,
+  computeBtcWaterfallContext,
+  isDipReversionPositionOrSignal,
+  scoreDipEntryCandidate,
   evaluateWeeklyStrategyChampions,
   formatKstDateTime,
   buildMarketData,
@@ -184,7 +187,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.35";
+let APP_VERSION = "0.0.36";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -13169,6 +13172,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
     }
     const { computeMomentumRanking } = await import("./common/algo_lab_service.mjs");
     const rankMap = options?.rankMapOverride || computeMomentumRanking(mdMap, allMarkets);
+    const btcContext = computeBtcWaterfallContext(mdMap.get("KRW-BTC"));
 
     const sellOpts = options?.skipUpbitApi ? { skipUpbitApi: true } : {};
 
@@ -13442,7 +13446,13 @@ export async function runLiveTradingBotsCycle(options = {}) {
         (regimeInfo.blacklistTickers || []).map((t) => String(t || "").trim().toUpperCase())
       );
 
-      // 2) 신규 매수 시그널 탐색 (블랙리스트 코인 제외)
+      const openDipMarkets = new Set(
+        (refreshedBot.open_positions || [])
+          .filter((p) => isDipReversionPositionOrSignal(bot.bot_id, p))
+          .map((p) => p.market)
+      );
+
+      // 2) 신규 매수 시그널 탐색 (블랙리스트 코인 제외, 역추세 봇은 대장주·반등강도 순 우선 탐색)
       let candidates = allMarkets.filter((m) => {
         if (blacklistSet.has(String(m).toUpperCase())) return false;
         const tk = tickerMap.get(m);
@@ -13450,6 +13460,10 @@ export async function runLiveTradingBotsCycle(options = {}) {
       });
       if (bot.bot_id === "bot_03") {
         candidates.sort((a, b) => (rankMap[a]?.rank || 99) - (rankMap[b]?.rank || 99));
+      } else if (bot.bot_id === "bot_10" || bot.bot_id === "bot_05") {
+        candidates.sort(
+          (a, b) => scoreDipEntryCandidate(b, mdMap.get(b)?.indicators) - scoreDipEntryCandidate(a, mdMap.get(a)?.indicators)
+        );
       }
 
       let actionMsg = "";
@@ -13468,10 +13482,26 @@ export async function runLiveTradingBotsCycle(options = {}) {
           market: mkt,
           isLive: true,
           marketRegime: regimeInfo.marketRegime,
+          btcContext,
         });
 
         if (sig.signal === "BUY") {
-          // 10초 주기 루프 정상 속도 제어(쿨다운/최소매수간격/시간당·일일·전체 상한) 사전 검사
+          const isDipEntry = isDipReversionPositionOrSignal(bot.bot_id, sig);
+          // 동시 역추세(Setup B / bot_05) 신규 종목 1개 집중 제한 (이미 보유 중인 종목의 2차 분할 매수는 허용)
+          if (held.length === 0 && isDipEntry && openDipMarkets.size >= 1 && !openDipMarkets.has(mkt)) {
+            const activeDipMkt = Array.from(openDipMarkets)[0];
+            await db
+              .prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?")
+              .run(
+                `[동시 역추세 진입 제한] 이미 ${activeDipMkt} 반등 포지션 보유 중 · 동반 급락 중복 손절 방지를 위해 1종목 집중 감시`,
+                now,
+                bot.bot_id
+              );
+            markBotDiagnosticStatus(bot.bot_id);
+            continue;
+          }
+
+          // 10초 주기 루프 정상 속도 제어(쿨다운/역추세 연쇄손절 쿨다운/최소매수간격/시간당·일일·전체 상한) 사전 검사
           // (virtual_krw < 0 이상치는 가드레일 Kill-Switch가 즉시 감지하도록 선검사 생략)
           if (Number(refreshedBot.virtual_krw || 0) >= 0) {
             const paceCheck = await precheckLiveBuyPaceLimits(db, {
@@ -13482,6 +13512,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
               inMemoryCooldownMap: liveBotCooldownMap,
               ignoreCooldown: Boolean(options?.ignoreCooldown),
               ignoreMinInterval: Boolean(options?.ignoreMinInterval),
+              isDipEntry,
             });
             if (!paceCheck.ok) {
               const throttleKey = `${bot.bot_id}|${mkt}|${paceCheck.code}`;
@@ -13545,6 +13576,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           postMsg.includes("미체결") ||
           postMsg.includes("주문 거절") ||
           postMsg.includes("속도제어 대기") ||
+          postMsg.includes("동시 역추세 진입 제한") ||
           postMsg.includes("최소주문 미달");
         let withinDiagnosticTtl = false;
         if (isDiagnosticSkipMsg) {

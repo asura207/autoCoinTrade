@@ -10,7 +10,8 @@
 
 | 버전 (Version) | 릴리즈 일시 | 커밋 해시 | 주요 수정 내용 요약 |
 | :--- | :--- | :--- | :--- |
-| **v0.0.35** | 2026-12-09 | - | **통계 탭 일간 차익 추이 선 그래프 하단 '일일 수익 게시판(`DailyProfitBoard`)' 추가**: ① `/api/statistics` 일간 집계(`daily`)에 당일 청산 체결 건수·승패·총 매수/매도 정산액·당일 수익률(`profit_pct`)·거래 마켓 요약 및 개별 청산 내역(`items`) 메타데이터 확장, ② 차익 추이 선 그래프 하단에 최신 일자순 게시물 목록 형태의 일일 수익 게시판 탑재(전체/거래일만/수익일/손실일 필터, 4대 요약 지표 바, 10건 단위 페이지네이션, 게시물 클릭 시 당일 청산 상세 아코디언 및 타점 차트 모달 연동, 일간 선 그래프 포인트 클릭 시 해당 일자 게시물 자동 이동·열람) |
+| **v0.0.36** | 2026-12-09 | - | **실전 원장 분석 기반 손익비(Payoff Ratio)·동시 역추세 진입·급락 칼날 회피 3대 알고리즘 고도화 (Node.js & Python 100% 동기화)**: ① **동시 역추세(`Setup B` / `bot_05`) 1종목 집중 캡 & 연쇄 손절 쿨다운**: 시장 동반 급락 시 이종 코인 동시 역추세 신규 진입을 1종목(대장주 `KRW-BTC`·`KRW-ETH` 및 반등 탄력 최상위 우선)으로 제한하고 손절 직후 15분(`900초`) 타 종목 연쇄 진입 쿨다운(`DIP_STOP_COOLDOWN`) 적용(보유 종목 2차 분할은 유지), ② **2단계 계단식 본절·수익잠금 스탑 및 타임스탑 최적화**: 본절 스탑 조기 커트(`+1.2%→+0.3%`)를 해소하여 `+1.40%→+0.55%` / `+1.95%→+0.95%` 2단계 수익잠금으로 상향하고, ATR 트레일링 최소 보존선 `+0.55%` 상향 및 타임스탑 박스권 상단을 `+0.45%`로 축소해 수익 순항 포지션 보호, ③ **BTC 15분봉 투매 칼날 회피 & 장대음봉 직후 1틱 착시 반등 차단**: BTC 15분봉 장대음봉(`≤-1.2%` 저가권)/연속 급락 진행 중 역추세 매수 보류 및 직전 15분봉 `-1.5%` 이하 급락 직후 양봉 몸통(`≥+0.30%`)·종가 상단 안착(`≥50%`)·현재봉 거래량(`curRvol≥0.35`) 확인 강제 |
+| **v0.0.35** | 2026-12-09 | `2c50b1d` | **통계 탭 일간 차익 추이 선 그래프 하단 '일일 수익 게시판(`DailyProfitBoard`)' 추가**: ① `/api/statistics` 일간 집계(`daily`)에 당일 청산 체결 건수·승패·총 매수/매도 정산액·당일 수익률(`profit_pct`)·거래 마켓 요약 및 개별 청산 내역(`items`) 메타데이터 확장, ② 차익 추이 선 그래프 하단에 최신 일자순 게시물 목록 형태의 일일 수익 게시판 탑재(전체/거래일만/수익일/손실일 필터, 4대 요약 지표 바, 10건 단위 페이지네이션, 게시물 클릭 시 당일 청산 상세 아코디언 및 타점 차트 모달 연동, 일간 선 그래프 포인트 클릭 시 해당 일자 게시물 자동 이동·열람) |
 | **v0.0.34** | 2026-12-07 | `3f9bf76` | **Hydrogen 전수 QA · Neon 독립 교차 검수(`coin-hydrogen-neon-qa-deploy`) 수행 및 누적 고도화·정합성 결함 일괄 해결**: ① 실전 감시 유니버스 14종 확장(`ONDO`, `WLD`, `LINK`, `PEPE`), 백테스트 6대 결함 수정·`highest_price` DB 영속화·28일 Arena 선별·보안 헤더(`CF-Connecting-IP` 제거)·`MANUAL_SYNC` 손익 격리·실계좌 `orderable_krw` 선검사 반영(`9655d5f`~`fb4dc8f`), ② `< 1 KRW` 초저가 코인(`KRW-PEPE` 등) 단가/호가 정밀도 보정(`notification_hub.mjs`, `algo_lab_service.mjs`, `node_server.mjs`, `App.jsx` `formatCoinUnitPrice`) 반영(`02ae142` + `MD-03`), ③ `bot_10`(잭 켈로그) 약세장(`BEAR`)/상위추세 역배열 시 `Setup A` 돌파 차단·VWAP `+4.2%` 과열 및 윗꼬리 가짜돌파 차단·충격장(`HIGH_VOLATILITY_SHOCK`) `Setup B` 차단 및 `-1.3%` 손절 타이트화·기본 `stop_loss_pct` `1.4%` 마이그레이션·Node↔Python(`init_db.py` 컨텍스트 매니저, `bot_10_jack_kellogg.py` 노이즈 버퍼) 100% 정합성 동기화(`bf40167`, `09a00f7`, `DEF-03~04`, `MD-01~02`), ④ `/api/trades` 실전 `buy_reason`/`sell_reason` 반환 복구·`pg_sync.mjs` `trades` 확장 컬럼 UPSERT·`EQUAL_BY_EQUITY_TIER` 로테이션 요약 메타 표출·`docs/QA_CHECKLIST.md` 최신 라인 번호 현행화 및 `/install` 패키지 동기화(`MD-04~06`) |
 | **v0.0.33** | 2026-11-24 | `babf391` | 전수 QA 재검증(6대 영역 38항목 · 14개 자동화 스위트 전수 통과), 핵심 결함 국소 수정 및 차세대 고도화 로드맵(`docs/ENHANCEMENT_PROMPTS.md`) 수립: ① `bots.py` Graceful Drain 레거시 DB(`global_cap_krw==0`) Zero-Sum 자금 이관 누락 버그 수정 및 1원 자투리 배분 보강(`qa_python_verification.py` 7/7 PASS), ② LLM 절단/미완성 제어 JSON 블록 복구 및 브리핑 마크다운 정제(`node_server.mjs`, `App.jsx`)·`bot_10` 라이브/아레나 파라미터 분리·`llm_filter_worker.py` BEAR 감성부호/역추세 0.5x 가드 반영, ③ `/install` Docker 통합 배포 패키지(PostgreSQL 16 + Backend + Frontend) 전환 및 `.gitignore`·CI 시크릿 가드(`install/.env`, `install/config/upbit_config.json`, `install/data/*`)·전체 테스트 스위트 CI 연동, ④ 루트 미추적 오타 파일(`--sqlite`) 제거 및 원금 구간별 주간 로테이션·90% 상한(`41dccb2`~`0d9613c`) 이력 통합 |
 | **v0.0.32** | 2026-11-19 | `ef3c75d` | Telegram/Discord 알림 자격증명 Git 유출 원천 차단 강화: `.env.example`(및 `/install/app/.env.example`)에 예제 플레이스홀더(`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `DISCORD_WEBHOOK_URL`) 추가, `notification_hub.mjs` 예제 플레이스홀더 자동 무시(미설정 처리) 방어 로직 및 검증 테스트 추가, `.gitignore`(`install/app/.env.*`)·GitHub Actions CI(`.github/workflows/ci.yml`)에 Telegram Bot Token 및 Discord Webhook 패턴 유출 차단 가드 보강 |
@@ -49,6 +50,19 @@
 ---
 
 ## 📝 상세 버전별 변경 내역 (Detailed Changelog)
+
+### [v0.0.36] - 2026-12-09
+#### 실전 원장 데이터 분석 기반 손익비(Payoff Ratio)·동시 역추세 진입·BTC 급락 칼날 회피 3대 알고리즘 고도화
+- **동시 역추세(`Setup B` / `bot_05`) 1종목 집중 캡 및 연쇄 손절 쿨다운 (`backend/common/algo_lab_service.mjs`, `backend/node_server.mjs`, `backend/common/live_order_guardrail.mjs`, `agentBot/bot_10_jack_kellogg.py`)**:
+  - 시장 동반 급락 시 코인 간 상관관계 중첩으로 다수 종목이 동시 매수 후 동시 손절되는 현상을 차단하기 위해, 역추세 반등 전략(`bot_10 Setup B`, `bot_05`)의 동시 보유 마켓 수를 `1종목`으로 제한(보유 중인 동일 종목의 2차 분할 매수는 허용).
+  - 동일 사이클 내 복수 후보 발생 시 대장주(`KRW-BTC` > `KRW-ETH`) 유동성 가산점·현재봉 RVOL·양봉 몸통 회복 탄력 점수(`scoreDipEntryCandidate`) 순으로 최우선 1종목만 선별 진입.
+  - 직전 손절 발생 후 15분(`900초`) 동안 타 코인 역추세 신규 진입을 보류하는 연쇄 손절 쿨다운(`DIP_STOP_COOLDOWN`) 추가.
+- **2단계 계단식 본절·수익잠금 스탑 및 시간 제한 청산 최적화 (`backend/common/algo_lab_service.mjs`, `bots.py`)**:
+  - 기존 `+1.2%` 도달 후 `+0.25%~+0.30%` 반락 시 조기 청산되던 본절 스탑을 **1단계(`+1.40% 도달 → +0.55% 보존`)** 및 **2단계(`+1.95% 도달 → +0.95% 상단 수익잠금`)** 계단식 구조로 개편하고 Node.js↔Python 수식을 100% 일치시킴.
+  - 동적 ATR 트레일링 스탑 최소 순수익 보존선을 평단가 `+0.35%` → `+0.55%`로 상향하고, 시간 제한 청산(`Time-Stop`) 박스권 상단을 `+0.80%` → `+0.45%`로 낮춰 `+0.50%` 이상 수익 순항 포지션의 조기 청산을 방지.
+- **BTC 15분봉 투매 칼날 회피 & 장대음봉 직후 1틱 착시 반등 차단 (`backend/common/algo_lab_service.mjs`, `agentBot/bot_10_jack_kellogg.py`)**:
+  - `KRW-BTC` 15분봉이 장대음봉(`≤ -1.2%`, 종가 하위 35% 미만) 또는 직전 봉(`≤ -1.0%`) + 현재 봉(`≤ -0.5%`) 연속 급락 중일 때(`computeBtcWaterfallContext`) 역추세 신규 매수 및 2차 물타기를 보류.
+  - 개별 코인의 직전 15분봉이 `-1.5%` 이하 급락 음봉이었을 때 새 봉 시작 직후 1틱(`+0.05%`) 반등과 직전 음봉 거래량 상속으로 오진입하지 않도록 현재 봉 양봉 몸통(`≥ +0.30%`), 종가 범위 상단 안착(`≥ 50%`), 현재 봉 거래량(`curRvol ≥ 0.35`) 확인을 강제.
 
 ### [v0.0.35] - 2026-12-09
 #### 통계 탭 차익 추이 선 그래프 하단 '일일 수익 게시판(`DailyProfitBoard`)' 추가

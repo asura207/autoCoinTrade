@@ -530,6 +530,7 @@ export async function precheckLiveBuyPaceLimits(
     inMemoryCooldownMap = null,
     ignoreCooldown = false,
     ignoreMinInterval = false,
+    isDipEntry = false,
   } = {}
 ) {
   if (!db) return { ok: true };
@@ -583,6 +584,24 @@ export async function precheckLiveBuyPaceLimits(
         code: "REENTRY_COOLDOWN",
         reason: `${normMkt} 매도 청산 후 재진입 쿨다운(${cfg.reentry_cooldown_sec}초) 미경과`,
       };
+    }
+
+    // 1-2. 역추세 반등(Setup B / bot_05) 신규 종목 진입 시, 직전 타 종목 손절 발생 후 쿨다운 동안 연쇄 칼날 잡기 차단
+    if (isDipEntry) {
+      const recentDipLoss = await db
+        .prepare(
+          `SELECT market, sell_date, profit_krw FROM trades
+           WHERE bot_id = ? AND status = 'COMPLETED' AND profit_krw < 0 AND sell_date >= ?
+           ORDER BY sell_date DESC LIMIT 1`
+        )
+        .get(normBotId, cutoffKst);
+      if (recentDipLoss) {
+        return {
+          ok: false,
+          code: "DIP_STOP_COOLDOWN",
+          reason: `직전 손절(${recentDipLoss.market} ${Math.trunc(Number(recentDipLoss.profit_krw))}원) 후 시장 안정 대기 쿨다운(${cfg.reentry_cooldown_sec}초) 미경과`,
+        };
+      }
     }
   }
 

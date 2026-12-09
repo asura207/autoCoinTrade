@@ -216,6 +216,7 @@ def calculate_kellogg_indicators(
     cur_high = float(df_15m["high"].iloc[-1])
     cur_low = float(df_15m["low"].iloc[-1])
 
+    closed_open = float(df_15m["open"].iloc[-2]) if len(df_15m) >= 2 else cur_open
     closed_close = float(df_15m["close"].iloc[-2]) if len(df_15m) >= 2 else cur_close
     closed_low = float(df_15m["low"].iloc[-2]) if len(df_15m) >= 2 else cur_low
 
@@ -228,6 +229,8 @@ def calculate_kellogg_indicators(
         "vwap_disparity_pct": disparity_pct,
         "lrc": lrc,
         "rvol": rvol,
+        "cur_rvol": rvol_cur,
+        "closed_rvol": rvol_closed,
         "avg_volume_20": avg_vol_20,
         "recent_high_20": recent_high_20,
         "recent_low_20": recent_low_20,
@@ -236,9 +239,37 @@ def calculate_kellogg_indicators(
         "cur_high": cur_high,
         "cur_low": cur_low,
         "cur_bullish": cur_close > cur_open,
+        "closed_open": closed_open,
         "closed_close": closed_close,
         "closed_low": closed_low,
     }
+
+
+def compute_btc_waterfall_context(df_btc_15m: Optional[pd.DataFrame], btc_price: float = 0.0) -> Tuple[bool, str]:
+    """
+    대장주(KRW-BTC) 15분봉 실시간 급락 투매(Falling Knife / Waterfall Dump) 감지기 (JS computeBtcWaterfallContext 동기화)
+    """
+    if df_btc_15m is None or len(df_btc_15m) < 2:
+        return False, ""
+    cur_open = float(df_btc_15m["open"].iloc[-1] or 0.0)
+    cur_close = float(btc_price if btc_price > 0 else df_btc_15m["close"].iloc[-1] or 0.0)
+    cur_high = max(float(df_btc_15m["high"].iloc[-1] or cur_close), cur_close)
+    cur_low = min(float(df_btc_15m["low"].iloc[-1] or cur_close), cur_close)
+    cur_range = cur_high - cur_low
+    cur_chg = ((cur_close - cur_open) / cur_open) * 100.0 if cur_open > 0 else 0.0
+    cur_pos = ((cur_close - cur_low) / cur_range) if cur_range > 0 else 0.5
+
+    closed_open = float(df_btc_15m["open"].iloc[-2] or 0.0)
+    closed_close = float(df_btc_15m["close"].iloc[-2] or 0.0)
+    closed_chg = ((closed_close - closed_open) / closed_open) * 100.0 if closed_open > 0 else 0.0
+
+    is_heavy_single = (cur_chg <= -1.2) and (cur_pos < 0.35)
+    is_consecutive = (closed_chg <= -1.0) and (cur_chg <= -0.5) and (cur_pos < 0.45)
+    if is_heavy_single:
+        return True, f"BTC 15분봉 장대음봉 투매 진행 중({cur_chg:.2f}%) · 양봉 진정 확인 대기"
+    if is_consecutive:
+        return True, f"BTC 15분봉 연속 급락 진행 중(직전 {closed_chg:.2f}% → 현재 {cur_chg:.2f}%) · 투매 진정 대기"
+    return False, ""
 
 
 # [Antigravity-Doc] 역할: 계산된 켈로그 지표와 현재 포지션 상태를 바탕으로 BUY/SELL/HOLD 순수 전략 시그널 판별 (가상/실전 공용)
@@ -253,6 +284,8 @@ def evaluate_jack_kellogg_strategy(
     params: Optional[Dict[str, Any]] = None,
     market_regime: str = "",
     htf_bearish: bool = False,
+    btc_waterfall: bool = False,
+    btc_waterfall_reason: str = "",
 ) -> Dict[str, Any]:
     """
     잭 켈로그 순수 수식 매매 시그널 판별 (가상/실전 공용)
@@ -382,7 +415,7 @@ def evaluate_jack_kellogg_strategy(
                 "reason": f"[트레일링 스탑] 고점 대비 -{trailing_pct}% 반락 익절 (수익률 {total_pnl_pct:+.2f}%)",
             }
 
-        # [Antigravity-Doc] 추가 매수 규칙 (5) Setup B 2차 분할 매수(Scaling-In): 충격장 차단, 평시 1차 진입 대비 -0.8%~-1.3% 하락 & 전일 저가 지지 시 15% 비중 추가 진입
+        # [Antigravity-Doc] 추가 매수 규칙 (5) Setup B 2차 분할 매수(Scaling-In): 충격장 또는 BTC 투매 차단, 평시 1차 진입 대비 -0.8%~-1.3% 하락 & 전일 저가 지지 시 15% 비중 추가 진입
         # (5) Setup B 2차 분할 매수 (Scaling-In) 평가
         if is_dip and len(held) == 1 and not is_shock_regime:
             first_buy = float(held[0].get("avg_buy_price") or 0.0)
@@ -390,6 +423,11 @@ def evaluate_jack_kellogg_strategy(
                 drop_pct = ((price - first_buy) / first_buy) * 100.0
                 has_rebound = bool(k.get("cur_bullish")) or (price > float(k.get("closed_close", price)))
                 if drop_pct <= -setup_b_scale_in_pct and total_pnl_pct > -setup_b_stop_loss_pct and has_rebound and (k["prev_low"] <= 0 or price >= k["prev_low"]):
+                    if btc_waterfall:
+                        return {
+                            "signal": "HOLD",
+                            "reason": f"[Setup B 2차 보류 · BTC 급락 칼날 회피] {btc_waterfall_reason or 'BTC 15분봉 투매 진행 중'}",
+                        }
                     return {
                         "signal": "BUY",
                         "reason": f"[Setup B 2차 분할 매수] 1차 진입가 대비 {drop_pct:.2f}% 추가 하락 지지 반등 분할 매수 (Scaling-In)",
@@ -464,6 +502,28 @@ def evaluate_jack_kellogg_strategy(
                 "signal": "HOLD",
                 "reason": "[Setup B 보류] 충격장(HIGH_VOLATILITY_SHOCK) 패닉 투매 칼날 잡기 차단",
             }
+        if btc_waterfall:
+            return {
+                "signal": "HOLD",
+                "reason": f"[Setup B 보류 · BTC 급락 칼날 회피] {btc_waterfall_reason or 'BTC 15분봉 투매 진행 중'}",
+            }
+        closed_open_val = float(k.get("closed_open", k.get("closed_close", 0.0)) or 0.0)
+        closed_close_val = float(k.get("closed_close", 0.0) or 0.0)
+        closed_change_pct = ((closed_close_val - closed_open_val) / closed_open_val) * 100.0 if closed_open_val > 0 else 0.0
+        if closed_change_pct <= -1.5:
+            cur_open_val = float(k.get("cur_open", price) or price)
+            cur_high_val = max(float(k.get("cur_high", price) or price), price)
+            cur_low_val = min(float(k.get("cur_low", price) or price), price)
+            cur_range = cur_high_val - cur_low_val
+            cur_body_pct = ((price - cur_open_val) / cur_open_val) * 100.0 if cur_open_val > 0 else 0.0
+            cur_close_pos = ((price - cur_low_val) / cur_range) if cur_range > 0 else 1.0
+            cur_rvol_val = k.get("cur_rvol")
+            has_cur_vol = (cur_rvol_val is None) or (float(cur_rvol_val) >= 0.35)
+            if cur_body_pct < 0.3 or cur_close_pos < 0.5 or not has_cur_vol:
+                return {
+                    "signal": "HOLD",
+                    "reason": f"[Setup B 칼날회피] 직전 장대음봉({closed_change_pct:.2f}%) 직후 반등 양봉 강도(+{max(0.0, cur_body_pct):.2f}%)·거래량 확인 대기",
+                }
         return {
             "signal": "BUY",
             "reason": f"[Setup B 반등 1차] LRC 하단(-2σ {lrc['lower']:,.0f}) 터치 반등 · VWAP 이격 {k['vwap_disparity_pct']:.2f}% · RVOL {k['rvol']:.1f}배",
@@ -654,6 +714,10 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                     continue
 
                 # [Antigravity-Doc] 켈로그 전략 자체 청산/2차 분할 시그널 평가 (SELL 시 해당 티커 보유 포지션 전량 순차 매도)
+                btc_cur_p = get_safe_current_price("KRW-BTC")
+                btc_15m_df = get_cached_ohlcv("KRW-BTC", interval="minute15", count=10)
+                is_btc_wf, btc_wf_reason = compute_btc_waterfall_context(btc_15m_df, btc_cur_p)
+
                 max_peak = max(peak_map.get(p["id"], cur_price) for p in pos_list)
                 eval_res = evaluate_jack_kellogg_strategy(
                     k,
@@ -662,6 +726,8 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                     is_live=not is_dry_run(),
                     peak_price=max_peak,
                     market_regime=cur_market_regime,
+                    btc_waterfall=is_btc_wf,
+                    btc_waterfall_reason=btc_wf_reason,
                 )
 
                 if eval_res["signal"] == "SELL":
@@ -698,6 +764,16 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
             # [Antigravity-Doc] 3단계: 신규 1차 진입 종목 스캔 (상위 20개 KRW 마켓 대상, Graceful Drain 중에는 완전 차단)
             # 2. 신규 진입 종목 스캔 (실전 선택 + 가동 상태일 때만 허용, Graceful Drain 중엔 차단)
             if allow_new_buys:
+                btc_cur_p = get_safe_current_price("KRW-BTC")
+                btc_15m_df = get_cached_ohlcv("KRW-BTC", interval="minute15", count=10)
+                is_btc_wf, btc_wf_reason = compute_btc_waterfall_context(btc_15m_df, btc_cur_p)
+
+                open_dip_markets = {
+                    t_mkt
+                    for t_mkt, p_list in pos_by_ticker.items()
+                    if any("반등" in str(pp.get("buy_reason", "")) or "Setup B" in str(pp.get("buy_reason", "")) for pp in p_list)
+                }
+
                 tickers_cache = get_cached_tickers()
                 krw_tickers = [t for t in tickers_cache if t.startswith("KRW-")]
                 if not krw_tickers:
@@ -707,7 +783,9 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                         "KRW-ONDO", "KRW-WLD", "KRW-LINK", "KRW-PEPE",
                     ]
 
-                top_candidates = krw_tickers[:20]
+                # 대장주(KRW-BTC, KRW-ETH) 우선 배치하여 동반 급락 시 유동성 최상위 종목 1개만 선점하도록 정렬
+                priority_map = {"KRW-BTC": 0, "KRW-ETH": 1, "KRW-SOL": 2, "KRW-XRP": 3}
+                top_candidates = sorted(krw_tickers[:20], key=lambda m: (priority_map.get(m, 10), krw_tickers.index(m)))
 
                 for ticker in top_candidates:
                     if stop_event.is_set():
@@ -752,10 +830,16 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                         is_live=not is_dry_run(),
                         market_regime=cur_market_regime,
                         htf_bearish=bool(day_bearish and m60_bearish),
+                        btc_waterfall=is_btc_wf,
+                        btc_waterfall_reason=btc_wf_reason,
                     )
 
-                    # [Antigravity-Doc] BUY 시그널 발생 시 Setup A(30%) 또는 Setup B(15%) 비율로 예산 산정 -> can_enter_position 검증 -> execute_buy_order 실행
+                    # [Antigravity-Doc] BUY 시그널 발생 시 동시 역추세 1종목 제한 확인 후 1사이클 최대 1종목 신규 진입
                     if eval_res["signal"] == "BUY":
+                        is_dip_sig = (eval_res.get("setup") == "B") or ("Setup B" in str(eval_res.get("reason", "")))
+                        if is_dip_sig and len(open_dip_markets) >= 1 and ticker not in open_dip_markets:
+                            logger.info("[%s] Skip correlated Setup B entry on %s (already holding %s)", bot_id, ticker, next(iter(open_dip_markets)))
+                            continue
                         order_ratio = float(eval_res.get("order_ratio", 0.3))
                         base_cap = allocated_cap if allocated_cap > 0 else available_krw
                         budget = min(available_krw, base_cap * order_ratio)
@@ -775,6 +859,9 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                                 )
                                 if buy_res:
                                     available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))
+                                    if is_dip_sig:
+                                        open_dip_markets.add(ticker)
+                                    break
 
         except Exception as loop_exc:
             logger.error("[%s] Unexpected error in Jack Kellogg loop: %s", bot_id, loop_exc, exc_info=True)

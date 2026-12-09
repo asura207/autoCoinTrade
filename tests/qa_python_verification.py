@@ -326,6 +326,58 @@ class TestPythonQaVerification(unittest.TestCase):
         )
         self.assertEqual(bear_res["signal"], "BUY")
 
+        # BTC 15m waterfall dump guard & 1-tick dead-cat flicker filter parity check
+        wf_block_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_dip,
+            970.0,
+            open_positions=[],
+            is_live=True,
+            market_regime="BEAR",
+            btc_waterfall=True,
+            btc_waterfall_reason="BTC 15분봉 장대음봉 투매 진행 중(-1.60%)",
+        )
+        self.assertEqual(wf_block_res["signal"], "HOLD")
+        self.assertIn("BTC 급락 칼날 회피", wf_block_res["reason"])
+
+        k_fake_twitch = dict(k_dip)
+        k_fake_twitch.update(
+            {
+                "closed_open": 990.0,
+                "closed_close": 966.0,  # -2.42% sharp dump
+                "cur_open": 966.0,
+                "cur_high": 967.0,
+                "cur_low": 965.5,
+                "cur_close": 966.5,  # +0.05% tiny 1-tick flicker
+                "cur_rvol": 0.08,
+            }
+        )
+        twitch_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
+            k_fake_twitch, 966.5, open_positions=[], is_live=True, market_regime="BEAR"
+        )
+        self.assertEqual(twitch_res["signal"], "HOLD")
+        self.assertIn("칼날회피", twitch_res["reason"])
+
+        # Python stepped breakeven parity (+1.45% peak -> +0.50% triggers +0.55% floor, +1.25% peak -> +0.30% holds)
+        be_hold = bots.evaluate_smart_exit(
+            "bot_10",
+            {"avg_buy_price": 1000.0, "highest_price": 1012.5, "created_at": bots._now_kst_str()},
+            1003.0,
+            atr=0.0,
+            rvol=1.2,
+            is_live=True,
+        )
+        self.assertIsNone(be_hold)
+        be_hit = bots.evaluate_smart_exit(
+            "bot_10",
+            {"avg_buy_price": 1000.0, "highest_price": 1014.5, "created_at": bots._now_kst_str()},
+            1005.0,
+            atr=0.0,
+            rvol=1.2,
+            is_live=True,
+        )
+        self.assertIsNotNone(be_hit)
+        self.assertIn("BREAKEVEN_STOP", be_hit["reason"])
+
         stop_res = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
             k_dip,
             986.5,

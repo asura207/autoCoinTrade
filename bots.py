@@ -661,7 +661,7 @@ def check_upper_wick_and_overextension(
     return True, "OK"
 
 
-# [Antigravity-Doc] 역할: 전 봇 공용 3단계 스마트 청산 평가기 — (1) 본절 스탑(+1.2% -> +0.25%) (2) KST 기준 시간 제한 청산 (3) ATR(-2.2x 하드손절, -1.8x 트레일링; bot_06/bot_10 Setup B는 하드손절 예외)
+# [Antigravity-Doc] 역할: 전 봇 공용 3단계 스마트 청산 평가기 — (1) 2단계 계단식 본절·수익잠금(+1.40%->+0.55%, +1.95%->+0.95%) (2) KST 기준 시간 제한 청산(-0.5%~+0.45%) (3) ATR(-1.6x 하드손절 <=-1.0% 가드, -1.2x 트레일링 >=+0.55% 보존; bot_06/bot_10 Setup B는 하드손절 예외)
 def evaluate_smart_exit(
     bot_id: str,
     open_pos: Dict[str, Any],
@@ -672,10 +672,12 @@ def evaluate_smart_exit(
     stop_loss_pct: float = -2.5,
 ) -> Optional[Dict[str, Any]]:
     """
-    3단계 스마트 청산 유틸리티
-    1) 본절 스탑 (Breakeven Stop): 최고 수익률 +1.2% 이상 도달 후 +0.25% 이하로 하락 시 수익 반납 방지 익절
-    2) 시간 제한 청산 (Time-Stop): 단타 봇(bot_01, bot_04, bot_05, bot_09, bot_10)이 6시간(실전)/2시간(가상) 경과 후 -0.6%~+0.8% 박스권 & RVOL < 1.0 시 자금 회수
-    3) ATR 기반 동적 트레일링 스탑: 진입가 대비 -2.2*ATR 하드 손절, 최고가 대비 -1.8*ATR 트레일링 스탑
+    3단계 스마트 청산 유틸리티 (Node.js evaluateSmartExit 100% 정합성 동기화)
+    1) 2단계 계단식 본절·수익잠금 스탑:
+       - 최고 수익률 +1.95% 이상 도달 후 +0.95% 이하 반락 시 상단 수익 잠금 청산
+       - 최고 수익률 +1.40% 이상 도달 후 +0.55% 이하 반락 시 순수익 보존 청산 (+1.2% 조기 커트 방지)
+    2) 시간 제한 청산 (Time-Stop): 단타 봇(bot_01, bot_04, bot_05, bot_09, bot_10)이 4시간(실전)/2시간(가상) 경과 후 -0.5%~+0.45% 박스권 & RVOL < 1.0 시 자금 회수
+    3) ATR 기반 동적 트레일링 스탑: 진입가 대비 -1.6*ATR(<= -1.0%) 하드 손절, 최고 +1.4% 이상 후 최고가 대비 -1.2*ATR(>= 평단가+0.55%) 트레일링 스탑
     """
     norm_id = normalize_bot_id(bot_id)
     avg_buy = float(open_pos.get("avg_buy_price", 0.0) or 0.0)
@@ -686,11 +688,16 @@ def evaluate_smart_exit(
     highest_price = max(float(open_pos.get("highest_price", 0.0) or avg_buy), current_price)
     peak_pnl_pct = ((highest_price - avg_buy) / avg_buy) * 100.0
 
-    # 1. 본절 스탑 (Breakeven Stop — 수익 반납 방지)
-    if peak_pnl_pct >= 1.2 and pnl_pct <= 0.25:
+    # 1. 2단계 계단식 본절·수익잠금 스탑 (Stepped Breakeven & Profit-Lock Stop)
+    if peak_pnl_pct >= 1.95 and pnl_pct <= 0.95:
         return {
             "signal": "SELL",
-            "reason": f"BREAKEVEN_STOP: Peak +{peak_pnl_pct:.2f}% dropped to {pnl_pct:+.2f}%",
+            "reason": f"BREAKEVEN_STOP: Peak +{peak_pnl_pct:.2f}% locked at {pnl_pct:+.2f}% (>=+0.95% tier)",
+        }
+    if peak_pnl_pct >= 1.4 and pnl_pct <= 0.55:
+        return {
+            "signal": "SELL",
+            "reason": f"BREAKEVEN_STOP: Peak +{peak_pnl_pct:.2f}% dropped to {pnl_pct:+.2f}% (+0.55% floor)",
         }
 
     # 2. 시간 제한 청산 (Time-Stop, KST 기준 통일 — UTC 호스트 +9시간 왜곡 방지)
@@ -710,7 +717,7 @@ def evaluate_smart_exit(
                 elapsed_hours = (datetime.datetime.now(KST_TZ) - entry_dt).total_seconds() / 3600.0
                 max_hours = 4.0 if is_live else 2.0
 
-                in_box = (-0.6 <= pnl_pct <= 0.8)
+                in_box = (-0.5 <= pnl_pct <= 0.45)
                 if elapsed_hours >= max_hours and in_box and rvol < 1.0:
                     return {
                         "signal": "SELL",
@@ -727,19 +734,19 @@ def evaluate_smart_exit(
     )
     if atr > 0 and math.isfinite(atr):
         if not is_grid_or_dip_scale:
-            hard_stop_price = avg_buy - (2.2 * atr)
-            if current_price <= hard_stop_price:
+            hard_stop_price = avg_buy - (1.6 * atr)
+            if current_price <= hard_stop_price and pnl_pct <= -1.0:
                 return {
                     "signal": "SELL",
-                    "reason": f"ATR_HARD_STOP: -2.2xATR ({hard_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
+                    "reason": f"ATR_HARD_STOP: -1.6xATR ({hard_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
                 }
 
-        if peak_pnl_pct >= 1.0:
-            trailing_stop_price = highest_price - (1.8 * atr)
-            if trailing_stop_price > avg_buy and current_price <= trailing_stop_price:
+        if peak_pnl_pct >= 1.4:
+            trailing_stop_price = highest_price - (1.2 * atr)
+            if trailing_stop_price >= avg_buy * 1.0055 and current_price <= trailing_stop_price:
                 return {
                     "signal": "SELL",
-                    "reason": f"ATR_TRAILING_STOP: -1.8xATR from peak ({trailing_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
+                    "reason": f"ATR_TRAILING_STOP: -1.2xATR from peak ({trailing_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
                 }
     elif not is_grid_or_dip_scale:
         fixed_stop = -abs(float(stop_loss_pct or 2.5))

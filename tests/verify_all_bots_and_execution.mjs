@@ -28,6 +28,8 @@ const {
   buildIndicators,
   evaluateStrategy,
   evaluateSmartExit,
+  computeBtcWaterfallContext,
+  isDipReversionPositionOrSignal,
   runPaperBot,
   tradingDateKST,
   nowKSTString,
@@ -695,7 +697,74 @@ async function runTests() {
       stopLossPct: -9.0,
     });
     assert.equal(gridSurvives, null, "bot_06 grid scaling MUST NOT be killed early by 15m ATR_HARD_STOP");
-    reportRows.push({ suite: "SmartExit", bot: "ALL", check: "KST TimeStop + Trailing>=1% + Grid ATR Exemption", status: "PASS" });
+
+    // 2-D. 2단계 계단식 본절·수익잠금(Stepped Breakeven) & Time-Stop 상단 보호 & BTC 급락 칼날 회피 검증
+    const noPrematureBreakeven = evaluateSmartExit({
+      botId: "bot_10",
+      position: { avg_buy_price: 1000, created_at: todaySameTradingKst },
+      currentPrice: 1003, // +0.3% pullback after +1.25% peak -> must NOT cut prematurely before +1.4% peak
+      indicators: { m15: { atr14: 0 } },
+      peakPrice: 1012.5,
+      isLive: true,
+    });
+    assert.equal(noPrematureBreakeven, null, "+1.25% peak pullback to +0.30% must NOT prematurely trigger BREAKEVEN_STOP");
+
+    const tier1BreakevenHit = evaluateSmartExit({
+      botId: "bot_10",
+      position: { avg_buy_price: 1000, created_at: todaySameTradingKst },
+      currentPrice: 1005, // +0.50% <= +0.55% floor after +1.45% peak
+      indicators: { m15: { atr14: 0 } },
+      peakPrice: 1014.5,
+      isLive: true,
+    });
+    assert.equal(tier1BreakevenHit?.exitType, "BREAKEVEN_STOP", "Peak >= +1.40% must lock profit floor at +0.55%");
+
+    const tier2BreakevenHit = evaluateSmartExit({
+      botId: "bot_10",
+      position: { avg_buy_price: 1000, created_at: todaySameTradingKst },
+      currentPrice: 1009, // +0.90% <= +0.95% floor after +2.00% peak
+      indicators: { m15: { atr14: 0 } },
+      peakPrice: 1020,
+      isLive: true,
+    });
+    assert.equal(tier2BreakevenHit?.exitType, "BREAKEVEN_STOP", "Peak >= +1.95% must lock upper profit floor at +0.95%");
+
+    const climbingWinnerNoTimeStop = evaluateSmartExit({
+      botId: "bot_01",
+      position: { avg_buy_price: 1000, created_at: kst2_5hAgo },
+      currentPrice: 1006, // +0.60% (> +0.45% box top) -> should NOT be killed by Time-Stop
+      indicators: { m15: { curVolRatio: 0.6 } },
+      isLive: false,
+    });
+    assert.equal(climbingWinnerNoTimeStop, null, "Position at +0.60% gain must NOT be cut early by TIME_STOP");
+
+    const btcDumpCtx = computeBtcWaterfallContext({
+      price: 98500000,
+      indicators: {
+        m15: {
+          cur: { opening_price: 100000000, high_price: 100100000, low_price: 98400000, trade_price: 98500000 }, // -1.5% near low
+          closed: { opening_price: 101000000, high_price: 101200000, low_price: 99900000, trade_price: 100000000 },
+        },
+      },
+    });
+    assert.equal(btcDumpCtx.isWaterfallDump, true, "BTC -1.5% low-close 15m candle must be flagged as waterfall dump");
+    const b10BtcDumpBlocked = evaluateStrategy("bot_10", packs.mdBot10, packs.mdBot10.indicators, [], {
+      isLive: true,
+      btcContext: btcDumpCtx,
+    });
+    assert.equal(b10BtcDumpBlocked.signal, "HOLD", "Setup B MUST defer entry during active BTC 15m waterfall dump");
+
+    // 직전 15분봉 장대음봉(-3.11%) 직후 새 봉 수초 내 +0.05% 1틱 착시(curRvol=0.05) 차단 검증
+    const fakeTwitchInd = structuredClone(packs.mdBot10.indicators);
+    fakeTwitchInd.kellogg.cur = { opening_price: 934, high_price: 935, low_price: 933.5, trade_price: 934.5 };
+    fakeTwitchInd.kellogg.curRvol = 0.05;
+    fakeTwitchInd.kellogg.curBullish = true;
+    const fakeTwitchHold = evaluateStrategy("bot_10", { market: "KRW-SUI", price: 934.5 }, fakeTwitchInd, [], { isLive: true });
+    assert.equal(fakeTwitchHold.signal, "HOLD", "1-tick (+0.05%) dead-cat flicker right after -3.1% dump candle MUST be blocked");
+    assert.equal(isDipReversionPositionOrSignal("bot_10", b10Buy1), true);
+    assert.equal(isDipReversionPositionOrSignal("bot_10", b10SetupABuy), false);
+
+    reportRows.push({ suite: "SmartExit", bot: "ALL", check: "KST TimeStop + Stepped Breakeven + BTC Waterfall Guard", status: "PASS" });
 
     // =========================================================================
     // PART 3: 5,000원 업비트 최소주문 방어 경계 & 소액 계좌 주문 사이징 검증
