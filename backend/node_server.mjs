@@ -184,7 +184,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.34";
+let APP_VERSION = "0.0.35";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -9469,6 +9469,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       const coinStats = {};
+      const dailyDetailsMap = {};
+      const botNameMap = {};
+      for (const b of await db.prepare("SELECT bot_id, nickname, name FROM bots").all()) {
+        botNameMap[b.bot_id] = b.nickname || b.name;
+      }
 
       for (const t of trades) {
         if (!coinStats[t.market]) {
@@ -9491,6 +9496,43 @@ const server = http.createServer(async (req, res) => {
           dailyMap[dStr] = (dailyMap[dStr] || 0) + p;
           dailyTradedSet.add(dStr);
 
+          if (!dailyDetailsMap[dStr]) {
+            dailyDetailsMap[dStr] = {
+              trade_count: 0,
+              win_count: 0,
+              lose_count: 0,
+              flat_count: 0,
+              buy_amount: 0,
+              sell_amount: 0,
+              marketsSet: new Set(),
+              items: [],
+            };
+          }
+          const dMeta = dailyDetailsMap[dStr];
+          const botKey = normalizeBotId(t.bot_id);
+          dMeta.trade_count += 1;
+          if (p > 0) dMeta.win_count += 1;
+          else if (p < 0) dMeta.lose_count += 1;
+          else dMeta.flat_count += 1;
+          dMeta.buy_amount += Math.trunc(Number(t.buy_amount || 0));
+          dMeta.sell_amount += Math.trunc(Number(t.sell_amount || 0));
+          if (t.market) dMeta.marketsSet.add(t.market);
+          dMeta.items.push({
+            id: t.id,
+            bot_id: botKey,
+            bot_nickname: botNameMap[botKey] || botKey,
+            market: t.market,
+            buy_amount: Math.trunc(Number(t.buy_amount || 0)),
+            sell_amount: Math.trunc(Number(t.sell_amount || 0)),
+            buy_price: Number(t.buy_price || 0),
+            sell_price: Number(t.sell_price || 0),
+            profit_krw: p,
+            profit_pct: Number(Number(t.profit_pct || 0).toFixed(2)),
+            buy_date: t.buy_date || null,
+            sell_date: t.sell_date || null,
+            sell_reason: t.sell_reason || null,
+          });
+
           const mKey = dStr.slice(0, 7);
           monthlyMap[mKey] = (monthlyMap[mKey] || 0) + p;
           monthlyTradedSet.add(mKey);
@@ -9508,7 +9550,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const buildSeries = (mapObj, tradedSet) => {
+      const buildSeries = (mapObj, tradedSet, detailsMap = null) => {
         let cum = 0;
         return Object.keys(mapObj)
           .sort()
@@ -9516,11 +9558,47 @@ const server = http.createServer(async (req, res) => {
             const periodProfit = mapObj[label] || 0;
             cum += periodProfit;
             const hasTrade = tradedSet ? tradedSet.has(label) : periodProfit !== 0;
+            const detail = detailsMap ? detailsMap[label] : null;
+            if (!detail) {
+              return {
+                label,
+                profit: periodProfit,
+                cumulative_profit: cum,
+                has_trade: hasTrade,
+                ...(detailsMap
+                  ? {
+                      trade_count: 0,
+                      win_count: 0,
+                      lose_count: 0,
+                      flat_count: 0,
+                      buy_amount: 0,
+                      sell_amount: 0,
+                      profit_pct: 0,
+                      markets: [],
+                      items: [],
+                    }
+                  : {}),
+              };
+            }
+            const dailyPct =
+              detail.buy_amount > 0 ? Number(((periodProfit / detail.buy_amount) * 100).toFixed(2)) : 0;
+            const sortedItems = [...detail.items]
+              .sort((a, b) => String(b.sell_date || b.buy_date || "").localeCompare(String(a.sell_date || a.buy_date || "")))
+              .slice(0, 30);
             return {
               label,
               profit: periodProfit,
               cumulative_profit: cum,
               has_trade: hasTrade,
+              trade_count: detail.trade_count,
+              win_count: detail.win_count,
+              lose_count: detail.lose_count,
+              flat_count: detail.flat_count,
+              buy_amount: detail.buy_amount,
+              sell_amount: detail.sell_amount,
+              profit_pct: dailyPct,
+              markets: Array.from(detail.marketsSet),
+              items: sortedItems,
             };
           });
       };
@@ -9545,10 +9623,6 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const botNameMap = {};
-      for (const b of await db.prepare("SELECT bot_id, nickname, name FROM bots").all()) {
-        botNameMap[b.bot_id] = b.nickname || b.name;
-      }
       const botRanking = Object.values(botStatsMap)
         .map((bs) => {
           const decided = bs.win_count + bs.lose_count;
@@ -9585,7 +9659,7 @@ const server = http.createServer(async (req, res) => {
         monthly_assets: monthlyAssets,
         avg_slippage_bps: avgSlippageBps,
         execution_quality_summary: executionQualitySummary,
-        daily: buildSeries(dailyMap, dailyTradedSet),
+        daily: buildSeries(dailyMap, dailyTradedSet, dailyDetailsMap),
         weekly: buildSeries(weeklyMap, weeklyTradedSet),
         monthly: buildSeries(monthlyMap, monthlyTradedSet),
         coin_ranking: coinRanking,

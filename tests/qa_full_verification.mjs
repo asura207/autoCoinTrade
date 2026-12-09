@@ -253,8 +253,13 @@ async function runHttpE2eSuite() {
       `Invalid week number > 53 found: ${JSON.stringify(weekLabels)}`
     );
     // Cumulative profit on traded days must be monotonic cumulative (5000 -> 3000 -> 13000)
-    const tradedDaysCum = (statsData.daily || []).filter((d) => d.has_trade).map((d) => d.cumulative_profit);
+    const tradedDays = (statsData.daily || []).filter((d) => d.has_trade);
+    const tradedDaysCum = tradedDays.map((d) => d.cumulative_profit);
     assert.deepEqual(tradedDaysCum, [5000, 3000, 13000], `Daily cumulative profit mismatch: ${JSON.stringify(tradedDaysCum)}`);
+    assert.equal(tradedDays[0].profit, 5000);
+    assert.equal(tradedDays[0].trade_count, 1);
+    assert.equal(tradedDays[0].win_count, 1);
+    assert.ok(Array.isArray(tradedDays[0].items) && tradedDays[0].items.length === 1, "Daily post items detail missing");
 
     // 6. Export/Import JSON preserves excluded secrets (entry_code, gemini_api_key)
     const exportResp = await fetch(`${baseUrl}/api/settings/export`, {
