@@ -8,7 +8,8 @@
  * 주요 의존성: 외부 라이브러리 없는 순수 계산 모듈 (Pure ESM)
  * 수정 시 주의사항:
  * - `BREAKOUT_BOT_IDS` 목록은 매도벽 OBI 차단이 적용되는 돌파형 봇 집합이므로 봇 ID 체계 변경 시 함께 동기화해야 합니다.
- * - 호가창 데이터가 누락되었을 때는 매매 루프 전체가 멈추지 않도록 통과(`blocked: false`) 처리하도록 설계되어 있습니다.
+ * - 호가창 데이터가 누락되었을 때는 기본적으로 차단(`blocked: true`)한다.
+ *   가상거래 등 모델 슬리피지로 대체하는 경우에만 allowMissingOrderbook:true를 명시한다.
  */
 /**
  * backend/common/execution_quality_service.mjs
@@ -22,6 +23,10 @@
 
 // [Antigravity-Doc] 매도벽 OBI(호가 불균형) 진입 차단이 기본 적용되는 돌파형 전략 봇 ID 집합
 export const BREAKOUT_BOT_IDS = new Set(["bot_01", "bot_02", "bot_03", "bot_04", "bot_07", "bot_09"]);
+// bot_10은 Setup A(돌파)일 때만 OBI 대상이다. Setup B(반등)는 역추세라 제외한다.
+// bot_08은 추세·스윙군이지만 OBI 대상에서 빠져 있었는데, 눌림목 진입도
+// 돌파형과 같은 매도벽 리스크가 있어 OBI 대상으로 추가한다.
+export const OBI_ENFORCED_BOT_IDS = new Set(["bot_01", "bot_02", "bot_03", "bot_04", "bot_07", "bot_08", "bot_09"]);
 
 /**
  * [Antigravity-Doc]
@@ -35,16 +40,22 @@ export const BREAKOUT_BOT_IDS = new Set(["bot_01", "bot_02", "bot_03", "bot_04",
  *   - maxSpreadPct {number} [0.35]: 허용 최대 스프레드(%)
  *   - minObi {number} [-0.45]: 허용 최소 OBI (-1.0 ~ +1.0)
  * 반환값: {object} `{ ok, blocked, reason, spread_pct, obi, bid_size_5, ask_size_5, ask1, bid1, estimated_impact_bps, quality_grade }`
- * 부수효과/예외 처리: 호가 데이터가 비어 있거나 최우선 호가가 유효하지 않으면 예외를 던지지 않고 안전 통과(`ok: true, blocked: false`)를 반환합니다.
+ * 부수효과/예외 처리: 호가 데이터가 비어 있거나 최우선 호가가 유효하지 않으면
+ * 예외를 던지지 않고 차단(`ok: false, blocked: true`)을 반환한다.
+ * allowMissingOrderbook:true인 경우에만 통과를 반환한다.
  */
 export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
   const botId = String(options.botId || "").trim();
   // [Antigravity-Doc] 옵션 우선순위에 따라 OBI 차단 적용 여부 결정 (명시적 true > 명시적 false 제외 후 돌파형 봇 또는 일반 검사)
   // 돌파형 봇(bot_01~04, 07, 09) 또는 명시적 enforceObi=true (또는 botId 미지정 일반 검사)일 때만 매도벽 OBI 차단 적용
-  // 역추세·그리드·눌림목 봇(bot_05, 06, 08, 10)은 과매도 하락 구간 반등 진입 특성상 매도벽 OBI로 차단하지 않음(스프레드 가드는 유지)
+  // 역추세·그리드 봇(bot_05, 06, 10 Setup B)은 과매도 하락 구간 반등 진입 특성상
+  // 매도벽 OBI로 차단하지 않음(스프레드 가드는 유지). bot_08(눌림목)과
+  // bot_10 Setup A(돌파)는 OBI 대상이다.
+  const isBot10SetupA = botId === "bot_10" && String(options.setup || "").trim().toUpperCase() === "A";
   const enforceObi =
     options.enforceObi === true ||
-    (options.enforceObi !== false && (BREAKOUT_BOT_IDS.has(botId) || !botId));
+    isBot10SetupA ||
+    (options.enforceObi !== false && (OBI_ENFORCED_BOT_IDS.has(botId) || !botId));
   // [Antigravity-Doc] 스프레드 상한(기본 0.35%) 및 OBI 하한(기본 -0.45) 임계값 정규화
   const maxSpreadPct = Number(options.maxSpreadPct ?? 0.35);
   const minObi = Number(options.minObi ?? -0.45);
@@ -54,12 +65,30 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
     ? orderbook.orderbook_units.slice(0, 5)
     : [];
 
-  // [Antigravity-Doc] 호가 배열 부재 시 보수적 페일오픈(통과) 반환
+  // [Antigravity-Doc] 호가 배열 부재 시 기본값은 차단(fail-closed)이다.
+  // 이전에는 NO_ORDERBOOK_DATA_PASS로 통과시켜 스프레드·OBI 가드가
+  // 없는 채로 진입했다. 가상거래처럼 모델 슬리피지로 대체하는
+  // 경우에만 호출처가 allowMissingOrderbook:true를 명시한다.
   if (units.length === 0) {
+    if (options.allowMissingOrderbook === true) {
+      return {
+        ok: true,
+        blocked: false,
+        reason: "NO_ORDERBOOK_DATA_ALLOWED",
+        spread_pct: 0,
+        obi: 0,
+        bid_size_5: 0,
+        ask_size_5: 0,
+        ask1: 0,
+        bid1: 0,
+        estimated_impact_bps: 0,
+        quality_grade: "NORMAL",
+      };
+    }
     return {
-      ok: true,
-      blocked: false,
-      reason: "NO_ORDERBOOK_DATA_PASS",
+      ok: false,
+      blocked: true,
+      reason: "NO_ORDERBOOK_DATA_BLOCKED",
       spread_pct: 0,
       obi: 0,
       bid_size_5: 0,
@@ -67,7 +96,7 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
       ask1: 0,
       bid1: 0,
       estimated_impact_bps: 0,
-      quality_grade: "NORMAL",
+      quality_grade: "BLOCKED",
     };
   }
 
@@ -75,20 +104,36 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
   const ask1 = Number(units[0]?.ask_price || 0);
   const bid1 = Number(units[0]?.bid_price || 0);
   if (!(ask1 > 0) || !(bid1 > 0)) {
+    if (options.allowMissingOrderbook === true) {
+      return {
+        ok: true,
+        blocked: false,
+        reason: "INVALID_ORDERBOOK_DATA_ALLOWED",
+        spread_pct: 0,
+        obi: 0,
+        bid_size_5: 0,
+        ask_size_5: 0,
+        ask1: 0,
+        bid1: 0,
+        estimated_impact_bps: 0,
+        quality_grade: "NORMAL",
+      };
+    }
     return {
-      ok: true,
-      blocked: false,
-      reason: "INVALID_TOP_QUOTE_PASS",
+      ok: false,
+      blocked: true,
+      reason: "INVALID_ORDERBOOK_DATA_BLOCKED",
       spread_pct: 0,
       obi: 0,
       bid_size_5: 0,
       ask_size_5: 0,
-      ask1,
-      bid1,
+      ask1: 0,
+      bid1: 0,
       estimated_impact_bps: 0,
-      quality_grade: "NORMAL",
+      quality_grade: "BLOCKED",
     };
   }
+
 
   // [Antigravity-Doc] 최우선 매수호가 대비 스프레드 백분율(%) 계산 (소수 4자리 반올림)
   const spreadPct = Number((((ask1 - bid1) / bid1) * 100).toFixed(4));

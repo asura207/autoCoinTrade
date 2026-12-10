@@ -1,0 +1,160 @@
+/**
+ * tests/verify_fail_closed_fixes.mjs
+ *
+ * 2026-12-10 전수검사 수정 사항 회귀 테스트 (실행 없이 파일 읽기만으로
+ * 전수검사한 뒤 수정한 내용):
+ * - 데이터 부족 시 통과(fail-open) -> 차단(fail-closed)
+ * - 파라미터 단일 원천화 (bot_01 K=0.3, bot_03 1.5%, bot_04 2.0, bot_09 1.5)
+ * - 호가 없음 시 차단, BTC 급락 가드, MTF 무검사 차단
+ * - bot_10 setup 필드 판별, 트레일링 고점 DB 복원
+ * - 주간 로테이션 전원 BLOCK/무거래 시 선출 없음
+ * - bot_08 MA20 없음 시 진입 차단
+ */
+import assert from "node:assert/strict";
+
+const {
+  computeRsi,
+  computeEma,
+  computeMacd,
+  computeBtcWaterfallContext,
+  buildIndicators,
+  evaluateStrategy,
+  resolveHeldPeakPrice,
+  selectSingleMarketFitChampion,
+} = await import("../backend/common/algo_lab_service.mjs");
+const { analyzeOrderbookQuality } = await import("../backend/common/execution_quality_service.mjs");
+
+const results = [];
+function check(name, fn) {
+  fn();
+  results.push({ check: name, status: "PASS" });
+  console.log(`PASS: ${name}`);
+}
+
+// 1. RSI / MACD / EMA 데이터 부족 시 중립값 위장 금지
+check("RSI insufficient data returns null, not 50.0", () => {
+  assert.equal(computeRsi([100, 101, 102], 14), null);
+  assert.equal(computeRsi([], 14), null);
+});
+check("EMA requires full period", () => {
+  assert.deepEqual(computeEma([1, 2, 3], 20), []);
+  assert.ok(computeEma(Array.from({ length: 20 }, (_, i) => i + 1), 20).length === 20);
+});
+check("MACD insufficient data returns nulls, not 0", () => {
+  const m = computeMacd([100, 101], 12, 26, 9);
+  assert.equal(m.macd, null);
+  assert.equal(m.signal, null);
+});
+
+// 2. 호가 없음 시 기본 차단, 명시적 허용 시에만 통과
+check("Orderbook missing blocks by default", () => {
+  const r = analyzeOrderbookQuality(null, 50000, { botId: "bot_01" });
+  assert.equal(r.blocked, true);
+  assert.equal(r.reason, "NO_ORDERBOOK_DATA_BLOCKED");
+});
+check("Orderbook missing passes only with explicit allowMissingOrderbook", () => {
+  const r = analyzeOrderbookQuality(null, 50000, { botId: "bot_01", allowMissingOrderbook: true });
+  assert.equal(r.blocked, false);
+});
+check("Orderbook invalid top quote blocks by default", () => {
+  const r = analyzeOrderbookQuality({ orderbook_units: [{ ask_price: 0, bid_price: 0 }] }, 50000, { botId: "bot_01" });
+  assert.equal(r.blocked, true);
+});
+check("bot_10 Setup A is OBI-enforced, Setup B is not", () => {
+  const sellWall = { orderbook_units: [{ ask_price: 100050, bid_price: 100000, ask_size: 50, bid_size: 5 }] };
+  assert.equal(analyzeOrderbookQuality(sellWall, 50000, { botId: "bot_10", setup: "A" }).blocked, true);
+  assert.equal(analyzeOrderbookQuality(sellWall, 50000, { botId: "bot_10", setup: "B" }).blocked, false);
+  assert.equal(analyzeOrderbookQuality(sellWall, 50000, { botId: "bot_08" }).blocked, true);
+});
+
+// 3. BTC 급락 가드: 15분봉 없음 시 역추세 진입 보류
+check("BTC waterfall context blocks dip when 15m data missing", () => {
+  const ctx = computeBtcWaterfallContext({ indicators: {} });
+  assert.equal(ctx.isWaterfallDump, true);
+});
+
+// 4. bot_01: MA20/m15 없음 시 진입 차단
+check("bot_01 blocks entry without MA20 / m15", () => {
+  const md = { market: "KRW-BTC", price: 1025, candles: { day: [], m240: [], m60: [], m15: [] } };
+  const ind = buildIndicators(md);
+  const sig = evaluateStrategy("bot_01", md, ind, [], { isLive: true });
+  assert.equal(sig.signal, "HOLD");
+});
+
+// 5. 트레일링 고점 DB 복원: peakPrice 미전달 시 highest_price 사용
+check("Trailing peak restored from highest_price when peakPrice omitted", () => {
+  assert.equal(resolveHeldPeakPrice([{ avg_buy_price: 1000, highest_price: 1120 }], 1050, undefined), 1120);
+  assert.equal(resolveHeldPeakPrice([{ avg_buy_price: 1000, highest_price: 0 }], 1050, undefined), 1050);
+});
+check("bot_02 trailing fires without caller peakPrice", () => {
+  // SuperTrend 상승 + ATR 2.5배 트레일링: 고점 1120, 현재가 1050, ATR 20 -> 1120-50=1070 > 1050 이면 SELL
+  const ind = {
+    m60: { supertrend: { isUp: true }, atr14: 20 },
+    m15: {},
+  };
+  const md = { market: "KRW-ETH", price: 1050 };
+  const held = [{ id: 1, avg_buy_price: 1000, highest_price: 1120 }];
+  const sig = evaluateStrategy("bot_02", md, ind, held, { isLive: true });
+  assert.equal(sig.signal, "SELL");
+});
+
+// 6. bot_10 setup 필드 판별
+check("bot_10 uses stored setup field, not buy_reason inference", () => {
+  const ind = {
+    m15: { atr14: 20 },
+    kellogg: {
+      today_open: 1000, prev_close: 1000, prev_high: 1100, prev_low: 900,
+      vwap: 1050, vwap_disparity_pct: -5, lrc: { lower: 900, mid: 1000, upper: 1100, slope: 0 },
+      rvol: 1.0, recent_high_20: 1100, recent_low_20: 900,
+      cur: { opening_price: 950, high_price: 960, low_price: 940, trade_price: 950 },
+      closed: { opening_price: 960, high_price: 970, low_price: 950, trade_price: 960 },
+      curBullish: true, closedBullish: true,
+    },
+  };
+  const md = { market: "KRW-SUI", price: 950 };
+  // setup=A인데 가격이 VWAP 아래로 떨어졌어도 Setup A 손절(-1.4%)이 적용돼야 한다.
+  // 평단 1000 대비 -5%면 Setup A/B 어느 쪽이든 SELL이지만, 판별이 B로 바뀌지 않는지
+  // reason으로 확인한다 (Setup A는 -1.4% 손절, Setup B는 전일저가 이탈 또는 -1.3%).
+  const heldA = [{ id: 1, avg_buy_price: 1000, setup: "A", buy_reason: "" }];
+  const sigA = evaluateStrategy("bot_10", md, ind, heldA, { isLive: true });
+  assert.equal(sigA.signal, "SELL");
+  assert.ok(String(sigA.reason).includes("Setup A"), `expected Setup A stop, got: ${sigA.reason}`);
+});
+
+// 7. 주간 로테이션: 전원 BLOCK 또는 무거래 시 선출 없음
+check("Rotation elects no champion when all bots BLOCK", () => {
+  const bots = [
+    { bot_id: "bot_03", strategy_group_code: "TREND_SWING", weekly_trade_count: 10, total_trades: 50, rotation_score: 5 },
+    { bot_id: "bot_10", strategy_group_code: "REVERSAL_GRID", weekly_trade_count: 10, total_trades: 50, rotation_score: 5 },
+  ];
+  const ctx = { market_regime: "BEAR", recommended_action: "REDUCE_SIZE", regime_bucket: "BEAR", bot_overrides: { bot_03: "BLOCK", bot_10: "BLOCK" } };
+  const pick = selectSingleMarketFitChampion(bots, { regimeContext: ctx, minWeeklyTrades: 5 });
+  assert.equal(pick.champion, null);
+  assert.deepEqual(pick.eligible_bot_ids, []);
+});
+check("Rotation elects no champion when no trade history at all", () => {
+  const bots = [
+    { bot_id: "bot_03", strategy_group_code: "TREND_SWING", weekly_trade_count: 0, total_trades: 0, rotation_score: 0 },
+    { bot_id: "bot_10", strategy_group_code: "REVERSAL_GRID", weekly_trade_count: 0, total_trades: 0, rotation_score: 0 },
+  ];
+  const pick = selectSingleMarketFitChampion(bots, { regimeContext: { market_regime: "SIDEWAYS", recommended_action: "NORMAL", regime_bucket: "SIDEWAYS", bot_overrides: {} }, minWeeklyTrades: 5 });
+  assert.equal(pick.champion, null);
+});
+check("Rotation still elects an allowed bot with activity", () => {
+  const bots = [
+    { bot_id: "bot_03", strategy_group_code: "TREND_SWING", weekly_trade_count: 10, total_trades: 50, rotation_score: 5, nickname: "모멘텀봇" },
+    { bot_id: "bot_10", strategy_group_code: "REVERSAL_GRID", weekly_trade_count: 10, total_trades: 50, rotation_score: 6, nickname: "켈로그" },
+  ];
+  const pick = selectSingleMarketFitChampion(bots, { regimeContext: { market_regime: "BEAR", recommended_action: "REDUCE_SIZE", regime_bucket: "BEAR", bot_overrides: {} }, minWeeklyTrades: 5 });
+  assert.ok(pick.champion, "allowed reversal bot must be elected");
+});
+
+// 8. bot_08: MA20 없음 시 진입 차단 (gap 999 위장 제거)
+check("bot_08 blocks entry without MA20 data", () => {
+  const md = { market: "KRW-BTC", price: 1000, candles: { day: [], m240: [], m60: [], m15: [] } };
+  const ind = buildIndicators(md);
+  const sig = evaluateStrategy("bot_08", md, ind, [], { isLive: true });
+  assert.equal(sig.signal, "HOLD");
+});
+
+console.log(`\n=== Fail-Closed Fixes: ${results.length}/${results.length} PASS ===`);

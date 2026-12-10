@@ -719,23 +719,24 @@ export function simulateBarByBarBacktest({
       }
 
       if (toSell.length === 0) {
-        const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
-          params: mergedParams,
-          peakPrice: groupPeak,
-          market,
-          isLive: false,
-          enforceMtf,
-          referenceTime: barTime,
-          momentumRank: momentumRankMap,
-        });
-        if (sig.signal === "SELL") {
-          const targetSet = sig.sellPositionIds ? new Set(sig.sellPositionIds) : null;
-          for (const p of openPositions) {
+        // 전략 SELL은 포지션별로 개별 평가한다 (그룹 최고가 공유 방지).
+        for (const p of [...openPositions]) {
+          const sig = evaluateStrategy(normId, mdSlice, indSlice, [p], {
+            params: mergedParams,
+            peakPrice: perPosPeak.get(p.id) || p.avg_buy_price,
+            market,
+            isLive: false,
+            enforceMtf,
+            referenceTime: barTime,
+            momentumRank: momentumRankMap,
+          });
+          if (sig.signal === "SELL") {
+            const targetSet = sig.sellPositionIds ? new Set(sig.sellPositionIds) : null;
             if (!targetSet || targetSet.has(p.id)) {
               toSell.push(p);
             }
+            exitReason = sig.reason;
           }
-          exitReason = sig.reason;
         }
       }
 
@@ -817,6 +818,7 @@ export function simulateBarByBarBacktest({
                 step_level: openPositions.length + 1,
                 created_at: barTime,
                 buy_reason: sig.reason || "BACKTEST_ENTRY",
+                setup: sig.setup || null,
               };
               openPositions.push(newPos);
               perPosPeak.set(newPos.id, buyExecPrice);

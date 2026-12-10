@@ -655,8 +655,25 @@ BTC 일봉 20MA 하회 BEAR 장세. 역추세·눌림목 봇(05, 06, 08, 10)만 
   // 5-3. Under BEAR / REDUCE_SIZE (50%), bot_10 executes Setup B dip-reversion live buy on KRW-NEAR
   const dipTickerMap = new Map([
     ["KRW-NEAR", { market: "KRW-NEAR", trade_price: 4405, signed_change_rate: -0.025, acc_trade_price_24h: 22700000000 }],
+    // BTC 급락 가드(fail-closed): 실전 사이클에서는 BTC가 항상 감시 대상이므로
+    // 건강한 BTC 15분봉을 포함한다. 없으면 Setup B 진입이 보류된다.
+    ["KRW-BTC", { market: "KRW-BTC", trade_price: 100100000, signed_change_rate: 0.001, acc_trade_price_24h: 50000000000 }],
   ]);
   const mdMap = new Map([
+    [
+      "KRW-BTC",
+      {
+        market: "KRW-BTC",
+        price: 100100000,
+        ticker: dipTickerMap.get("KRW-BTC"),
+        indicators: {
+          m15: {
+            cur: { opening_price: 100000000, high_price: 100200000, low_price: 99900000, trade_price: 100100000 },
+            closed: { opening_price: 99900000, high_price: 100000000, low_price: 99800000, trade_price: 100000000 },
+          },
+        },
+      },
+    ],
     [
       "KRW-NEAR",
       {

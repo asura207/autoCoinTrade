@@ -108,14 +108,20 @@ export function computeRsiSeries(closes, period = 14) {
 
 /** [Antigravity-Doc] 최신 시점 Wilder RSI 단일값 반환 (데이터 부족 시 중립값 50.0) */
 export function computeRsi(closes, period = 14) {
+  // 데이터 부족 시 중립값 50.0을 반환하지 않는다 (fail-open 수정):
+  // 50.0은 과매도/과열 판정을 모두 통과시켜 패닉 필터까지 무력화했다.
+  // 호출처는 null을 '판정 불가'로 취급해 진입을 보류해야 한다.
   const series = computeRsiSeries(closes, period);
   const last = series[series.length - 1];
-  return last === null || last === undefined ? 50.0 : last;
+  return last === null || last === undefined ? null : last;
 }
 
 /** [Antigravity-Doc] 지수 이동평균(EMA) 전체 시계열 계산 (평활 계수 k = 2 / (period + 1)) */
 export function computeEma(values, period) {
-  if (!values || values.length === 0) return [];
+  // 봉 수가 period 미만이면 EMA를 만들지 않는다 (첫 종가 시드는
+  // EMA60을 30개 봉으로 계산하는 등 추세 필터를 왜곡했다).
+  if (!values || values.length < period) return [];
+  if (values.length === 0) return [];
   const k = 2 / (period + 1);
   const emaArr = [values[0]];
   for (let i = 1; i < values.length; i++) {
@@ -136,7 +142,7 @@ export function computeMacdSeries(closes, fast = 12, slow = 26, signal = 9) {
 
 export function computeMacd(closes, fast = 12, slow = 26, signal = 9) {
   const s = computeMacdSeries(closes, fast, slow, signal);
-  if (!s) return { macd: 0, signal: 0, hist: 0, isCrossUp: false, isCrossDown: false };
+  if (!s) return { macd: null, signal: null, hist: null, isCrossUp: false, isCrossDown: false }; // 데이터 부족 시 0으로 위장하지 않는다
   const n = s.macd.length;
   const cm = s.macd[n - 1];
   const pm = s.macd[n - 2];
@@ -354,10 +360,12 @@ export function calculateKelloggIndicators(m15Candles, dayCandles, currentPrice,
     }
   }
 
+  // 거래량이 0이면 VWAP을 현재가로 위장하지 않는다 (이격도 0% 위장 방지).
+  // 당일 VWAP이 없으면 롤링 VWAP, 그것도 없으면 null을 반환한다.
   const vwap = (dayVolSum > 0 && dayVwapSum > 0)
     ? (dayVwapSum / dayVolSum)
-    : (rollVolSum > 0 ? rollVwapSum / rollVolSum : price);
-  const vwap_disparity_pct = vwap > 0 ? ((price - vwap) / vwap) * 100.0 : 0;
+    : (rollVolSum > 0 ? rollVwapSum / rollVolSum : null);
+  const vwap_disparity_pct = vwap > 0 ? ((price - vwap) / vwap) * 100.0 : null;
 
   // 3. 20봉 선형 회귀 채널 (LRC)
   const closes = m15Candles.map((c) => Number(c.trade_price));
@@ -455,8 +463,10 @@ export function buildIndicators(marketData, options = {}) {
 
   if (m60.length >= 30) {
     const closes = m60.map((c) => Number(c.trade_price));
-    const ema20 = computeEma(closes, 20);
-    const ema60 = computeEma(closes, 60);
+    const ema20Arr = computeEma(closes, 20);
+    const ema60Arr = computeEma(closes, 60);
+    const ema20 = ema20Arr.length ? ema20Arr : [null];
+    const ema60 = ema60Arr.length ? ema60Arr : [null];
     const atr14 = computeAtrSeries(m60, 14);
     const lastClosedVol = Number(m60[m60.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m60, 2, 20);
@@ -475,8 +485,10 @@ export function buildIndicators(marketData, options = {}) {
   if (m15.length >= 40) {
     const closes = m15.map((c) => Number(c.trade_price));
     const rsiSeries = computeRsiSeries(closes, 14);
-    const ema20 = computeEma(closes, 20);
-    const ema60 = computeEma(closes, 60);
+    const ema20Arr15 = computeEma(closes, 20);
+    const ema60Arr15 = computeEma(closes, 60);
+    const ema20 = ema20Arr15.length ? ema20Arr15 : [null];
+    const ema60 = ema60Arr15.length ? ema60Arr15 : [null];
     const macdSeries = computeMacdSeries(closes, 12, 26, 9);
     const bandwidthSeries = computeBandwidthSeries(closes, 20, 2.0);
     const n = m15.length;
@@ -501,8 +513,8 @@ export function buildIndicators(marketData, options = {}) {
     const atr14_15m = computeAtrSeries(m15, 14);
     ind.m15 = {
       closes,
-      rsi: rsiSeries[n - 1] ?? 50,
-      rsiMin3: recentRsi.length > 0 ? Math.min(...recentRsi) : 50,
+      rsi: rsiSeries[n - 1] ?? null, // 데이터 부족 시 50 중립값으로 진입 판정을 통과시키지 않는다
+      rsiMin3: recentRsi.length > 0 ? Math.min(...recentRsi) : null,
       bb: computeBollinger(closes, 20, 2.0),
       bandwidthSeries,
       ema20: ema20[n - 1],
@@ -535,8 +547,12 @@ export function buildIndicators(marketData, options = {}) {
     : null;
   const dayBullish = Number.isFinite(ind.day?.ma20) && ind.day.ma20 > 0 ? price >= ind.day.ma20 : null;
   const htfChecks = [m60Bullish, m240Bullish, dayBullish].filter((v) => v !== null);
-  const htfAlignedUp = htfChecks.length === 0 ? true : htfChecks.some(Boolean);
+  // 상위 타임프레임 판정이 하나도 없으면 '상승 정렬'로 간주하지 않는다.
+  // htfAlignedUp=null(판정 불가), htfStronglyBearish=true로 두어
+  // 추세형 봇의 신규 진입이 데이터 없이 통과하지 않게 한다.
+  const htfAlignedUp = htfChecks.length === 0 ? null : htfChecks.some(Boolean);
   const htfStronglyBearish =
+    htfChecks.length === 0 ||
     (m60Bullish === false && m240Bullish === false) ||
     (m60Bullish === false && dayBullish === false && ind.m60?.supertrend?.isUp === false);
   ind.mtf = {
@@ -638,7 +654,9 @@ export function computeBtcWaterfallContext(btcMdOrInd) {
   const cur = ind?.m15?.cur || ind?.kellogg?.cur || null;
   const closed = ind?.m15?.closed || ind?.kellogg?.closed || null;
   if (!cur) {
-    return { isWaterfallDump: false, curChangePct: 0, closedChangePct: 0, reason: "" };
+    // BTC 15분봉이 없으면 급락 여부를 알 수 없으므로, 역추세 진입은 보류한다.
+    // 이전에는 isWaterfallDump=false로 반환해 칼날 회피가 꺼졌다.
+    return { isWaterfallDump: true, curChangePct: 0, closedChangePct: 0, reason: "BTC 15분봉 데이터 없음 - 급락 여부 확인 불가, 역추세 진입 보류" };
   }
   const curOpen = Number(cur.opening_price || 0);
   const curClose = Number(btcMdOrInd?.price || cur.trade_price || 0);
@@ -1698,11 +1716,12 @@ const STRATEGIES = {
       }
       return hold("보유 중 (목표 수익/익일 시가 청산 대기)");
     }
-    const k = Number(params.k_value ?? 0.35);
+    const k = Number(params.k_value ?? 0.3); // 단일 원천: ARENA 시드 k_value=0.3 (README 0.4 / 폴백 0.35 불일치 수정)
     const target = d.todayOpen + (d.prevHigh - d.prevLow) * k;
     const volMult = Number(params.volume_multiplier ?? 1.2);
-    const volOk = ind.m15 ? ind.m15.volSurge5 >= volMult : true;
-    const trendOk = d.ma20 !== null && d.ma20 !== undefined ? price >= d.ma20 : true;
+    // 데이터 부족 시 통과하지 않는다 (이전: m15 없음 -> volOk=true, ma20 없음 -> trendOk=true).
+    const volOk = ind.m15 ? ind.m15.volSurge5 >= volMult : false;
+    const trendOk = d.ma20 !== null && d.ma20 !== undefined ? price >= d.ma20 : false;
     if (price >= target && price > d.todayOpen && trendOk && volOk) {
       // 윗꼬리 및 이격도 과열 필터 검사
       const filter = checkUpperWickAndOverextension(ind.m15?.cur || ind.m15?.closed, price, ind.m15?.ema20 || d.ma20, ind.m15?.vwap);
@@ -1716,7 +1735,7 @@ const STRATEGIES = {
   // bot_02: SuperTrend + ATR 트레일링
   bot_02({ price, ind, held, params, options = {} }) {
     const mult = Number(params.atr_multiplier ?? 2.5);
-    const volMult = Number(params.volume_multiplier ?? 1.4);
+    const volMult = Number(params.volume_multiplier ?? 1.5); // 단일 원천: ARENA 시드 volume_multiplier=1.5
     if (held.length > 0) {
       const atr = ind.m60?.atr14;
       const peak = Math.max(Number(options.peakPrice || 0), price);
@@ -1738,12 +1757,12 @@ const STRATEGIES = {
     return hold("SuperTrend 상승 전환 + 거래량 돌파 대기");
   },
 
-  // [Antigravity-Doc] bot_03 (듀얼 모멘텀): 7일 상대 모멘텀 상위 top_n & 절대 모멘텀 ≥ +1.2% & 윗꼬리 필터 통과 시 진입, 7일 모멘텀 음전(<0%) 시 청산
+  // [Antigravity-Doc] bot_03 (듀얼 모멘텀): 7일 상대 모멘텀 상위 top_n & 절대 모멘텀 ≥ +1.5% & 윗꼬리 필터 통과 시 진입, 7일 모멘텀 음전(<0%) 시 청산
   // bot_03: 듀얼 모멘텀
   bot_03({ price, ind, held, params, options = {} }) {
     const info = options.momentumRank?.[options.market];
     if (!info) return hold("모멘텀 순위 산출 대기");
-    const absTh = Number(params.abs_momentum_threshold_pct ?? 1.2);
+    const absTh = Number(params.abs_momentum_threshold_pct ?? 1.5); // 단일 원천: ARENA 시드 1.5% (폴백 1.2% 불일치 수정)
     const topN = Number(params.top_n ?? 2);
     if (held.length > 0) {
       if (info.momPct < 0) return sell(`모멘텀 이탈 (7일 ${fmt(info.momPct)}%)`);
@@ -1772,10 +1791,11 @@ const STRATEGIES = {
     }
     const bw = m.bandwidthSeries.filter((v) => v !== null);
     if (bw.length < 22) return hold("밴드폭 시계열 부족");
-    const recent6Min = Math.min(...bw.slice(-7, -1));
-    const min20 = Math.min(...bw.slice(-22, -1));
+    // 현재 봉 밴드폭을 제외하면 스퀴즈 판정이 1봉 늦어진다. 최신값 포함으로 수정.
+    const recent6Min = Math.min(...bw.slice(-7));
+    const min20 = Math.min(...bw.slice(-22));
     const squeezed = recent6Min <= min20 * 1.1;
-    const volMult = Number(params.volume_multiplier ?? 1.4);
+    const volMult = Number(params.volume_multiplier ?? 2.0); // 단일 원천: ARENA 시드 volume_multiplier=2.0 (폴백 1.4 불일치 수정)
     const volRatio = Math.max(m.curVolRatio, m.closedVolRatio);
     if (squeezed && volRatio >= volMult && price > m.bb.upper) {
       const filter = checkUpperWickAndOverextension(m.cur || m.closed, price, m.bb.mid, m.vwap);
@@ -1806,7 +1826,7 @@ const STRATEGIES = {
     }
     const rsiTh = Number(params.rsi_threshold ?? 32);
     const touched = m.minLow2 <= m.bb.lower;
-    if (touched && m.curBullish && price > m.bb.lower && m.rsiMin3 <= rsiTh) {
+    if (touched && m.curBullish && price > m.bb.lower && m.rsiMin3 !== null && m.rsiMin3 !== undefined && m.rsiMin3 <= rsiTh) {
       if (options?.btcContext?.isWaterfallDump) {
         return hold(`[BTC 급락 칼날 회피] ${options.btcContext.reason}`);
       }
@@ -1830,15 +1850,20 @@ const STRATEGIES = {
         return sell(`그리드 개별 익절 (+${tp}% 도달 ${winners.length}건)`, { sellPositionIds: winners.map((p) => p.id) });
       }
       if (held.length < maxSplits) {
-        const ref = Number(held.slice().sort((a, b) => a.id - b.id)[0].avg_buy_price);
+        // 분할 기준은 최초 진입가가 아니라 '직전 분할' 평단가다.
+        // 이전에는 1차 가격 기준으로 -3%/-6%를 재서, 2차 진입 후 3차 기준이 안 맞았다.
+        const sortedHeld = held.slice().sort((a, b) => a.id - b.id);
+        const ref = Number(sortedHeld[sortedHeld.length - 1].avg_buy_price);
         const drop = -pctChange(price, ref);
         const step1 = Number(params.grid_step_1_pct ?? 3.0);
         const step2 = Number(params.grid_step_2_pct ?? 6.0);
         if (held.length === 1 && drop >= step1) {
-          return buy(`그리드 2차 분할 매수 (최초 대비 -${fmt(drop)}%)`, { splitIndex: 2, order_ratio: splitOrderRatio });
+          return buy(`그리드 2차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 2, order_ratio: splitOrderRatio });
         }
-        if (held.length === 2 && drop >= step2) {
-          return buy(`그리드 3차 분할 매수 (최초 대비 -${fmt(drop)}%)`, { splitIndex: 3, order_ratio: splitOrderRatio });
+        if (held.length === 2 && drop >= step1) {
+          // 직전 분할 대비 -3% (누적 약 -6%)에서 3차 분할. 이전 코드는
+          // 1차 가격 기준 -6%를 직전 분할 가격에 적용해 사실상 -9%까지 기다렸다.
+          return buy(`그리드 3차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 3, order_ratio: splitOrderRatio });
         }
       }
       return hold(`그리드 보유 ${held.length}분할`);
@@ -1849,7 +1874,7 @@ const STRATEGIES = {
       return hold(`1시간봉 급락 패닉 그리드 진입 차단 (1h RSI ${fmt(h.rsi ?? 0, 1)})`);
     }
     const rsiEntry = Number(params.rsi_entry ?? 32);
-    if (m.rsi <= rsiEntry && price <= m.bb.lower * 1.005) {
+    if (m.rsi !== null && m.rsi !== undefined && m.rsi <= rsiEntry && price <= m.bb.lower * 1.005) {
       return buy(`단기 과매도 그리드 1차 진입 (RSI ${fmt(m.rsi, 1)} ≤ ${rsiEntry}, BB 하단 부근)`, {
         splitIndex: 1,
         order_ratio: splitOrderRatio,
@@ -1911,19 +1936,19 @@ const STRATEGIES = {
       }
       return hold("보유 중 (직전 고점 익절 대기)");
     }
-    const dayUpTrend = d.ma20 > d.ma60;
-    const h4Aligned = h4.ma5 > h4.ma20 && h4.ma20 > h4.ma60;
-    const h4NotBearish = h4.ma20 >= h4.ma60 * 0.985;
+    const dayUpTrend = d.ma20 !== null && d.ma60 !== null && d.ma20 > d.ma60;
+    const h4Aligned = h4.ma5 !== null && h4.ma20 !== null && h4.ma60 !== null && h4.ma5 > h4.ma20 && h4.ma20 > h4.ma60;
+    const h4NotBearish = h4.ma20 !== null && h4.ma60 !== null && h4.ma20 >= h4.ma60 * 0.985;
     const trendOk = (dayUpTrend || h4Aligned) && h4NotBearish;
     const band = Number(params.pullback_band_pct ?? 2.5);
-    const gapDay = pctChange(price, d.ma20);
-    const gapH4 = h4.ma20 > 0 ? pctChange(price, h4.ma20) : 999;
-    const nearDayMa20 = gapDay >= -1.5 && gapDay <= band;
-    const nearH4Ma20 = gapH4 >= -1.5 && gapH4 <= band;
+    const gapDay = d.ma20 !== null && d.ma20 !== undefined && d.ma20 > 0 ? pctChange(price, d.ma20) : null; // ma20 없음 시 pctChange가 0을 반환해 눌림목으로 오인하는 것 방지
+    const gapH4 = h4.ma20 > 0 ? pctChange(price, h4.ma20) : null; // ma20 없음 시 999 위장값 사용 금지
+    const nearDayMa20 = gapDay !== null && gapDay >= -1.5 && gapDay <= band;
+    const nearH4Ma20 = gapH4 !== null && gapH4 >= -1.5 && gapH4 <= band;
     const nearSupport = nearDayMa20 || nearH4Ma20;
     const volOrBounceOk = h4.lastClosedVolRatio < 1.25 || Boolean(ind.m15?.curBullish);
-    const roomToTargetPct = targetHighPrice > 0 && price > 0 ? ((targetHighPrice - price) / price) * 100 : Infinity;
-    const hasUpsideRoom = targetHighPrice <= 0 || (price < targetHighPrice && roomToTargetPct >= minTpPct);
+    const roomToTargetPct = targetHighPrice > 0 && price > 0 ? ((targetHighPrice - price) / price) * 100 : null;
+    const hasUpsideRoom = targetHighPrice > 0 && price < targetHighPrice && roomToTargetPct !== null && roomToTargetPct >= minTpPct;
     if (trendOk && nearSupport && volOrBounceOk && hasUpsideRoom) {
       const refLabel = nearDayMa20 ? `일봉20선(${fmt(gapDay)}%)` : `4h20선(${fmt(gapH4)}%)`;
       return buy(`상승추세 20선 눌림목 지지 (${refLabel}, 거래량 진정/반등)`);
@@ -1948,7 +1973,7 @@ const STRATEGIES = {
     }
     const m = ind.m15;
     if (!m) return hold("15분봉 데이터 부족");
-    const spike = Number(params.volume_spike_multiplier ?? 1.4);
+    const spike = Number(params.volume_spike_multiplier ?? 1.5); // 단일 원천: ARENA 시드 volume_spike_multiplier=1.5 (폴백 1.4 / README 2.5배 불일치 수정)
     const closedClose = Number(m.closed.trade_price);
     if (m.closedVolRatio >= spike && m.closedBullish && price >= closedClose && pctChange(price, closedClose) <= 1.5) {
       const filter = checkUpperWickAndOverextension(m.closed, price, m.ema20, m.vwap);
@@ -1994,16 +2019,25 @@ const STRATEGIES = {
       const avgBuyPrice = totalVol > 0 ? totalCost / totalVol : Number(held[0].avg_buy_price);
       const totalPnlPct = pctChange(price, avgBuyPrice);
 
-      const hasExplicitBreakout = held.some((p) => String(p.buy_reason || "").includes("돌파") || String(p.buy_reason || "").includes("Setup A"));
-      const hasExplicitDip = held.some((p) => String(p.buy_reason || "").includes("반등") || String(p.buy_reason || "").includes("Setup B"));
-      const inferredDip = !hasExplicitBreakout && !hasExplicitDip && (avgBuyPrice < k.vwap || avgBuyPrice <= k.lrc.mid);
-      const isBreakout = hasExplicitBreakout || (!hasExplicitDip && !inferredDip);
-      const isDip = hasExplicitDip || inferredDip;
+      // Setup 판별은 저장된 setup 필드("A"/"B")를 1순위로 본다.
+      // 이전에는 buy_reason 문자열("돌파"/"반등")과 가격 위치 추론에만 의존해
+      // 레거시·빈 buy_reason 포지션이 오분류됐다 (돌파 포지션이 VWAP 아래로
+      // 내려오면 반등으로 바뀌어 Setup A 손절이 안 걸렸다).
+      // setup 필드가 없으면 buy_reason, 그 다음에만 가격 위치를 본다.
+      // 단, 가격 위치만으로는 판별하지 않는다: setup 정보가 전혀 없으면
+      // 양쪽 손절 중 더 보수적인 쪽(Setup B -1.3% / 전일 저가 이탈)을 적용한다.
+      const setupOf = (p) => String(p?.setup || p?.setup_type || "").trim().toUpperCase();
+      const hasExplicitBreakout = held.some((p) => setupOf(p) === "A" || String(p.buy_reason || "").includes("돌파") || String(p.buy_reason || "").includes("Setup A"));
+      const hasExplicitDip = held.some((p) => setupOf(p) === "B" || String(p.buy_reason || "").includes("반등") || String(p.buy_reason || "").includes("Setup B"));
+      const hasNoSetupInfo = !hasExplicitBreakout && !hasExplicitDip;
+      const isBreakout = hasExplicitBreakout;
+      const isDip = hasExplicitDip || hasNoSetupInfo;
 
       // (1) 기계적 기준선 손절 (Key Level Hard Stop — 손익비 개선: Setup A -1.4%, Setup B -1.3%)
       if (isBreakout) {
         const brokeBelowKeyLevels =
           k.today_open > 0 &&
+          k.vwap > 0 &&
           avgBuyPrice >= k.today_open &&
           avgBuyPrice >= k.vwap &&
           price < k.today_open * 0.995 &&
@@ -2028,11 +2062,8 @@ const STRATEGIES = {
         }
       }
 
-      if (!isBreakout && !isDip) {
-        if (totalPnlPct <= -setupBStopLossPct) {
-          return sell(`[기계적 기준선 손절] 평단가 대비 -${fmt(setupBStopLossPct, 1)}% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
-        }
-      }
+      // setup 정보가 전혀 없는 포지션은 isDip=true로 처리해 위 Setup B 손절이
+      // 적용되므로, 이전의 도달 불가(!breakout && !dip) 분기는 제거했다.
 
       // (2) 선형 회귀 채널 익절 (Take Profit) — 업비트 왕복 수수료(0.1%)·슬리피지를 상회하는 최소 +1.1% 이상 순수익 구간에서만 익절
       if (price >= k.lrc.upper && totalPnlPct >= minLrcTpPct) {
@@ -2178,7 +2209,7 @@ const STRATEGIES = {
 
 /**
  * [Antigravity-Doc] 10개 봇 공통 전략 평가 엔트리포인트 (순수 수식·기술적 지표 기반, 실전/가상/백테스트 공용)
- * - `mtfTrendBots`(`bot_01`/`02`/`03`/`04`/`07`/`09`)는 `enforceMtf !== false`일 때 상위 타임프레임(1h/4h)이
+ * - `mtfTrendBots`(`bot_01`/`02`/`03`/`04`/`07`/`08`/`09`)는 `enforceMtf !== false`일 때 상위 타임프레임(1h/4h)이
  *   강한 하락 추세(`htfStronglyBearish`)면 신규 BUY를 자동 차단하여 역추세 물림을 방지한다.
  * @param {string} botId       bot_01 ~ bot_10 (구버전 ID 자동 정규화)
  * @param {object} marketData  { market, price, ticker, candles: { day, m240, m60, m15 } }
@@ -2187,6 +2218,22 @@ const STRATEGIES = {
  * @param {object} options     { params, peakPrice, momentumRank, market, isLive, enforceMtf }
  * @returns {{signal: "BUY"|"SELL"|"HOLD", reason: string, splitIndex?: number, sellPositionIds?: number[]}}
  */
+/**
+ * 보유 포지션의 DB 고점(highest_price) / 평단가에서 트레일링 기준 고점을 복원한다.
+ * 호출자가 peakPrice를 안 넘기면 기존 코드는 peak=현재가로 계산해
+ * bot_02/09/10 트레일링 스탑이 사실상 무력화됐다.
+ * peakPrice가 없거나 현재가보다 낮으면 DB 고점을 사용한다.
+ */
+export function resolveHeldPeakPrice(heldList, price, peakPriceOpt) {
+  let peak = Number(price || 0);
+  for (const p of heldList || []) {
+    peak = Math.max(peak, Number(p?.highest_price || 0), Number(p?.avg_buy_price || 0));
+  }
+  const opt = Number(peakPriceOpt);
+  if (Number.isFinite(opt) && opt > 0) peak = Math.max(peak, opt);
+  return peak;
+}
+
 export function evaluateStrategy(botId, marketData, indicators, position, options = {}) {
   const normId = normalizeBotId(botId);
   const fn = STRATEGIES[normId];
@@ -2194,6 +2241,10 @@ export function evaluateStrategy(botId, marketData, indicators, position, option
   const price = Number(marketData?.price || 0);
   if (!(price > 0)) return hold("현재가 없음");
   const heldList = Array.isArray(position) ? position : position ? [position] : [];
+  // peakPrice 미전달 시 DB 고점으로 복원 (트레일링 무력화 방지)
+  if (heldList.length > 0) {
+    options = { ...options, peakPrice: resolveHeldPeakPrice(heldList, price, options?.peakPrice) };
+  }
   try {
     const resolvedInd =
       indicators ||
@@ -2206,7 +2257,7 @@ export function evaluateStrategy(botId, marketData, indicators, position, option
       params: options.params || {},
       options: { ...options, market: options.market || marketData?.market },
     });
-    const mtfTrendBots = new Set(["bot_01", "bot_02", "bot_03", "bot_04", "bot_07", "bot_09"]);
+    const mtfTrendBots = new Set(["bot_01", "bot_02", "bot_03", "bot_04", "bot_07", "bot_08", "bot_09"]); // bot_08 추세·스윙군 누락 수정
     if (
       res?.signal === "BUY" &&
       heldList.length === 0 &&
@@ -2251,7 +2302,11 @@ async function getCandlesCached(market, spec, fetchCandlesFn) {
     candleCache.set(cacheKey, { at: nowMs, rows });
     return rows;
   }
-  return hit ? hit.rows : [];
+  // 조회 실패 시 오래된 캐시를 무한정 재사용하지 않는다.
+  // TTL의 3배를 넘긴 stale 캐시는 버리고 빈 배열을 반환해
+  // buildIndicators가 데이터 부족으로 진입을 보류하게 한다.
+  if (hit && nowMs - hit.at <= spec.ttlMs * 3) return hit.rows;
+  return [];
 }
 
 /** [Antigravity-Doc] 마켓별 최신 티커 + 4종 캔들(day/m240/m60/m15) + 통합 지표 패키지(`buildIndicators`) 조립 */
@@ -2325,6 +2380,8 @@ export async function ensureArenaSchema(db) {
   await addColumnSafe(db, "paper_bot_positions", "buy_reason", "TEXT");
   await addColumnSafe(db, "paper_bot_positions", "highest_price", "DOUBLE PRECISION DEFAULT 0.0");
   await addColumnSafe(db, "bot_positions", "buy_reason", "TEXT");
+  await addColumnSafe(db, "bot_positions", "setup", "TEXT");
+  await addColumnSafe(db, "paper_bot_positions", "setup", "TEXT");
   return { hadSelectionColumn };
 }
 
@@ -2506,10 +2563,10 @@ async function paperBuy(db, bot, market, price, budgetKrw, reason, options = {})
   const tradeId = Number(tr.lastInsertRowid);
   const pr = await db
     .prepare(`
-      INSERT INTO paper_bot_positions (bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, status, created_at, buy_reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+      INSERT INTO paper_bot_positions (bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, status, created_at, buy_reason, setup)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
     `)
-    .run(bot.bot_id, market, uuid, volume, execPrice, buyAmount, fee, tradeId, execPrice, now, reason || null);
+    .run(bot.bot_id, market, uuid, volume, execPrice, buyAmount, fee, tradeId, execPrice, now, reason || null, options?.setup || null);
   return { positionId: Number(pr.lastInsertRowid), tradeId, buyAmount, fee, volume, uuid, execPrice };
 }
 
@@ -2662,18 +2719,22 @@ export async function runPaperBot(db, bot, ctx) {
       }
     }
     if (remaining.length > 0 && md) {
-      const sig = evaluateStrategy(bot.bot_id, md, md.indicators, remaining, {
-        params,
-        peakPrice: groupPeak,
-        momentumRank: rankMap,
-        market,
-      });
-      if (sig.signal === "SELL") {
-        const targets = sig.sellPositionIds ? remaining.filter((p) => sig.sellPositionIds.includes(p.id)) : remaining;
-        if (targets.length > 0) {
-          const profit = await paperSell(db, bot, targets, price, sig.reason, { orderbook: sellOb });
-          soldMarketsThisCycle.add(market);
-          lastAction = `[가상매도] ${market} ${sig.reason} (${profit >= 0 ? "+" : ""}${ko(profit)}원)`;
+      // 전략 SELL은 포지션별로 개별 평가한다. 이전에는 그룹 최고가(groupPeak)를
+      // 공유해 한 포지션의 고점이 다른 포지션의 트레일링 기준이 됐다.
+      for (const p of [...remaining]) {
+        const sig = evaluateStrategy(bot.bot_id, md, md.indicators, [p], {
+          params,
+          peakPrice: perPosPeak.get(p.id) || Number(p.avg_buy_price),
+          momentumRank: rankMap,
+          market,
+        });
+        if (sig.signal === "SELL") {
+          const targets = sig.sellPositionIds ? remaining.filter((q) => sig.sellPositionIds.includes(q.id)) : [p];
+          if (targets.length > 0) {
+            const profit = await paperSell(db, bot, targets, price, sig.reason, { orderbook: sellOb });
+            soldMarketsThisCycle.add(market);
+            lastAction = `[가상매도] ${market} ${sig.reason} (${profit >= 0 ? "+" : ""}${ko(profit)}원)`;
+          }
         }
       }
     }
@@ -2757,7 +2818,9 @@ export async function runPaperBot(db, bot, ctx) {
     if (Math.floor(budget / (1 + PAPER_FEE_RATE)) < PAPER_MIN_ORDER_KRW) break;
     const candidateOb = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
     if (candidateOb) {
-      const obQuality = analyzeOrderbookQuality(candidateOb, budget, { botId: bot.bot_id });
+      // 가상거래는 호가가 없을 때 5~8bps 모델 슬리피지로 대체 체결하므로
+      // allowMissingOrderbook=true를 명시한다. 실전은 기본값(fail-closed)이다.
+      const obQuality = analyzeOrderbookQuality(candidateOb, budget, { botId: bot.bot_id, allowMissingOrderbook: true });
       if (obQuality.blocked) {
         if (!firstNote) {
           firstNote = `${market.replace("KRW-", "")}: [호가 품질 가드] ${obQuality.reason}`;
@@ -2765,7 +2828,7 @@ export async function runPaperBot(db, bot, ctx) {
         continue;
       }
     }
-    const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { orderbook: candidateOb });
+    const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { orderbook: candidateOb, setup: sig.setup || null });
     if (filled) {
       lastAction = `[가상매수] ${market} ${sig.reason} (${ko(filled.buyAmount)}원)`;
       break;
@@ -2961,11 +3024,10 @@ export function selectSingleMarketFitChampion(enrichedBots = [], { regimeContext
     (b) => isRegimeAllowed(b) && isPreferredGroup(b) && hasAnyActivity(b),
     (b) => isRegimeAllowed(b) && meetsMinTrades(b),
     (b) => isRegimeAllowed(b) && hasAnyActivity(b),
-    (b) => isRegimeAllowed(b) && isPreferredGroup(b),
-    (b) => isRegimeAllowed(b),
-    (b) => isPreferredGroup(b) && meetsMinTrades(b),
-    (b) => isPreferredGroup(b),
-    () => true,
+    // 모든 단계가 isRegimeAllowed와 거래 이력(hasAnyActivity)을 요구한다.
+    // 이전의 마지막 단계들(isPreferredGroup만, () => true)은 AI BLOCK
+    // 판정을 우회해 챔피언을 반드시 선출했다. 이제 전원 BLOCK이거나
+    // 거래 이력이 전혀 없으면 선출 없음(null)을 반환한다.
   ];
 
   let pool = [];
@@ -2975,6 +3037,9 @@ export function selectSingleMarketFitChampion(enrichedBots = [], { regimeContext
       pool = matched;
       break;
     }
+  }
+  if (pool.length === 0) {
+    return { champion: null, eligible_bot_ids: [], reason: `[${ctx.market_regime}/${ctx.recommended_action}] 적격 봇 없음 - 전원 BLOCK/거래 없음으로 이번 주 실전 선출 보류`, regime_context: ctx };
   }
 
   pool.sort(
@@ -3072,7 +3137,9 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       const sellTs = normalizeTimestampForCompare(tr.sell_date);
       const closeTs = sellTs || buyTs;
       const isCompleted = tr.status === "COMPLETED" || tr.status === "CLOSED";
-      const touchedWindow = (buyTs && buyTs >= cutoffWindow) || (isCompleted && closeTs && closeTs >= cutoffWindow);
+      // 주간 거래 횟수는 '청산 완료' 건만 센다. 이전에는 미청산 매수(HOLDING)도
+      // 횟수에 들어가 실현손익(청산 건만 집계)과 비대칭이었다.
+      const touchedWindow = isCompleted && closeTs && closeTs >= cutoffWindow;
       if (touchedWindow) {
         weeklyTradeCount++;
       }
@@ -3322,7 +3389,7 @@ export async function getArenaLeaderboard(db, options = {}) {
       if (cfg) {
         evalConfig = {
           allocationMode: cfg.allocation_mode || "RANK_WEIGHTED_40_35_25",
-          minWeeklyTrades: Number(cfg.min_weekly_trades ?? 2),
+          minWeeklyTrades: Number(cfg.min_weekly_trades ?? 5), // 단일 원천: 기본 5건 (2건 폴백 불일치 수정)
         };
       }
     } catch {

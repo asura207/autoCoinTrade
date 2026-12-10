@@ -1010,7 +1010,10 @@ def can_enter_position(
                 btc_df = get_cached_ohlcv("KRW-BTC", interval="day", count=25)
                 if btc_df is not None and len(btc_df) >= 20:
                     btc_ma20 = float(btc_df["close"].rolling(20).mean().iloc[-1])
-                    if btc_price < btc_ma20 and rec_action == "REDUCE_SIZE" and ticker != "KRW-BTC":
+                    # BTC가 20MA 아래면 장세 판정과 무관하게 비중을 0.5배로 줄인다.
+                    # 이전에는 REDUCE_SIZE일 때만 적용돼, AI 판정이 NORMAL이면
+                    # BTC 약세장에서도 전액 진입했다 (Node 기계적 폴백과 불일치).
+                    if btc_price < btc_ma20 and ticker != "KRW-BTC":
                         multiplier = min(multiplier, 0.5)
                         logger.info("[%s] BTC below 20MA in BEAR/REDUCE_SIZE. Multiplier reduced to %.2f for %s", bot_id, multiplier, ticker)
             except Exception as btc_err:
@@ -2558,10 +2561,10 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                     vol_ma20 = float(df["volume"].rolling(20).mean().iloc[-1])
 
                     # 수축(Squeeze) 후 첫 양봉 돌파 & 거래량 증가
-                    is_squeezed = prev_bw <= (min_bw_recent * 1.35) or prev_bw < 0.12
+                    is_squeezed = prev_bw <= (min_bw_recent * 1.1) or prev_bw < 0.12  # Node bot_04 기준 1.1배와 통일 (이전 1.35배는 스퀴즈가 아닌데도 통과했다)
                     is_bullish = curr_close > curr_open
                     is_breakout = curr_close > upper_val
-                    is_volume_up = curr_vol > (vol_ma20 * 1.3)
+                    is_volume_up = curr_vol > (vol_ma20 * 2.0)  # Node ARENA 시드 volume_multiplier=2.0과 통일 (이전 1.3배)
 
                     if is_squeezed and is_bullish and is_breakout and is_volume_up:
                         wick_ok, wick_reason = check_upper_wick_and_overextension(df, curr_close, ma20=float(middle.iloc[-1]))
@@ -3008,7 +3011,7 @@ def run_bot_01_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = N
 
 
 def run_bot_02_supertrend(stop_event, bot_id: str = "bot_02", db_path: Optional[str] = None) -> None:
-    """bot_02 전용: 1시간/4시간봉 SuperTrend 상승 전환 + 거래량 1.4배 돌파 및 2.5×ATR 트레일링."""
+    """bot_02 전용: 1시간/4시간봉 SuperTrend 상승 전환 + 거래량 1.5배 돌파 및 2.5×ATR 트레일링. (Node ARENA 시드 1.5배와 통일)"""
     def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
         df60 = get_cached_ohlcv(tk, interval="minute60", count=40)
         is_up60, flip60, line60, atr60 = compute_supertrend_df(df60, 10, 3.0)
@@ -3021,14 +3024,14 @@ def run_bot_02_supertrend(stop_event, bot_id: str = "bot_02", db_path: Optional[
             if atr60 > 0 and price <= peak - 2.5 * atr60:
                 return "SELL", "SUPERTREND_ATR_TRAILING", atr60, vol_ratio60
             return "HOLD", "", atr60, vol_ratio60
-        if is_up60 and flip60 and price > line60 and vol_ratio60 >= 1.4:
+        if is_up60 and flip60 and price > line60 and vol_ratio60 >= 1.5:
             return "BUY", "SUPERTREND_1H_FLIP_UP", atr60, vol_ratio60
         df240 = get_cached_ohlcv(tk, interval="minute240", count=40)
         is_up240, flip240, line240, _ = compute_supertrend_df(df240, 10, 3.0)
         if df240 is not None and len(df240) >= 22:
             v_ma4 = float(df240["volume"].iloc[-22:-2].mean())
             vr4 = float(df240["volume"].iloc[-1]) / v_ma4 if v_ma4 > 0 else 0.0
-            if is_up240 and flip240 and price > line240 and vr4 >= 1.4:
+            if is_up240 and flip240 and price > line240 and vr4 >= 1.5:
                 return "BUY", "SUPERTREND_4H_FLIP_UP", atr60, vr4
         return "HOLD", "", atr60, vol_ratio60
 
@@ -3176,10 +3179,10 @@ def run_bot_08_ma20_pullback(stop_event, bot_id: str = "bot_08", db_path: Option
         h4_ma20 = float(df4["close"].rolling(20).mean().iloc[-1])
         h4_ma60 = float(df4["close"].rolling(60).mean().iloc[-1])
         trend_ok = (d_ma20 > d_ma60 or (h4_ma5 > h4_ma20 > h4_ma60)) and h4_ma20 >= h4_ma60 * 0.985
-        gap_d = ((price - d_ma20) / d_ma20 * 100.0) if d_ma20 > 0 else 999.0
-        gap_4 = ((price - h4_ma20) / h4_ma20 * 100.0) if h4_ma20 > 0 else 999.0
-        near_sup = (-1.5 <= gap_d <= 2.5) or (-1.5 <= gap_4 <= 2.5)
-        upside_ok = target_high <= 0 or (price < target_high and ((target_high - price) / price * 100.0) >= 1.2)
+        gap_d = ((price - d_ma20) / d_ma20 * 100.0) if d_ma20 > 0 else None
+        gap_4 = ((price - h4_ma20) / h4_ma20 * 100.0) if h4_ma20 > 0 else None
+        near_sup = (gap_d is not None and -1.5 <= gap_d <= 2.5) or (gap_4 is not None and -1.5 <= gap_4 <= 2.5)
+        upside_ok = target_high > 0 and price < target_high and ((target_high - price) / price * 100.0) >= 1.2  # 목표고가 없음 시 통과 금지 (이전 target_high<=0이면 통과)
         if trend_ok and near_sup and rvol4 < 1.25 and upside_ok:
             return "BUY", "MA20_UPTREND_PULLBACK", atr_val, rvol4
         return "HOLD", "", atr_val, rvol4

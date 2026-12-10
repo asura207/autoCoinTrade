@@ -10,6 +10,7 @@
 
 | 버전 (Version) | 릴리즈 일시 | 커밋 해시 | 주요 수정 내용 요약 |
 | :--- | :--- | :--- | :--- |
+| **v0.0.37** | 2026-12-10 | - | **전수검사 fail-open·파라미터 불일치 일괄 수정**: ① **파라미터 단일 원천화**: bot_01 K 0.3, bot_03 절대 모멘텀 1.5%, bot_04 거래량 배수 2.0, bot_02 1.5, bot_09 스파이크 1.5, 가드레일 최소 매수 간격 60초로 통일, ② **데이터 부족 시 차단(fail-closed)**: RSI/MACD/EMA/VWAP 중립값 위장 제거, bot_01 MA20·거래량 없음 시 차단, 호가 없음 시 실전 진입 차단, BTC 15분봉 없음 시 역추세 보류, MTF 무검사 시 하락 취급, ③ **bot_10 setup 필드 판별**(`bot_positions`·`paper_bot_positions`에 `setup` 컬럼 추가), 트레일링 고점 DB `highest_price` 복원 및 포지션별 개별 평가, ④ **주간 로테이션 폴백 제거**(전원 BLOCK·무거래 시 선출 없음), 주간 거래 횟수 청산 완료 건만 집계, 최소 주간 거래 5건 통일, ⑤ **Python 동기화**(bot_02 1.5배, bot_04 스퀴즈 1.1배·거래량 2.0배, bot_08 999 제거, BTC 20MA 비중 축소 장세 무관 적용) 및 `tests/verify_fail_closed_fixes.mjs` 회귀 테스트 16개 신설 |
 | **v0.0.36** | 2026-12-09 | - | **실전 원장 분석 기반 손익비(Payoff Ratio)·동시 역추세 진입·급락 칼날 회피 3대 알고리즘 고도화 (Node.js & Python 100% 동기화)**: ① **동시 역추세(`Setup B` / `bot_05`) 1종목 집중 캡 & 연쇄 손절 쿨다운**: 시장 동반 급락 시 이종 코인 동시 역추세 신규 진입을 1종목(대장주 `KRW-BTC`·`KRW-ETH` 및 반등 탄력 최상위 우선)으로 제한하고 손절 직후 15분(`900초`) 타 종목 연쇄 진입 쿨다운(`DIP_STOP_COOLDOWN`) 적용(보유 종목 2차 분할은 유지), ② **2단계 계단식 본절·수익잠금 스탑 및 타임스탑 최적화**: 본절 스탑 조기 커트(`+1.2%→+0.3%`)를 해소하여 `+1.40%→+0.55%` / `+1.95%→+0.95%` 2단계 수익잠금으로 상향하고, ATR 트레일링 최소 보존선 `+0.55%` 상향 및 타임스탑 박스권 상단을 `+0.45%`로 축소해 수익 순항 포지션 보호, ③ **BTC 15분봉 투매 칼날 회피 & 장대음봉 직후 1틱 착시 반등 차단**: BTC 15분봉 장대음봉(`≤-1.2%` 저가권)/연속 급락 진행 중 역추세 매수 보류 및 직전 15분봉 `-1.5%` 이하 급락 직후 양봉 몸통(`≥+0.30%`)·종가 상단 안착(`≥50%`)·현재봉 거래량(`curRvol≥0.35`) 확인 강제 |
 | **v0.0.35** | 2026-12-09 | `2c50b1d` | **통계 탭 일간 차익 추이 선 그래프 하단 '일일 수익 게시판(`DailyProfitBoard`)' 추가**: ① `/api/statistics` 일간 집계(`daily`)에 당일 청산 체결 건수·승패·총 매수/매도 정산액·당일 수익률(`profit_pct`)·거래 마켓 요약 및 개별 청산 내역(`items`) 메타데이터 확장, ② 차익 추이 선 그래프 하단에 최신 일자순 게시물 목록 형태의 일일 수익 게시판 탑재(전체/거래일만/수익일/손실일 필터, 4대 요약 지표 바, 10건 단위 페이지네이션, 게시물 클릭 시 당일 청산 상세 아코디언 및 타점 차트 모달 연동, 일간 선 그래프 포인트 클릭 시 해당 일자 게시물 자동 이동·열람) |
 | **v0.0.34** | 2026-12-07 | `3f9bf76` | **Hydrogen 전수 QA · Neon 독립 교차 검수(`coin-hydrogen-neon-qa-deploy`) 수행 및 누적 고도화·정합성 결함 일괄 해결**: ① 실전 감시 유니버스 14종 확장(`ONDO`, `WLD`, `LINK`, `PEPE`), 백테스트 6대 결함 수정·`highest_price` DB 영속화·28일 Arena 선별·보안 헤더(`CF-Connecting-IP` 제거)·`MANUAL_SYNC` 손익 격리·실계좌 `orderable_krw` 선검사 반영(`9655d5f`~`fb4dc8f`), ② `< 1 KRW` 초저가 코인(`KRW-PEPE` 등) 단가/호가 정밀도 보정(`notification_hub.mjs`, `algo_lab_service.mjs`, `node_server.mjs`, `App.jsx` `formatCoinUnitPrice`) 반영(`02ae142` + `MD-03`), ③ `bot_10`(잭 켈로그) 약세장(`BEAR`)/상위추세 역배열 시 `Setup A` 돌파 차단·VWAP `+4.2%` 과열 및 윗꼬리 가짜돌파 차단·충격장(`HIGH_VOLATILITY_SHOCK`) `Setup B` 차단 및 `-1.3%` 손절 타이트화·기본 `stop_loss_pct` `1.4%` 마이그레이션·Node↔Python(`init_db.py` 컨텍스트 매니저, `bot_10_jack_kellogg.py` 노이즈 버퍼) 100% 정합성 동기화(`bf40167`, `09a00f7`, `DEF-03~04`, `MD-01~02`), ④ `/api/trades` 실전 `buy_reason`/`sell_reason` 반환 복구·`pg_sync.mjs` `trades` 확장 컬럼 UPSERT·`EQUAL_BY_EQUITY_TIER` 로테이션 요약 메타 표출·`docs/QA_CHECKLIST.md` 최신 라인 번호 현행화 및 `/install` 패키지 동기화(`MD-04~06`) |
@@ -50,6 +51,26 @@
 ---
 
 ## 📝 상세 버전별 변경 내역 (Detailed Changelog)
+
+### [v0.0.37] - 2026-12-10
+#### 전수검사 fail-open·파라미터 불일치 일괄 수정 (Node.js & Python 동기화)
+- **파라미터 단일 원천화 (`backend/common/algo_lab_service.mjs`, `backend/common/live_order_guardrail.mjs`, `bots.py`, `agentBot/bot_10_jack_kellogg.py`, `README.md`)**:
+  - bot_01 K값 README 0.4 / 시드 0.3 / 코드 폴백 0.35 → **0.3** 통일, bot_03 절대 모멘텀 시드 1.5% / 폴백 1.2% → **1.5%**, bot_04 거래량 배수 시드 2.0 / 폴백 1.4 → **2.0**, bot_02 거래량 배수 시드 1.5 / 폴백 1.4 → **1.5**, bot_09 스파이크 시드 1.5 / 폴백 1.4 / README 2.5배 → **1.5**, bot_02 ATR 트레일링 README 1.8배 → **2.5배**, bot_05 RSI README 30 → **32** 문서 수정, 가드레일 최소 매수 간격 Node 기본값 30초 / config·시드·README 60초 → **60초** 통일(분할 추가 차수 30초 유지), bot_10 RVOL Python 문서 1.5/2.0 → **1.4/1.4** 수정(코드는 원래 1.4).
+- **데이터 부족 시 차단(fail-closed) (`backend/common/algo_lab_service.mjs`, `backend/common/execution_quality_service.mjs`, `backend/node_server.mjs`)**:
+  - `computeRsi()` 데이터 부족 시 중립값 50.0 → **null** 반환, `computeMacd()` 부족 시 0 → **null**, `computeEma()`는 봉 수가 period 미만이면 계산하지 않음, VWAP은 거래량 0이면 현재가로 위장하지 않고 **null** 반환, bot_01은 MA20·15분봉이 없으면 진입 차단, 상위 타임프레임 판정이 하나도 없으면 MTF를 상승 정렬로 보지 않고 강한 하락으로 취급해 추세형 봇 진입 차단, BTC 15분봉이 없으면 역추세 진입 보류, 캔들 캐시는 TTL 3배를 넘긴 stale 캐시 폐기.
+  - `analyzeOrderbookQuality()`는 호가 데이터가 없으면 이제 **차단**(`NO_ORDERBOOK_DATA_BLOCKED`, 이전에는 통과). 실전 매수는 WS·REST 폴백으로도 호가가 없으면 진입하지 않음. 가상거래는 5~8bps 모델 슬리피지로 대체 체결하므로 `allowMissingOrderbook:true`를 명시적으로 전달.
+- **bot_10 Setup 판별 및 트레일링 고점 (`backend/common/algo_lab_service.mjs`, `backend/common/live_order_guardrail.mjs`, `backend/node_server.mjs`, `backend/common/backtest_service.mjs`, `init_db.py`, `agentBot/bot_10_jack_kellogg.py`)**:
+  - Setup 판별을 `buy_reason` 문자열 추론에서 포지션에 저장하는 **`setup` 필드("A"/"B") 1순위**로 변경. `bot_positions`·`paper_bot_positions`에 `setup` 컬럼 추가(SQLite/PostgreSQL 마이그레이션 포함)하고 실전·가상·백테스트 매수 시 `sig.setup` 저장. setup 정보가 없는 레거시 포지션은 보수적으로 Setup B 손절(-1.3%) 적용. 도달 불가 `!breakout && !dip` 분기 제거.
+  - `evaluateStrategy()`는 `peakPrice` 미전달 시 보유 포지션의 DB `highest_price`/평단가에서 고점 복원(이전에는 peak=현재가라 트레일링 무력화). 가상 아레나와 백테스트의 전략 SELL 평가는 **포지션별 개별 고점**으로 변경(이전에는 그룹 최고가 공유). Python bot_10도 동일하게 DB 고점으로 복원.
+- **MTF/OBI 누락 및 봇별 로직 (`backend/common/algo_lab_service.mjs`, `bots.py`)**:
+  - 추세·스윙군 bot_08을 MTF 차단 집합에 추가. OBI 대상에 bot_08 추가, bot_10은 **Setup A일 때만** OBI 대상(Setup B 반등은 제외 유지).
+  - bot_04 스퀴즈 판정에 현재 봉 포함(이전에는 1봉 늦음). bot_06 그리드 2·3차 분할 기준을 최초 진입가가 아니라 **직전 분할 평단가**로 변경(이전에는 1차 가격 기준 -6%를 직전 분할 가격에 적용해 사실상 -9%까지 대기). bot_08은 MA20 없음 시 이격도 999 위장값 제거 및 목표 고가 없음 시 상승 여력 없음 처리. Python bot_04는 스퀴즈 1.35배 → **1.1배**, 거래량 1.3배 → **2.0배**로 Node와 통일(단, Python은 4시간봉 기준, Node는 15분봉 기준이라는 타임프레임 차이는 유지).
+- **주간 로테이션 (`backend/common/algo_lab_service.mjs`)**:
+  - `selectSingleMarketFitChampion()`의 9단계 폴백 마지막 `() => true` 제거 및 중간 단계의 BLOCK 우회(`isPreferredGroup`만으로 선출)도 제거. 이제 모든 단계가 `isRegimeAllowed`와 거래 이력을 요구하므로, 전원 BLOCK이거나 거래 이력이 전혀 없으면 **선출 없음(null)** 반환. 주간 거래 횟수는 청산 완료 건만 집계(이전에는 미청산 매수도 횟수에 포함). `getArenaLeaderboard` 최소 주간 거래 기본값 2건 → **5건** 통일.
+- **Python 동기화 (`bots.py`, `agentBot/bot_10_jack_kellogg.py`)**:
+  - bot_02 거래량 1.4배 → **1.5배**, bot_08 999 위장값 제거, `can_enter_position()`의 BTC 20MA 비중 축소를 REDUCE_SIZE일 때만 적용되던 것에서 **BTC가 20MA 아래면 장세 판정과 무관하게 0.5배**로 변경. 정정: 전수검사 보고서의 'Python 러너는 bot_01/03/05/10 위주라 나머지 6개 봇 단독 실행 불가' 지적은 오판 — `bots.py`의 `BOT_RUNNERS`에는 10개 봇이 전부 매핑돼 있음(`main_orchestrator.py` import 목록만 보고 판단한 것).
+- **검증 및 테스트 (`tests/verify_fail_closed_fixes.mjs`, `tests/verify_all_bots_and_execution.mjs`, `tests/verify_dual_ai_and_live_universe.mjs`, `package.json`)**:
+  - 회귀 테스트 `tests/verify_fail_closed_fixes.mjs` 16개 신설하고 `npm test` 체인에 포함. 테스트 컨텍스트에 건강한 BTC 15분봉을 포함하도록 `verify_all_bots_and_execution.mjs`·`verify_dual_ai_and_live_universe.mjs` 수정(실전 아레나에서는 BTC가 항상 감시 대상). `npm test` 전 통과, 백테스트·WS·알림·볼트·가드레일·자본 티어·듀얼 AI 스위트 전 통과. Python QA 9개 중 8개 통과(1개 실패는 수정 전에도 동일하게 실패하는 기존 결함). `/install` Docker 배포 패키지 재동기화.
 
 ### [v0.0.36] - 2026-12-09
 #### 실전 원장 데이터 분석 기반 손익비(Payoff Ratio)·동시 역추세 진입·BTC 급락 칼날 회피 3대 알고리즘 고도화

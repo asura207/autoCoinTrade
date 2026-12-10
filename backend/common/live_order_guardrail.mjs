@@ -30,7 +30,7 @@ import os from "node:os";
 export const DEFAULT_LIVE_EXECUTOR_OWNER = "node";
 export const DEFAULT_LIVE_LEASE_TTL_SEC = 30;
 export const DEFAULT_LIVE_REENTRY_COOLDOWN_SEC = 900;
-export const DEFAULT_LIVE_MIN_BUY_INTERVAL_SEC = 30;
+export const DEFAULT_LIVE_MIN_BUY_INTERVAL_SEC = 60; // 단일 원천: config 예시/init_db 시드/README 모두 60초 (이전 코드 기본값 30초 불일치)
 export const DEFAULT_LIVE_SPLIT_BUY_INTERVAL_SEC = 30;
 export const DEFAULT_LIVE_MAX_BUYS_PER_BOT_HOUR = 3;
 export const DEFAULT_LIVE_MAX_BUYS_PER_BOT_DAY = 12;
@@ -1372,6 +1372,7 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
     reservedKrw,
     stepLevel = 1,
     buyReason = null,
+    setup = null,
     expectedPrice = null,
     slippageBps = 0,
     atrSizingMult = 1.0,
@@ -1459,9 +1460,9 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
         .prepare(
           `INSERT INTO bot_positions (
              bot_id, market, ticker, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id,
-             highest_price, step_level, status, created_at, buy_reason,
+             highest_price, step_level, status, created_at, buy_reason, setup,
              expected_price, slippage_bps, atr_sizing_mult, closing_lock
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, 0)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, 0)`
         )
         .run(
           botId,
@@ -1477,6 +1478,7 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
           Math.max(1, Math.floor(Number(stepLevel || 1))),
           nowKst,
           buyReason || null,
+          setup || null,
           expPrice,
           Number(slippageBps || 0),
           Number(atrSizingMult || 1.0)

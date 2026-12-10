@@ -16,7 +16,7 @@ agentBot/bot_10_jack_kellogg.py - 잭 켈로그(Jack Kellogg) 프라이스 액�
 4. 3대 핵심 가격 기준선 (당일 09시 시가, 전일 종가, 전일 고가/저가)
 
 2대 진입 셋업:
-- Setup A (Breakout Long): VWAP 지지 & 전고점 돌파 (RVOL >= 1.5 가상 / 2.0 실전)
+- Setup A (Breakout Long): VWAP 지지 & 전고점 돌파 (RVOL >= 1.4 가상/실전 동일, Node ARENA 시드와 통일)
 - Setup B (Dip Reversion Long & Scaling-In): LRC 하단 터치 & VWAP 과대 이격 반등 2분할 매수
 """
 
@@ -323,8 +323,10 @@ def evaluate_jack_kellogg_strategy(
         total_pnl_pct = ((price - avg_buy_price) / avg_buy_price) * 100.0 if avg_buy_price > 0 else 0.0
 
         # [Antigravity-Doc] 진입 사유 문자열(또는 분할 단계·VWAP 이격)로부터 Setup A(돌파) / Setup B(반등) 유형 추론
-        is_breakout = any("돌파" in str(p.get("buy_reason", "")) or "Setup A" in str(p.get("buy_reason", "")) for p in held)
-        is_dip = any("반등" in str(p.get("buy_reason", "")) or "Setup B" in str(p.get("buy_reason", "")) for p in held)
+        # Setup 판별은 저장된 setup 필드("A"/"B")를 1순위로 본다 (Node와 동일).
+        # 이전에는 buy_reason 문자열에만 의존해 레거시 포지션이 오분류됐다.
+        is_breakout = any(str(p.get("setup") or "").strip().upper() == "A" or "돌파" in str(p.get("buy_reason", "")) or "Setup A" in str(p.get("buy_reason", "")) for p in held)
+        is_dip = any(str(p.get("setup") or "").strip().upper() == "B" or "반등" in str(p.get("buy_reason", "")) or "Setup B" in str(p.get("buy_reason", "")) for p in held)
         if not is_breakout and not is_dip:
             inferred_dip = (
                 any(int(p.get("step_level") or 1) >= 2 for p in held)
@@ -407,7 +409,9 @@ def evaluate_jack_kellogg_strategy(
 
         # [Antigravity-Doc] 청산 규칙 (4) 트레일링 스탑: 최고 수익률 >= +1.5% 달성 후 고점 대비 -trailing_pct%(기본 1.5%) 반락 시 익절
         # (4) 최고가 대비 -1.5% 트레일링 스탑
-        cur_peak = max(peak_price, price)
+        # peak_price 미전달 시 DB 고점으로 복원한다 (이전: peak=현재가라 트레일링 무력화).
+        _held_peak = max([float(p.get("highest_price") or p.get("avg_buy_price") or 0.0) for p in held] + [0.0])
+        cur_peak = max(peak_price, _held_peak, price)
         peak_pnl = ((cur_peak - avg_buy_price) / avg_buy_price) * 100.0 if avg_buy_price > 0 else 0.0
         if peak_pnl >= 1.5 and price <= cur_peak * (1.0 - trailing_pct / 100.0):
             return {

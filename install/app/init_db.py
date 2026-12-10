@@ -420,6 +420,7 @@ def init_database(db_path: Optional[str] = None) -> None:
                 realized_pnl {real_type},
                 pnl_pct {real_type},
                 buy_reason TEXT,
+                setup TEXT,
                 expected_price {real_type},
                 slippage_bps {real_type},
                 atr_sizing_mult {real_type},
@@ -440,6 +441,7 @@ def init_database(db_path: Optional[str] = None) -> None:
             ("realized_pnl", real_type),
             ("pnl_pct", real_type),
             ("buy_reason", "TEXT"),
+            ("setup", "TEXT"),
             ("expected_price", real_type),
             ("slippage_bps", real_type),
             ("atr_sizing_mult", real_type),
@@ -690,7 +692,8 @@ def init_database(db_path: Optional[str] = None) -> None:
                 status TEXT NOT NULL DEFAULT 'OPEN',
                 created_at TEXT NOT NULL,
                 closed_at TEXT,
-                buy_reason TEXT
+                buy_reason TEXT,
+                setup TEXT
             );
             """
         )
@@ -701,8 +704,11 @@ def init_database(db_path: Optional[str] = None) -> None:
             }
             if "buy_reason" not in existing_paper_pos_cols:
                 conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN buy_reason TEXT;")
+            if "setup" not in existing_paper_pos_cols:
+                conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN setup TEXT;")
         else:
             conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS buy_reason TEXT;")
+            conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;")
 
         # 8. AI 브리핑 및 뉴스 테이블
         conn.execute(

@@ -808,8 +808,14 @@ async function runTests() {
       await db.exec("DELETE FROM paper_bot_positions; DELETE FROM paper_trades;");
       await db.prepare("UPDATE bots SET paper_initial_capital = 1000000, paper_virtual_krw = 1000000 WHERE bot_id = ?").run(sc.botId);
       const botRow = await db.prepare("SELECT * FROM bots WHERE bot_id = ?").get(sc.botId);
+      // BTC 급락 가드(fail-closed): 실전 아레나에서는 BTC가 항상 감시 대상이므로
+      // 테스트 컨텍스트에도 건강한 BTC 15분봉을 포함한다. 없으면 역추세 봇 진입이 보류된다.
       const mdMap = new Map([[sc.md.market, sc.md]]);
       const tickerMap = new Map([[sc.md.market, sc.md.ticker]]);
+      if (sc.md.market !== "KRW-BTC") {
+        mdMap.set("KRW-BTC", packs.mdBot01);
+        tickerMap.set("KRW-BTC", packs.mdBot01.ticker);
+      }
       const rankMap = sc.botId === "bot_03" ? { [sc.md.market]: { rank: 1, momPct: 6.5 } } : computeMomentumRanking(mdMap, [sc.md.market]);
 
       const buyMsg = await runPaperBot(db, botRow, { mdMap, universe: [sc.md.market], rankMap, tickerMap });
@@ -853,6 +859,10 @@ async function runTests() {
 
       const mdMap = new Map([[sc.md.market, sc.md]]);
       const tickerMap = new Map([[sc.md.market, sc.md.ticker]]);
+      if (sc.md.market !== "KRW-BTC") {
+        mdMap.set("KRW-BTC", packs.mdBot01);
+        tickerMap.set("KRW-BTC", packs.mdBot01.ticker);
+      }
       const rankMap = sc.botId === "bot_03" ? { [sc.md.market]: { rank: 1, momPct: 6.5 } } : computeMomentumRanking(mdMap, [sc.md.market]);
 
       await runLiveTradingBotsCycle({
@@ -933,8 +943,8 @@ async function runTests() {
         final_bot_overrides_json, bot_overrides_json, blacklist_tickers_json
       ) VALUES (1, -0.3, 'BEAR', 0, 'REDUCE_SIZE', 0.5, 0, 0.5, '{}', '{}', '[]')
     `).run();
-    const mdMapSmall = new Map([["KRW-SUI", packs.mdBot10]]);
-    const tickerMapSmall = new Map([["KRW-SUI", packs.mdBot10.ticker]]);
+    const mdMapSmall = new Map([["KRW-SUI", packs.mdBot10], ["KRW-BTC", packs.mdBot01]]);
+    const tickerMapSmall = new Map([["KRW-SUI", packs.mdBot10.ticker], ["KRW-BTC", packs.mdBot01.ticker]]);
     await runLiveTradingBotsCycle({ skipUpbitApi: true, ignoreCooldown: true, mdMapOverride: mdMapSmall, tickerMapOverride: tickerMapSmall });
     const smallPos = await db.prepare("SELECT * FROM bot_positions WHERE bot_id = 'bot_10' AND status = 'OPEN'").all();
     assert.equal(smallPos.length, 1, "53,000 KRW small live account with AI 50% must safely enter 1 position");

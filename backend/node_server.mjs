@@ -187,7 +187,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.36";
+let APP_VERSION = "0.0.37";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -1540,6 +1540,8 @@ export async function initializeDatabase() {
     ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS expected_price DOUBLE PRECISION;
     ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS slippage_bps DOUBLE PRECISION;
     ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS atr_sizing_mult DOUBLE PRECISION DEFAULT 1.0;
+    ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
+    ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS expected_price DOUBLE PRECISION;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS slippage_bps DOUBLE PRECISION;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS atr_sizing_mult DOUBLE PRECISION DEFAULT 1.0;
@@ -11139,9 +11141,31 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
       console.warn(`[OrderbookGuard] REST fallback failed (${market}):`, obFallbackErr?.message || obFallbackErr);
     }
   }
+  // 실전: WS·REST 폴백으로도 호가가 없으면 진입 보류(fail-closed).
+  // 이전에는 candidateOrderbook이 없을 때 가드 자체를 건너뛰었다.
+  // 테스트/라이브러리 모드(AUTOCOIN_LIBRARY_MODE=1)와 skipUpbitApi,
+  // 명시적 allowMissingOrderbook 옵션은 기존 테스트 경로를 위해 제외한다.
+  if (
+    isLive &&
+    !hasNegativeLiveBalance &&
+    !candidateOrderbook &&
+    !options?.skipUpbitApi &&
+    options?.allowMissingOrderbook !== true &&
+    process.env.AUTOCOIN_LIBRARY_MODE !== "1"
+  ) {
+    console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] 호가 데이터 없음 - 스프레드/OBI 확인 불가로 진입 보류`);
+    await db.prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
+      `[호가 품질 가드] ${market} 진입 보류: 호가 데이터 없음 (NO_ORDERBOOK_DATA_BLOCKED)`,
+      nowKSTString(),
+      bot.bot_id
+    );
+    markBotDiagnosticStatus(bot.bot_id);
+    return false;
+  }
   if (!hasNegativeLiveBalance && candidateOrderbook) {
     const obQuality = analyzeOrderbookQuality(candidateOrderbook, orderKrw, {
       botId: bot.bot_id,
+      setup: options?.setup || null,
       maxSpreadPct: options?.maxSpreadPct,
       minObi: options?.minObi,
     });
@@ -11208,8 +11232,8 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
 
     const insertPos = await db.prepare(`
       INSERT INTO paper_bot_positions (
-        bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, buy_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+        bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, buy_reason, setup
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
     `);
     await insertPos.run(
       bot.bot_id,
@@ -11221,7 +11245,8 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
       fee,
       tradeId,
       now,
-      buyReason || null
+      buyReason || null,
+      options?.setup || null
     );
 
     const inv = await db
@@ -11769,6 +11794,7 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
       reservedKrw,
       stepLevel,
       buyReason: buyReason || null,
+      setup: options?.setup || null,
       expectedPrice,
       slippageBps,
       atrSizingMult,
@@ -13542,6 +13568,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           if (orderKrw >= 5000) {
             const ok = await executeBotBuyOrder(refreshedBot, mkt, orderKrw, md.price, sig.reason, {
               ...sellOpts,
+              setup: sig.setup || null,
               stepIndex: held.length + 1,
               ignoreCooldown: Boolean(options?.ignoreCooldown),
               ignoreMinInterval: Boolean(options?.ignoreMinInterval),
