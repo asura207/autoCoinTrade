@@ -727,10 +727,17 @@ def evaluate_smart_exit(
                 pass
 
     # 3. ATR 기반 동적 트레일링 스탑 (다단계 분할 그리드 bot_06 및 bot_10 Setup B 반등 물타기는 ATR 하드 손절 예외)
+    setup_val = str(open_pos.get("setup") or open_pos.get("setup_type") or "").strip().upper()
     buy_reason = str(open_pos.get("buy_reason") or "")
     is_grid_or_dip_scale = (
         norm_id == "bot_06"
-        or (norm_id == "bot_10" and ("반등" in buy_reason or "Setup B" in buy_reason or "SETUP_B" in buy_reason))
+        or (
+            norm_id == "bot_10"
+            and (
+                setup_val == "B"
+                or (setup_val != "A" and ("반등" in buy_reason or "Setup B" in buy_reason or "SETUP_B" in buy_reason))
+            )
+        )
     )
     if atr > 0 and math.isfinite(atr):
         if not is_grid_or_dip_scale:

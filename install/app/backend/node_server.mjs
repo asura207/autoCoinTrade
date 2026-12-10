@@ -11166,6 +11166,7 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
     const obQuality = analyzeOrderbookQuality(candidateOrderbook, orderKrw, {
       botId: bot.bot_id,
       setup: options?.setup || null,
+      allowMissingOrderbook: options?.allowMissingOrderbook ?? !isLive,
       maxSpreadPct: options?.maxSpreadPct,
       minObi: options?.minObi,
     });

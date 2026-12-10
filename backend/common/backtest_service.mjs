@@ -719,11 +719,11 @@ export function simulateBarByBarBacktest({
       }
 
       if (toSell.length === 0) {
-        // 전략 SELL은 포지션별로 개별 평가한다 (그룹 최고가 공유 방지).
-        for (const p of [...openPositions]) {
-          const sig = evaluateStrategy(normId, mdSlice, indSlice, [p], {
+        if ((normId === "bot_10" || normId === "bot_06") && openPositions.length > 1) {
+          // 다중 분할 봇(bot_06/bot_10)은 합산 평단가·개별 익절 판정을 위해 그룹 전체 기준으로 평가
+          const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
             params: mergedParams,
-            peakPrice: perPosPeak.get(p.id) || p.avg_buy_price,
+            peakPrice: groupPeak,
             market,
             isLive: false,
             enforceMtf,
@@ -732,10 +732,32 @@ export function simulateBarByBarBacktest({
           });
           if (sig.signal === "SELL") {
             const targetSet = sig.sellPositionIds ? new Set(sig.sellPositionIds) : null;
-            if (!targetSet || targetSet.has(p.id)) {
-              toSell.push(p);
+            for (const p of openPositions) {
+              if (!targetSet || targetSet.has(p.id)) {
+                toSell.push(p);
+              }
             }
             exitReason = sig.reason;
+          }
+        } else {
+          // 단일 포지션 봇은 포지션별로 개별 평가한다 (그룹 최고가 공유 방지).
+          for (const p of [...openPositions]) {
+            const sig = evaluateStrategy(normId, mdSlice, indSlice, [p], {
+              params: mergedParams,
+              peakPrice: perPosPeak.get(p.id) || p.avg_buy_price,
+              market,
+              isLive: false,
+              enforceMtf,
+              referenceTime: barTime,
+              momentumRank: momentumRankMap,
+            });
+            if (sig.signal === "SELL") {
+              const targetSet = sig.sellPositionIds ? new Set(sig.sellPositionIds) : null;
+              if (!targetSet || targetSet.has(p.id)) {
+                toSell.push(p);
+              }
+              exitReason = sig.reason;
+            }
           }
         }
       }

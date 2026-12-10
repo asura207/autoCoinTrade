@@ -19,6 +19,7 @@ const {
   computeBtcWaterfallContext,
   buildIndicators,
   evaluateStrategy,
+  evaluateSmartExit,
   resolveHeldPeakPrice,
   selectSingleMarketFitChampion,
 } = await import("../backend/common/algo_lab_service.mjs");
@@ -155,6 +156,86 @@ check("bot_08 blocks entry without MA20 data", () => {
   const ind = buildIndicators(md);
   const sig = evaluateStrategy("bot_08", md, ind, [], { isLive: true });
   assert.equal(sig.signal, "HOLD");
+});
+
+// 9. bot_07: ema60/ema20 null 시 JS null->0 강제변환으로 정배열 통과(fail-open) 및 오청산 방지
+check("bot_07 blocks entry when h.ema60 is null (no null->0 fail-open)", () => {
+  const ind = {
+    m15: {
+      ema20: 105,
+      ema60: 100,
+      rsi: 55,
+      curVolRatio: 1.5,
+      closedVolRatio: 1.5,
+      macdSeries: { macd: [-1, 0.5, 1.5], signal: [0, 0.2, 0.5] },
+    },
+    m60: {
+      ema20: 105,
+      ema60: null,
+    },
+    mtf: { htfStronglyBearish: false },
+  };
+  const sig = evaluateStrategy("bot_07", { market: "KRW-ETH", price: 110 }, ind, [], { isLive: true, enforceMtf: false });
+  assert.equal(sig.signal, "HOLD");
+});
+check("bot_07 does not false-sell when m15.ema20 is null", () => {
+  const ind = {
+    m15: {
+      ema20: null,
+      ema60: 100,
+      rsi: 55,
+      macdSeries: { macd: [1.0, 1.1, 1.2], signal: [0.5, 0.5, 0.5] },
+    },
+    m60: { ema20: 105, ema60: 100 },
+  };
+  const sig = evaluateStrategy("bot_07", { market: "KRW-ETH", price: 105 }, ind, [{ id: 1, avg_buy_price: 100 }], { isLive: true });
+  assert.equal(sig.signal, "HOLD");
+});
+
+// 10. evaluateSmartExit: bot_10 setup 필드 우선 판별 (Setup A는 ATR 하드손절 적용, Setup B는 예외)
+check("evaluateSmartExit respects stored setup field for bot_10", () => {
+  const indicators = { m15: { atr14: 10 }, kellogg: { vwap: 1100 } };
+  // setup="A", buy_reason="" 이고 avgBuy < vwap 여도 Setup B로 오인해 ATR 하드손절을 건너뛰면 안 된다
+  const exitA = evaluateSmartExit({
+    botId: "bot_10",
+    position: { id: 1, avg_buy_price: 1000, setup: "A", buy_reason: "" },
+    currentPrice: 980, // -2.0% <= -1.0%, 980 <= 1000 - 16(984)
+    indicators,
+    peakPrice: 1000,
+    isLive: true,
+  });
+  assert.equal(exitA?.signal, "SELL");
+  assert.equal(exitA?.exitType, "ATR_HARD_STOP");
+
+  // setup="B", buy_reason="" 이고 avgBuy >= vwap 여도 Setup B이므로 ATR 하드손절 예외여야 한다
+  const exitB = evaluateSmartExit({
+    botId: "bot_10",
+    position: { id: 2, avg_buy_price: 1200, setup: "B", buy_reason: "" },
+    currentPrice: 1180,
+    indicators,
+    peakPrice: 1200,
+    isLive: true,
+  });
+  assert.equal(exitB, null);
+});
+
+// 11. bot_06: grid_step_2_pct 커스텀 파라미터 반영 검증
+check("bot_06 3rd split respects custom grid_step_2_pct - grid_step_1_pct", () => {
+  const held = [
+    { id: 1, avg_buy_price: 1000 },
+    { id: 2, avg_buy_price: 980 },
+  ];
+  const ind = { m15: { bb: { lower: 900, mid: 1000, upper: 1100 }, rsi: 30 } };
+  // step1=2, step2=7 -> 3차 분할은 직전 분할(980) 대비 -5% (931 이하)에서 발동해야 함
+  const sigHold = evaluateStrategy("bot_06", { market: "KRW-XRP", price: 955 }, ind, held, {
+    params: { grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
+  });
+  assert.equal(sigHold.signal, "HOLD");
+  const sigBuy = evaluateStrategy("bot_06", { market: "KRW-XRP", price: 930 }, ind, held, {
+    params: { grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
+  });
+  assert.equal(sigBuy.signal, "BUY");
+  assert.equal(sigBuy.splitIndex, 3);
 });
 
 console.log(`\n=== Fail-Closed Fixes: ${results.length}/${results.length} PASS ===`);

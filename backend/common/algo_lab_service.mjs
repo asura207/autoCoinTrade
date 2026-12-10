@@ -487,8 +487,6 @@ export function buildIndicators(marketData, options = {}) {
     const rsiSeries = computeRsiSeries(closes, 14);
     const ema20Arr15 = computeEma(closes, 20);
     const ema60Arr15 = computeEma(closes, 60);
-    const ema20 = ema20Arr15.length ? ema20Arr15 : [null];
-    const ema60 = ema60Arr15.length ? ema60Arr15 : [null];
     const macdSeries = computeMacdSeries(closes, 12, 26, 9);
     const bandwidthSeries = computeBandwidthSeries(closes, 20, 2.0);
     const n = m15.length;
@@ -517,8 +515,8 @@ export function buildIndicators(marketData, options = {}) {
       rsiMin3: recentRsi.length > 0 ? Math.min(...recentRsi) : null,
       bb: computeBollinger(closes, 20, 2.0),
       bandwidthSeries,
-      ema20: ema20[n - 1],
-      ema60: ema60[n - 1],
+      ema20: ema20Arr15.length ? ema20Arr15[n - 1] : null,
+      ema60: ema60Arr15.length ? ema60Arr15[n - 1] : null,
       atr14: atr14_15m[atr14_15m.length - 1] ?? null,
       macdSeries,
       cur,
@@ -813,11 +811,14 @@ export function evaluateSmartExit({
   if (atr > 0) {
     // 3-1. 진입가 대비 1.6 * ATR 하락 시 손절
     // (분할 그리드 bot_06 및 Jack Kellogg Setup B 2분할 반등 포지션은 자체 분할/기준선 손절을 사용하므로 15m ATR 선손절 제외)
+    const setupVal = String(position?.setup || position?.setup_type || "").trim().toUpperCase();
     const buyReasonStr = String(position?.buy_reason || "");
     const vwapRef = Number(indicators?.kellogg?.vwap || 0);
-    const inferredBot10Dip = normId === "bot_10" && !buyReasonStr && vwapRef > 0 && avgBuy < vwapRef;
+    const inferredBot10Dip = normId === "bot_10" && !setupVal && !buyReasonStr && vwapRef > 0 && avgBuy < vwapRef;
     const isBot10SetupB =
-      normId === "bot_10" && (buyReasonStr.includes("반등") || buyReasonStr.includes("Setup B") || inferredBot10Dip);
+      normId === "bot_10" &&
+      (setupVal === "B" ||
+        (setupVal !== "A" && (buyReasonStr.includes("반등") || buyReasonStr.includes("Setup B") || inferredBot10Dip)));
     if (normId !== "bot_06" && !isBot10SetupB) {
       // [Antigravity-Doc] 손익비 개선: 하드 손절을 -1.6×ATR로 타이트화하되 노이즈 휩소 방지를 위해 -1.0% 이하일 때만 발동
       const hardStopPrice = avgBuy - 1.6 * atr;
@@ -1857,12 +1858,12 @@ const STRATEGIES = {
         const drop = -pctChange(price, ref);
         const step1 = Number(params.grid_step_1_pct ?? 3.0);
         const step2 = Number(params.grid_step_2_pct ?? 6.0);
+        const step2Delta = step2 > step1 ? step2 - step1 : step1;
         if (held.length === 1 && drop >= step1) {
           return buy(`그리드 2차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 2, order_ratio: splitOrderRatio });
         }
-        if (held.length === 2 && drop >= step1) {
-          // 직전 분할 대비 -3% (누적 약 -6%)에서 3차 분할. 이전 코드는
-          // 1차 가격 기준 -6%를 직전 분할 가격에 적용해 사실상 -9%까지 기다렸다.
+        if (held.length === 2 && drop >= step2Delta) {
+          // 직전 분할 대비 step2 - step1 (기본 3%, 누적 약 -6%)에서 3차 분할
           return buy(`그리드 3차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 3, order_ratio: splitOrderRatio });
         }
       }
@@ -1895,11 +1896,17 @@ const STRATEGIES = {
     if (held.length > 0) {
       const crossDown = macd[n - 2] >= signal[n - 2] && macd[n - 1] < signal[n - 1];
       if (crossDown) return sell("MACD 데드크로스 청산");
-      if (m.ema20 < m.ema60) return sell("15분봉 EMA 정배열 붕괴 청산");
+      if (Number.isFinite(m.ema20) && Number.isFinite(m.ema60) && m.ema20 < m.ema60) return sell("15분봉 EMA 정배열 붕괴 청산");
       return hold("보유 중 (MACD/EMA 감시)");
     }
-    const aligned = m.ema20 > m.ema60 && h.ema20 > h.ema60;
-    const aboveHtfEma20 = !(h.ema20 > 0) || price >= h.ema20;
+    const aligned =
+      Number.isFinite(m.ema20) &&
+      Number.isFinite(m.ema60) &&
+      m.ema20 > m.ema60 &&
+      Number.isFinite(h.ema20) &&
+      Number.isFinite(h.ema60) &&
+      h.ema20 > h.ema60;
+    const aboveHtfEma20 = Number.isFinite(h.ema20) && h.ema20 > 0 && price >= h.ema20;
     const macdStillAbove = Number.isFinite(macd[n - 1]) && Number.isFinite(signal[n - 1]) && macd[n - 1] > signal[n - 1];
     const histExpanding =
       Number.isFinite(macd[n - 2]) &&
@@ -1912,7 +1919,7 @@ const STRATEGIES = {
     const volOk = Math.max(Number(m.curVolRatio || 0), Number(m.closedVolRatio || 0)) >= 1.05;
     const rsiMin = Number(params.rsi_min ?? 45);
     const rsiMax = Number(params.rsi_max ?? 65);
-    if (aligned && aboveHtfEma20 && crossUp && volOk && m.rsi >= rsiMin && m.rsi <= rsiMax) {
+    if (aligned && aboveHtfEma20 && crossUp && volOk && Number.isFinite(m.rsi) && m.rsi >= rsiMin && m.rsi <= rsiMax) {
       return buy(`EMA(20>60) 정배열 · 1h지지 · MACD 골든크로스(확대) · RSI ${fmt(m.rsi, 1)}`);
     }
     return hold(`정배열 ${aligned ? "O" : "X"} / 골든크로스 ${crossUp ? "O" : "X"} / 거래량 ${volOk ? "O" : "X"} / RSI ${fmt(m.rsi, 1)}`);
@@ -2719,21 +2726,39 @@ export async function runPaperBot(db, bot, ctx) {
       }
     }
     if (remaining.length > 0 && md) {
-      // 전략 SELL은 포지션별로 개별 평가한다. 이전에는 그룹 최고가(groupPeak)를
-      // 공유해 한 포지션의 고점이 다른 포지션의 트레일링 기준이 됐다.
-      for (const p of [...remaining]) {
-        const sig = evaluateStrategy(bot.bot_id, md, md.indicators, [p], {
+      const normBotId = normalizeBotId(bot.bot_id);
+      if ((normBotId === "bot_10" || normBotId === "bot_06") && remaining.length > 1) {
+        // 다중 분할 봇(bot_06/bot_10)은 합산 평단가·개별 익절 판정을 위해 동일 종목 그룹 전체 기준으로 평가 (실전 루프와 동일)
+        const sig = evaluateStrategy(bot.bot_id, md, md.indicators, remaining, {
           params,
-          peakPrice: perPosPeak.get(p.id) || Number(p.avg_buy_price),
+          peakPrice: groupPeak,
           momentumRank: rankMap,
           market,
         });
         if (sig.signal === "SELL") {
-          const targets = sig.sellPositionIds ? remaining.filter((q) => sig.sellPositionIds.includes(q.id)) : [p];
+          const targets = sig.sellPositionIds ? remaining.filter((q) => sig.sellPositionIds.includes(q.id)) : remaining;
           if (targets.length > 0) {
             const profit = await paperSell(db, bot, targets, price, sig.reason, { orderbook: sellOb });
             soldMarketsThisCycle.add(market);
             lastAction = `[가상매도] ${market} ${sig.reason} (${profit >= 0 ? "+" : ""}${ko(profit)}원)`;
+          }
+        }
+      } else {
+        // 단일 포지션 봇은 포지션별 고유 고점(perPosPeak)으로 개별 평가 (그룹 최고가 공유 방지)
+        for (const p of [...remaining]) {
+          const sig = evaluateStrategy(bot.bot_id, md, md.indicators, [p], {
+            params,
+            peakPrice: perPosPeak.get(p.id) || Number(p.avg_buy_price),
+            momentumRank: rankMap,
+            market,
+          });
+          if (sig.signal === "SELL") {
+            const targets = sig.sellPositionIds ? remaining.filter((q) => sig.sellPositionIds.includes(q.id)) : [p];
+            if (targets.length > 0) {
+              const profit = await paperSell(db, bot, targets, price, sig.reason, { orderbook: sellOb });
+              soldMarketsThisCycle.add(market);
+              lastAction = `[가상매도] ${market} ${sig.reason} (${profit >= 0 ? "+" : ""}${ko(profit)}원)`;
+            }
           }
         }
       }
@@ -2820,7 +2845,11 @@ export async function runPaperBot(db, bot, ctx) {
     if (candidateOb) {
       // 가상거래는 호가가 없을 때 5~8bps 모델 슬리피지로 대체 체결하므로
       // allowMissingOrderbook=true를 명시한다. 실전은 기본값(fail-closed)이다.
-      const obQuality = analyzeOrderbookQuality(candidateOb, budget, { botId: bot.bot_id, allowMissingOrderbook: true });
+      const obQuality = analyzeOrderbookQuality(candidateOb, budget, {
+        botId: bot.bot_id,
+        setup: sig.setup || null,
+        allowMissingOrderbook: true,
+      });
       if (obQuality.blocked) {
         if (!firstNote) {
           firstNote = `${market.replace("KRW-", "")}: [호가 품질 가드] ${obQuality.reason}`;
