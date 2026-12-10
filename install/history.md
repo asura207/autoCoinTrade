@@ -10,6 +10,7 @@
 
 | 버전 (Version) | 릴리즈 일시 | 커밋 해시 | 주요 수정 내용 요약 |
 | :--- | :--- | :--- | :--- |
+| **v0.0.38** | 2026-12-10 | - | **v0.0.37 후속 수정 문서 정리**: ① **bot_07 null EMA 비교 차단**: v0.0.37의 EMA null 변경 후 남은 `null < 100` 오청산·`h.ema20 > null` 오진입을 `Number.isFinite` 가드로 차단, ② **다중 분할 봇(bot_06/bot_10) 그룹 청산 복원**: v0.0.37의 포지션별 개별 평가가 가상·백테스트에서 합산 평단가 기준 청산을 깨뜨린 것을 실전 루프와 동일하게 그룹 전체 평가로 되돌림, ③ **SmartExit setup 필드 판별**: `evaluateSmartExit`이 `buy_reason`만 봐 Setup A를 Setup B로 오인해 ATR 하드손절을 건너뛰던 문제 해결(Node·Python 동일), ④ **bot_06 3차 분할 커스텀 파라미터 반영**: `grid_step_2_pct`를 무시하고 step1만 쓰던 것을 `step2 - step1`로 수정, ⑤ **`executeBotBuyOrder` 가상 매수 호가 기본값**: 가상 매수는 호가 없어도 허용 기본값으로 되돌림(실전은 계속 차단) 및 회귀 테스트 4개 추가(총 20개) |
 | **v0.0.37** | 2026-12-10 | - | **전수검사 fail-open·파라미터 불일치 일괄 수정**: ① **파라미터 단일 원천화**: bot_01 K 0.3, bot_03 절대 모멘텀 1.5%, bot_04 거래량 배수 2.0, bot_02 1.5, bot_09 스파이크 1.5, 가드레일 최소 매수 간격 60초로 통일, ② **데이터 부족 시 차단(fail-closed)**: RSI/MACD/EMA/VWAP 중립값 위장 제거, bot_01 MA20·거래량 없음 시 차단, 호가 없음 시 실전 진입 차단, BTC 15분봉 없음 시 역추세 보류, MTF 무검사 시 하락 취급, ③ **bot_10 setup 필드 판별**(`bot_positions`·`paper_bot_positions`에 `setup` 컬럼 추가), 트레일링 고점 DB `highest_price` 복원 및 포지션별 개별 평가, ④ **주간 로테이션 폴백 제거**(전원 BLOCK·무거래 시 선출 없음), 주간 거래 횟수 청산 완료 건만 집계, 최소 주간 거래 5건 통일, ⑤ **Python 동기화**(bot_02 1.5배, bot_04 스퀴즈 1.1배·거래량 2.0배, bot_08 999 제거, BTC 20MA 비중 축소 장세 무관 적용) 및 `tests/verify_fail_closed_fixes.mjs` 회귀 테스트 16개 신설 |
 | **v0.0.36** | 2026-12-09 | - | **실전 원장 분석 기반 손익비(Payoff Ratio)·동시 역추세 진입·급락 칼날 회피 3대 알고리즘 고도화 (Node.js & Python 100% 동기화)**: ① **동시 역추세(`Setup B` / `bot_05`) 1종목 집중 캡 & 연쇄 손절 쿨다운**: 시장 동반 급락 시 이종 코인 동시 역추세 신규 진입을 1종목(대장주 `KRW-BTC`·`KRW-ETH` 및 반등 탄력 최상위 우선)으로 제한하고 손절 직후 15분(`900초`) 타 종목 연쇄 진입 쿨다운(`DIP_STOP_COOLDOWN`) 적용(보유 종목 2차 분할은 유지), ② **2단계 계단식 본절·수익잠금 스탑 및 타임스탑 최적화**: 본절 스탑 조기 커트(`+1.2%→+0.3%`)를 해소하여 `+1.40%→+0.55%` / `+1.95%→+0.95%` 2단계 수익잠금으로 상향하고, ATR 트레일링 최소 보존선 `+0.55%` 상향 및 타임스탑 박스권 상단을 `+0.45%`로 축소해 수익 순항 포지션 보호, ③ **BTC 15분봉 투매 칼날 회피 & 장대음봉 직후 1틱 착시 반등 차단**: BTC 15분봉 장대음봉(`≤-1.2%` 저가권)/연속 급락 진행 중 역추세 매수 보류 및 직전 15분봉 `-1.5%` 이하 급락 직후 양봉 몸통(`≥+0.30%`)·종가 상단 안착(`≥50%`)·현재봉 거래량(`curRvol≥0.35`) 확인 강제 |
 | **v0.0.35** | 2026-12-09 | `2c50b1d` | **통계 탭 일간 차익 추이 선 그래프 하단 '일일 수익 게시판(`DailyProfitBoard`)' 추가**: ① `/api/statistics` 일간 집계(`daily`)에 당일 청산 체결 건수·승패·총 매수/매도 정산액·당일 수익률(`profit_pct`)·거래 마켓 요약 및 개별 청산 내역(`items`) 메타데이터 확장, ② 차익 추이 선 그래프 하단에 최신 일자순 게시물 목록 형태의 일일 수익 게시판 탑재(전체/거래일만/수익일/손실일 필터, 4대 요약 지표 바, 10건 단위 페이지네이션, 게시물 클릭 시 당일 청산 상세 아코디언 및 타점 차트 모달 연동, 일간 선 그래프 포인트 클릭 시 해당 일자 게시물 자동 이동·열람) |
@@ -51,6 +52,21 @@
 ---
 
 ## 📝 상세 버전별 변경 내역 (Detailed Changelog)
+
+### [v0.0.38] - 2026-12-10
+#### v0.0.37 후속 수정 문서 정리 (코드 변경 없음, `f8c0bb9` 내용 반영)
+- **bot_07 null EMA 비교 차단 (`backend/common/algo_lab_service.mjs`)**:
+  - v0.0.37에서 EMA를 데이터 부족 시 null로 바꾸면서 bot_07의 비교가 그대로 남아 있었다. JS에서는 `null < 100`이 true라 EMA가 없는데도 15분봉 정배열 붕괴로 오청산하고, `h.ema20 > null`이 true라 1시간봉 지지가 없는데도 진입이 통과됐다. 이제 진입(`aligned`, `aboveHtfEma20`)·청산(EMA 정배열 붕괴)·RSI 판정을 모두 `Number.isFinite` 가드로 묶어, EMA·RSI가 모두 유한한 수일 때만 판단한다. 15분봉 EMA 코드의 중복 래퍼(`ema20Arr15.length ? ... : [null]`)도 정리했다.
+- **다중 분할 봇(bot_06/bot_10) 그룹 청산 복원 (`backend/common/algo_lab_service.mjs`, `backend/common/backtest_service.mjs`)**:
+  - v0.0.37에서 가상 아레나(`runPaperBot`)와 백테스트의 전략 SELL을 포지션별 개별 평가로 바꾸면서, 2분할 포지션의 합산 평단가 기준 청산이 안 되게 됐다. 실전 루프(`node_server.mjs`)는 원래 다중 분할 봇을 그룹 전체 기준으로 평가하고 있었는데 가상·백테스트만 달라진 것이다. 이제 가상 아레나와 백테스트도 bot_06/bot_10은 보유 포지션이 2건 이상이면 그룹 전체 기준(`peakPrice: groupPeak`)으로 평가하고, 단일 포지션 봇은 그대로 포지션별 개별 고점으로 평가한다.
+- **SmartExit setup 필드 판별 (`backend/common/algo_lab_service.mjs`, `bots.py`)**:
+  - bot_10 판별을 setup 필드 기준으로 바꿨는데 `evaluateSmartExit`은 여전히 `buy_reason`만 봤다. Setup A 포지션이 VWAP 아래로 떨어지면 Setup B로 오인돼 ATR 하드손절(-1.6×ATR)을 건너뛰고, 반대로 Setup B가 VWAP 위에 있어도 ATR 손절을 맞았다. 이제 setup 필드(`setup`/`setup_type`)를 1순위로 보고, setup이 없을 때만 기존 `buy_reason` 추론(반등/Setup B 문자열, VWAP 아래 평단 추론)을 쓴다. Python `evaluate_smart_exit`도 동일하게 수정했다.
+- **bot_06 3차 분할 커스텀 파라미터 반영 (`backend/common/algo_lab_service.mjs`)**:
+  - v0.0.37에서 3차 분할 기준을 "직전 분할 대비 step1"로 바꿨는데, `grid_step_2_pct`를 바꿔도 반영이 안 됐다. 이제 3차 분할은 직전 분할 대비 `step2 - step1`(기본값 3%/6% → -3%, 누적 약 -6%)에서 들어간다. `step2 <= step1`이면 step1을 쓴다.
+- **`executeBotBuyOrder` 가상 매수 호가 기본값 (`backend/node_server.mjs`)**:
+  - 가상 매수는 5~8bps 모델 슬리피지로 체결하는 설계인데, v0.0.37의 호가 차단이 `executeBotBuyOrder`를 거치는 가상 매수까지 막을 수 있었다. 이제 `allowMissingOrderbook: options?.allowMissingOrderbook ?? !isLive`로, 실전은 계속 차단하고 가상 매수만 기본 허용으로 되돌렸다. `runPaperBot`의 매수 경로는 이미 `allowMissingOrderbook: true`를 명시적으로 넘기고 있다.
+- **검증 (`tests/verify_fail_closed_fixes.mjs`)**:
+  - 회귀 테스트 4개 추가(총 20개): bot_07 `h.ema60` null 시 진입 차단, bot_07 `m15.ema20` null 시 오청산 방지, `evaluateSmartExit`의 bot_10 setup 필드 판별(Setup A는 ATR 하드손절 적용, Setup B는 예외), bot_06 3차 분할 커스텀 `grid_step_2_pct` 반영. `npm test` 전 통과, 백테스트·WS·알림·볼트·가드레일·자본 티어·듀얼 AI(8/8) 스위트 전 통과. Python QA 9개 중 8개 통과(1개 실패는 수정 전에도 동일하게 실패하는 기존 결함 test_05). `/install` Docker 배포 패키지 재동기화.
 
 ### [v0.0.37] - 2026-12-10
 #### 전수검사 fail-open·파라미터 불일치 일괄 수정 (Node.js & Python 동기화)

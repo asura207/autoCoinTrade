@@ -187,7 +187,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.37";
+let APP_VERSION = "0.0.38";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {

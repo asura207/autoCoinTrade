@@ -1,6 +1,6 @@
 # Upbit AutoCoinTrade (업비트 다중 전략 자동매매 & 실시간 AI 퀀트 시스템)
 
-[![Version](https://img.shields.io/badge/version-v0.0.37-green.svg)](history.md)
+[![Version](https://img.shields.io/badge/version-v0.0.38-green.svg)](history.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 > 업비트(Upbit) Open API를 기반으로 선택형(1~3개) 퀀트 실전 봇을 동시에 운용하고, 10대 알고리즘 상시 가상 경쟁(Always-On Arena)과 실시간 뉴스 인텔리전스, 그리고 듀얼 AI 스트리밍 시황 분석(30분 로컬 Ollama `qwen3-news` 1순위 ➔ Gemini Flash 백업 ➔ BTC 20MA 기계적 안전 모드 / 1시간 Gemini Pro 심층 교차 검증)을 결합한 통합 가상자산 퀀트 트레이딩 플랫폼입니다.
@@ -28,6 +28,16 @@
 9. **bot_08 눌림목**: MA20이 없으면 이격도를 999로 위장하지 않고 **null**로 처리한다. 목표 고가가 없으면 상승 여력이 있다고 보지 않는다. Python도 동일하게 수정했다.
 10. **주간 로테이션**: 9단계 폴백의 마지막 `() => true`를 제거했다. 적격 봇이 없으면 **선출 없음(null)**을 반환한다. 주간 거래 횟수는 청산 완료 건만 센다(이전에는 미청산 매수도 횟수에 들어갔다). `getArenaLeaderboard`의 최소 주간 거래 기본값을 2건 → **5건**으로 통일했다.
 11. **Python 동기화**: BOT_RUNNERS는 10개 봇이 전부 매핑돼 있음을 확인했다(검사 보고서의 'Python 러너 누락' 지적은 오판이었다 — `main_orchestrator.py`의 import 목록만 보고 판단한 것이다). 다만 bot_02 거래량 1.4배 → **1.5배**, bot_08 999 위장값, bot_04 스퀴즈·거래량 기준을 Node와 통일했고, Python `can_enter_position()`의 BTC 20MA 비중 축소는 REDUCE_SIZE일 때만 적용되던 것을 **BTC가 20MA 아래면 장세 판정과 무관하게 0.5배**로 바꿨다.
+
+### 후속 수정 (2026-12-10, v0.0.38 — `f8c0bb9`)
+
+v0.0.37을 재검토해 발견한 문제 5건을 고쳤다. 코드 변경만 있고 버전 bump·문서 정리는 이 커밋에 포함되지 않았다.
+
+1. **bot_07 null EMA 비교 차단**: v0.0.37에서 EMA를 데이터 부족 시 null로 바꾸면서, bot_07의 비교가 그대로 남아 있었다. JS에서는 `null < 100`이 true라 EMA가 없는데도 정배열 붕괴로 오청산하고, `h.ema20 > null`이 true라 1시간봉 지지가 없는데도 진입이 통과됐다. 이제 `Number.isFinite` 가드로 EMA·RSI가 모두 유한한 수일 때만 진입·청산 판단한다. 15분봉 EMA 코드의 중복 래퍼도 정리했다.
+2. **다중 분할 봇(bot_06/bot_10) 그룹 청산 복원**: v0.0.37에서 가상·백테스트의 전략 SELL을 포지션별 개별 평가로 바꾸면서, 2분할 포지션의 합산 평단가 기준 청산이 안 되게 됐다. 실전 루프는 원래 그룹 전체로 평가하고 있었는데 가상·백테스트만 달라진 것이다. 이제 가상 아레나와 백테스트도 bot_06/bot_10은 보유 포지션이 2건 이상이면 그룹 전체 기준으로 평가한다(단일 포지션 봇은 그대로 포지션별 개별 평가).
+3. **SmartExit setup 필드 판별**: bot_10 판별을 setup 필드 기준으로 바꿨는데 `evaluateSmartExit`은 여전히 `buy_reason`만 봤다. Setup A 포지션이 VWAP 아래로 떨어지면 Setup B로 오인돼 ATR 하드손절을 건너뛰고, 반대로 Setup B가 VWAP 위에 있어도 ATR 손절을 맞았다. 이제 setup 필드를 1순위로 보고, 없으면 기존 `buy_reason` 추론을 쓴다(Node·Python 동일).
+4. **bot_06 3차 분할 커스텀 파라미터 반영**: v0.0.37에서 3차 분할 기준을 "직전 분할 대비 step1"로 바꿨는데, `grid_step_2_pct`를 바꿔도 반영이 안 됐다. 이제 3차 분할은 직전 분할 대비 `grid_step_2_pct - grid_step_1_pct`에서 들어간다(기본값 3%/6%일 때는 전과 같은 -3%).
+5. **`executeBotBuyOrder` 가상 매수 호가 기본값**: 가상 매수는 5~8bps 모델 슬리피지로 체결하는 설계인데, v0.0.37의 호가 차단이 `executeBotBuyOrder`를 거치는 가상 매수까지 막을 수 있었다. 실전은 계속 차단하고, 가상 매수만 기본 허용으로 되돌렸다(`allowMissingOrderbook: options?.allowMissingOrderbook ?? !isLive`).
 
 **남은 알려진 제한**: 가상거래 미실현 손익은 마지막 사이클 시세가 없으면 평단가로 대체해 0으로 보인다. Python bot_04는 4시간봉, Node bot_04는 15분봉 기준이라 타임프레임이 다르다. 스마트 청산의 ATR 하드 손절(-1.6×ATR)은 변동성이 크면 고정 손절(-2.5%)보다 느슨해지지만, 실전·가상 모두 고정 손절이 뒤에서 잡아준다.
 
