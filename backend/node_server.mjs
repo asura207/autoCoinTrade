@@ -9068,12 +9068,14 @@ const server = http.createServer(async (req, res) => {
     if (manualTradeMatch && req.method === "POST") {
       const botId = manualTradeMatch[1];
       const body = await readJsonBody(req);
-      const action = body.action || "buy";
-      const market = body.market || "KRW-BTC";
+      const action = String(body.action || "buy").trim().toLowerCase();
+      if (action !== "buy" && action !== "sell") {
+        return sendJson(res, 400, { success: false, message: "action은 'buy' 또는 'sell'만 허용됩니다." });
+      }
+      const market = String(body.market || "KRW-BTC").trim().toUpperCase();
       const bot = (await getBots()).find((b) => b.bot_id === botId);
       if (!bot) return sendJson(res, 404, { success: false, message: "봇을 찾을 수 없습니다." });
 
-      const now = nowKSTString();
       if (action === "buy") {
         const haltInfo = await checkAndHaltIfZeroBalance();
         if (haltInfo.halted) return sendJson(res, 200, { success: false, message: haltInfo.reason });
@@ -9088,13 +9090,17 @@ const server = http.createServer(async (req, res) => {
         if (orderKrw < 5000) {
           orderKrw = 5000;
         }
-        const price = 98500000;
-        const volume = (orderKrw / price).toFixed(8);
+        let livePrice = 0;
+        try {
+          const tkMap = await fetchUpbitTickers([market]);
+          livePrice = Number(tkMap.get(market)?.trade_price || 0);
+        } catch {}
+        const estVolText = livePrice > 0 ? ` / 예상수량: ${(orderKrw / livePrice).toFixed(8)} (${market} 현재가 ${livePrice.toLocaleString("ko-KR")}원)` : "";
 
         // 매수 테스트는 실주문을 전송하거나 거래 내역(trades/bot_positions) 이력을 남기지 않음
         return sendJson(res, 200, {
           success: true,
-          message: `[${bot.nickname || bot.name}] 매수 테스트 정상 확인 (가용 잔고: ${availableKrw.toLocaleString("ko-KR")}원 / 1회 주문 가능 금액: ${orderKrw.toLocaleString("ko-KR")}원 / 실매수 및 이력 저장은 수행하지 않습니다)`,
+          message: `[${bot.nickname || bot.name}] 매수 테스트 정상 확인 (가용 잔고: ${availableKrw.toLocaleString("ko-KR")}원 / 1회 주문 가능 금액: ${orderKrw.toLocaleString("ko-KR")}원${estVolText} / 실매수 및 이력 저장은 수행하지 않습니다)`,
         });
       } else {
         const pos = bot.open_positions?.[0];

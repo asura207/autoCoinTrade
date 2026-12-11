@@ -5381,6 +5381,7 @@ export default function App() {
     fetchNotificationSettings();
 
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       fetchUpbitStatus();
       fetchUpbitAccount(true);
       refreshBotsStatusOnly("live");
@@ -5388,10 +5389,33 @@ export default function App() {
       fetchRotationStatus();
       fetchTrades(selectedBotId, "live", null, true);
       fetchTradeMode();
+    }, 6000);
+    // AI 시황/뉴스 브리핑은 30분/1시간 배치 성격이므로 6초 폴링에서 분리해 5분 주기로만 경량 갱신
+    const aiTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       fetchAiBriefing(true);
       fetchNewsAiBriefing(true);
-    }, 6000);
-    return () => clearInterval(timer);
+    }, 300000);
+    const onVisible = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        fetchUpbitStatus();
+        fetchUpbitAccount(true);
+        refreshBotsStatusOnly("live");
+        fetchGuardrailStatus();
+        fetchRotationStatus();
+        fetchTrades(selectedBotId, "live", null, true);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    return () => {
+      clearInterval(timer);
+      clearInterval(aiTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
+    };
   }, [authenticated, selectedBotId, tradeMode.mode, statsModeTab, fetchTradeMode, fetchAlgoLabModels, fetchRotationStatus, fetchEntryCode, fetchOllamaSettings, fetchGuardrailStatus]);
 
   /**
@@ -5404,6 +5428,7 @@ export default function App() {
     fetchRotationStatus();
 
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       fetchAlgoLabModels();
       fetchAlgoLabTrades(selectedAlgoModelId);
       fetchRotationStatus();

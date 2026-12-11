@@ -62,10 +62,16 @@ if [ -f "$PROJECT_ROOT/history.md" ]; then
     cp "$PROJECT_ROOT/history.md" "$APP_DIR/"
     cp "$PROJECT_ROOT/history.md" "$INSTALL_DIR/"
 fi
+if [ -f "$PROJECT_ROOT/README.md" ]; then
+    cp "$PROJECT_ROOT/README.md" "$APP_DIR/"
+fi
 
-# 5. 실행 권한 설정
-echo "[5/5] 스크립트 실행 권한 설정 중..."
+# 5. 실행 권한 설정 및 핵심 파일 동기화 검증
+echo "[5/5] 스크립트 실행 권한 설정 및 동기화 무결성 검증 중..."
 chmod +x "$INSTALL_DIR/"*.sh 2>/dev/null || true
+diff -q "$PROJECT_ROOT/backend/node_server.mjs" "$APP_DIR/backend/node_server.mjs" >/dev/null
+diff -rq "$PROJECT_ROOT/backend/common" "$APP_DIR/backend/common" --exclude="__init__.py" --exclude="__pycache__" >/dev/null
+diff -rq "$PROJECT_ROOT/frontend/src" "$APP_DIR/frontend/src" >/dev/null
 
 echo "======================================================================"
 echo "[완료] /install Docker 배포 패키지 동기화가 완료되었습니다."
