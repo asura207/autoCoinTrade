@@ -24,6 +24,7 @@ const {
   selectSingleMarketFitChampion,
 } = await import("../backend/common/algo_lab_service.mjs");
 const { analyzeOrderbookQuality } = await import("../backend/common/execution_quality_service.mjs");
+const { DEFAULT_LIVE_LEASE_TTL_SEC } = await import("../backend/common/live_order_guardrail.mjs");
 
 const results = [];
 function check(name, fn) {
@@ -263,6 +264,11 @@ check("evaluateSmartExit enforces tighter of ATR stop and fixed stopLossPct", ()
   });
   assert.equal(exit?.signal, "SELL");
   assert.equal(exit?.exitType, "ATR_HARD_STOP");
+});
+
+// 14. A2: 실전 리스 TTL이 매수 폴링 최대 시간(40초)보다 충분히 긴지 검증
+check("DEFAULT_LIVE_LEASE_TTL_SEC exceeds 40s buy polling window", () => {
+  assert.ok(DEFAULT_LIVE_LEASE_TTL_SEC >= 60, `expected lease TTL >= 60s, got ${DEFAULT_LIVE_LEASE_TTL_SEC}`);
 });
 
 console.log(`\n=== Fail-Closed Fixes: ${results.length}/${results.length} PASS ===`);

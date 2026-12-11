@@ -2641,18 +2641,27 @@ export async function syncDynamicLiveCapitalFromUpbit(force = false, preloadedAc
               )
               .run(da.open_locked_krw, da.replaced_by_bot_id, now, da.bot_id);
           }
-          // 커밋 전 DB 단일 90% 불변식 검증
+          // 커밋 전 DB 단일 90% 불변식 검증 (평가자산 급락으로 기존 잠금 포지션만으로 새 캡 초과 시 롤백 대신 가용분 0 클램프 후 커밋)
           const vBots = await db.prepare("SELECT virtual_krw FROM bots").all();
           const vOpen = await db.prepare("SELECT COALESCE(SUM(buy_amount), 0) AS total_locked FROM bot_positions WHERE status = 'OPEN'").get();
-          const vUsed =
-            Math.max(0, Math.floor(Number(vOpen?.total_locked || 0))) +
-            vBots.reduce((acc, row) => acc + Math.max(0, Math.floor(Number(row.virtual_krw || 0))), 0);
-          assertGlobal90CapInvariant({
-            totalEquityKrw,
-            totalUsedCapital: vUsed,
-            maxDeployRatio,
-            context: "syncDynamicLiveCapitalFromUpbit:DB_COMMIT",
-          });
+          const vOpenLocked = Math.max(0, Math.floor(Number(vOpen?.total_locked || 0)));
+          const vVirtualSum = vBots.reduce((acc, row) => acc + Math.max(0, Math.floor(Number(row.virtual_krw || 0))), 0);
+          const vUsed = vOpenLocked + vVirtualSum;
+          if (vOpenLocked > dynamicTotalCapital) {
+            if (vVirtualSum > 0) {
+              await db.prepare("UPDATE bots SET virtual_krw = 0, updated_at = ? WHERE virtual_krw > 0").run(now);
+            }
+            console.warn(
+              `[syncDynamicLiveCapitalFromUpbit] 평가자산 하락으로 보유 잠금(${vOpenLocked.toLocaleString("ko-KR")}원) > 신규 90% 캡(${dynamicTotalCapital.toLocaleString("ko-KR")}원) -> 가용 원화 0원 클램프 후 신규 캡 커밋`
+            );
+          } else {
+            assertGlobal90CapInvariant({
+              totalEquityKrw,
+              totalUsedCapital: vUsed,
+              maxDeployRatio,
+              context: "syncDynamicLiveCapitalFromUpbit:DB_COMMIT",
+            });
+          }
           await syncBotAccountsFromBots(db);
           resObj = reconciled;
         } else {
@@ -11099,7 +11108,48 @@ async function cancelUpbitOrder(orderUuid, cfg) {
  * @param {object} [options={}]
  * @returns {Promise<boolean>} 체결 완료 여부
  */
+// [Antigravity-Doc] (bot_id, market) 단위 비동기 상호배제 뮤텍스 (틱 청산과 메인 사이클 간 동일 종목 주문 경합 차단)
+const botMarketOrderLockMap = new Map();
+async function withBotMarketOrderLock(botId, market, fn) {
+  const key = `${String(botId || "").trim()}|${String(market || "").trim().toUpperCase()}`;
+  const prev = botMarketOrderLockMap.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => {
+    release = r;
+  });
+  const chained = prev.catch(() => {}).then(() => next);
+  botMarketOrderLockMap.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (botMarketOrderLockMap.get(key) === chained) {
+      botMarketOrderLockMap.delete(key);
+    }
+  }
+}
+
+// [Antigravity-Doc] Private GET API 전용 HTTP 429 백오프 재시도 헬퍼 (Retry-After 존중, 최대 3초 상한)
+async function fetchPrivateGetWith429Backoff(url, fetchInit, { maxRetries = 2, skipDelay = false } = {}) {
+  let resp = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    resp = await fetch(url, fetchInit);
+    if (resp.status !== 429 || attempt === maxRetries) return resp;
+    const retryAfterSec = Number(resp.headers?.get?.("retry-after") || 0);
+    const delayMs = skipDelay ? 0 : Math.min(3000, retryAfterSec > 0 ? retryAfterSec * 1000 : 400 * (attempt + 1));
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return resp;
+}
+
 export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, buyReason = null, options = {}) {
+  return withBotMarketOrderLock(bot?.bot_id, market, () =>
+    _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, buyReason, options)
+  );
+}
+
+async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, buyReason = null, options = {}) {
   const db = getDb();
   const isLive = isLiveMode();
 
@@ -11401,22 +11451,29 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
     const pollIntervalMs = Number.isFinite(Number(options?.pollIntervalMs)) ? Math.max(0, Number(options.pollIntervalMs)) : 4000;
     const postCancelDelayMs = options?.skipDelay ? 0 : 500;
 
-    // [실계좌 가용 원화 사전 확인] 수동 보유 코인이 총 평가자산(90% 한도)에 포함되어 실제 주문 가능 원화(orderable_krw)가 부족한 경우 주문 전송 전 즉시 환불 차단
+    // [실계좌 가용 원화 사전 확인] 수동 보유 코인이 총 평가자산(90% 한도)에 포함되어 실제 주문 가능 원화(orderable_krw)가 부족하거나 조회 실패 시 주문 전송 전 즉시 환불 차단 (fail-closed)
     if (!options?.skipPreBuyAccountCheck && cfg.access_key && cfg.secret_key) {
+      let precheckOk = false;
+      let precheckErrMsg = "";
       try {
         if (rateDelayMs > 0) await new Promise((r) => setTimeout(r, rateDelayMs));
         const acctToken = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim());
-        const acctResp = await fetch("https://api.upbit.com/v1/accounts", {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${acctToken}`,
-            Accept: "application/json",
+        const acctResp = await fetchPrivateGetWith429Backoff(
+          "https://api.upbit.com/v1/accounts",
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${acctToken}`,
+              Accept: "application/json",
+            },
+            signal: AbortSignal.timeout(5000),
           },
-          signal: AbortSignal.timeout(5000),
-        });
+          { maxRetries: 2, skipDelay: Boolean(options?.skipDelay) }
+        );
         if (acctResp.status === 200) {
           const acctJson = await acctResp.json().catch(() => null);
           if (Array.isArray(acctJson)) {
+            precheckOk = true;
             const krwRow = acctJson.find((a) => a && a.currency === "KRW");
             const actualOrderableKrw = Math.floor(Number(krwRow?.balance || 0));
             if (actualOrderableKrw < reservedKrw) {
@@ -11436,10 +11493,31 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
               markBotDiagnosticStatus(bot.bot_id);
               return false;
             }
+          } else {
+            precheckErrMsg = "INVALID_ACCOUNTS_PAYLOAD";
           }
+        } else {
+          precheckErrMsg = `HTTP_${acctResp.status}`;
         }
       } catch (preAcctErr) {
-        console.warn(`[LiveBuyPrecheck][${bot.bot_id}][${normMkt}] /v1/accounts 사전 조회 경고:`, preAcctErr?.message || preAcctErr);
+        precheckErrMsg = preAcctErr?.message || String(preAcctErr);
+      }
+      if (!precheckOk && !options?.allowPrecheckFailOpen) {
+        const failMsg = `[실계좌 사전확인 실패] /v1/accounts 조회 불가(${precheckErrMsg}) — 안전 매수 보류 및 선차감 환불 완료`;
+        console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] ${failMsg}`);
+        await refundFailedOrCanceledBuyIntentAtomic(
+          db,
+          {
+            intentId,
+            botId: bot.bot_id,
+            nextStatus: "FAILED_NOT_CREATED",
+            errorMessage: `PRECHECK_ACCOUNTS_FAILED(${precheckErrMsg})`,
+            statusMsg: failMsg,
+          },
+          guardrailTxDeps
+        );
+        markBotDiagnosticStatus(bot.bot_id);
+        return false;
       }
     }
 
@@ -11539,10 +11617,14 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
       const askRetryAttemptIdx = pollAttempts >= 4 ? Math.min(2, Math.floor(pollAttempts / 2) - 1) : -1;
       for (let attempt = 0; attempt < pollAttempts; attempt++) {
         if (pollIntervalMs > 0) await new Promise((r) => setTimeout(r, pollIntervalMs));
+        // 장시간 매수 체결 폴링 중 프로세스 리스 TTL 만료 방지 (하트비트 갱신)
+        if (attempt > 0 && attempt % 3 === 0) {
+          acquireLiveExecutorLease({ ownerId: "node" }).catch(() => {});
+        }
         try {
           const qParams = { uuid: orderUuid };
           const qToken = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim(), qParams);
-          const oResp = await fetch(
+          const oResp = await fetchPrivateGetWith429Backoff(
             `https://api.upbit.com/v1/order?uuid=${encodeURIComponent(orderUuid)}`,
             {
               headers: {
@@ -11550,7 +11632,8 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
                 Accept: "application/json",
               },
               signal: AbortSignal.timeout(8000),
-            }
+            },
+            { maxRetries: 2, skipDelay: Boolean(options?.skipDelay) }
           );
           if (oResp.status === 200) {
             const oDetail = await oResp.json();
@@ -12326,6 +12409,12 @@ export async function settleLiveSellOrderInDb({
  * @returns {Promise<boolean>}
  */
 export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, options = {}) {
+  return withBotMarketOrderLock(bot?.bot_id, pos?.market || pos?.ticker, () =>
+    _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, options)
+  );
+}
+
+async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, options = {}) {
   const db = getDb();
   const isLive = isLiveMode();
 
@@ -12926,6 +13015,7 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
 let isBackendShuttingDown = false;
 let isLiveCycleRunning = false;
 let liveCycleStartedAtMs = 0;
+let activeLiveCycleToken = null;
 const liveBotPeakMap = new Map();
 const liveBotCooldownMap = new Map();
 const cleanseAttemptMap = new Map();
@@ -13221,7 +13311,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
   // 가상거래 모드에서는 Always-On Arena(runAlwaysOnPaperArenaCycle)가 10대 봇을 독립 운용하므로 실전 루프의 paper_* 교차 오염을 원천 차단
   if (!isLiveMode() && !options?.allowPaperMode) return { skipped: true, reason: "NOT_LIVE_MODE" };
 
-  // [Phase 3] 비동기 루프 중첩 방지 (Re-entrancy Mutex + 시작 타임스탬프 + 180초 초과 비정상 고착 안전 복구)
+  // [Phase 3] 비동기 루프 중첩 방지 (토큰 기반 Re-entrancy Mutex + 시작 타임스탬프 + 180초 초과 비정상 고착 안전 복구)
   if (isLiveCycleRunning) {
     const elapsedMs = liveCycleStartedAtMs > 0 ? Date.now() - liveCycleStartedAtMs : 0;
     if (elapsedMs > LIVE_CYCLE_STALE_WARN_MS) {
@@ -13230,13 +13320,16 @@ export async function runLiveTradingBotsCycle(options = {}) {
       );
       isLiveCycleRunning = false;
       liveCycleStartedAtMs = 0;
+      activeLiveCycleToken = null;
     } else {
       return { skipped: true, reason: "LIVE_CYCLE_MUTEX_ACTIVE", elapsed_ms: elapsedMs };
     }
   }
 
+  const cycleToken = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   isLiveCycleRunning = true;
   liveCycleStartedAtMs = Date.now();
+  activeLiveCycleToken = cycleToken;
   try {
     // [Phase 1] 단일 실전 실행 주체(LIVE_EXECUTOR_OWNER) + SQLite 프로세스 리스 락(TTL 30초) 획득/갱신
     const leaseRes = await acquireLiveExecutorLease({
@@ -13741,8 +13834,11 @@ export async function runLiveTradingBotsCycle(options = {}) {
   } catch (err) {
     console.error("[LiveTradingCycle] Error:", err.message);
   } finally {
-    isLiveCycleRunning = false;
-    liveCycleStartedAtMs = 0;
+    if (activeLiveCycleToken === cycleToken) {
+      isLiveCycleRunning = false;
+      liveCycleStartedAtMs = 0;
+      activeLiveCycleToken = null;
+    }
   }
 }
 

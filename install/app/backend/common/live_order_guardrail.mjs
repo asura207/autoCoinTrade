@@ -28,7 +28,7 @@ import os from "node:os";
 
 // [Antigravity-Doc] 5중 가드레일 기본 임계치 상수 (DB system_settings / 환경변수 미설정 시 폴백; 완화 시 과매매·중복 주문 위험 증가)
 export const DEFAULT_LIVE_EXECUTOR_OWNER = "node";
-export const DEFAULT_LIVE_LEASE_TTL_SEC = 30;
+export const DEFAULT_LIVE_LEASE_TTL_SEC = 60; // 매수 체결 최대 폴링(40초) + 여유를 충분히 상회하도록 60초 설정
 export const DEFAULT_LIVE_REENTRY_COOLDOWN_SEC = 900;
 export const DEFAULT_LIVE_MIN_BUY_INTERVAL_SEC = 60; // 단일 원천: config 예시/init_db 시드/README 모두 60초 (이전 코드 기본값 30초 불일치)
 export const DEFAULT_LIVE_SPLIT_BUY_INTERVAL_SEC = 30;
@@ -1100,6 +1100,65 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
         };
       }
 
+      // [A8] 글로벌 90% 자본 상한 원자적 검증 (LIVE_TOTAL_EQUITY_90CAP 모드 활성화 시)
+      try {
+        const capModeRow = await db.prepare("SELECT value FROM system_settings WHERE key = 'capital_basis_mode'").get();
+        if (String(capModeRow?.value || "") === "LIVE_TOTAL_EQUITY_90CAP") {
+          const capRow = await db.prepare("SELECT value FROM system_settings WHERE key = 'deployable_capital_cap_krw'").get();
+          const globalCapKrw = Math.floor(Number(capRow?.value || 0));
+          if (globalCapKrw > 0) {
+            const allOpenRow = await db
+              .prepare("SELECT COALESCE(SUM(buy_amount), 0) AS total_open FROM bot_positions WHERE status = 'OPEN'")
+              .get();
+            const allPendingRow = await db
+              .prepare(
+                `SELECT COALESCE(SUM(requested_krw), 0) AS total_pending
+                 FROM live_order_intents
+                 WHERE side = 'BUY' AND refunded = 0
+                   AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')`
+              )
+              .get();
+            const globalUsed =
+              Math.floor(Number(allOpenRow?.total_open || 0)) +
+              Math.floor(Number(allPendingRow?.total_pending || 0)) +
+              plannedBuyAmount;
+            if (globalUsed > globalCapKrw + 100) {
+              await commitWriteTx(db);
+              return {
+                ok: false,
+                code: "EXCEEDS_GLOBAL_90_CAP",
+                reason: `글로벌 90% 상한(${globalCapKrw.toLocaleString("ko-KR")}원) 초과 차단 (전체사용예정=${globalUsed.toLocaleString("ko-KR")}원)`,
+              };
+            }
+          }
+        }
+      } catch {}
+
+      // [A12] 일일 실현손실 -4% 서킷브레이커 원자적 검증 (claim 트랜잭션 내부)
+      if (!options?.ignoreCircuitBreaker) {
+        const allocatedCapForCb = Math.floor(Number(latestBot.allocated_capital || 0));
+        if (allocatedCapForCb > 0) {
+          const todayStartKst = `${nowKst.split(" ")[0]} 00:00:00`;
+          try {
+            const dailyRow = await db
+              .prepare(
+                "SELECT COALESCE(SUM(profit_krw), 0) AS daily_profit FROM trades WHERE bot_id = ? AND status = 'COMPLETED' AND sell_date >= ?"
+              )
+              .get(normBotId, todayStartKst);
+            const dailyProfit = Number(dailyRow?.daily_profit || 0);
+            const lossLimit = -Math.floor(allocatedCapForCb * 0.04);
+            if (dailyProfit <= lossLimit) {
+              await commitWriteTx(db);
+              return {
+                ok: false,
+                code: "DAILY_LOSS_CIRCUIT_BREAKER",
+                reason: `일일 손실 서킷브레이커(-4.0%) 발동: 당일 실현손익 ${dailyProfit.toLocaleString("ko-KR")}원 <= 한도 ${lossLimit.toLocaleString("ko-KR")}원`,
+              };
+            }
+          } catch {}
+        }
+      }
+
       // [Antigravity-Doc] 7단계: UNIQUE(bot_id, market, side, intent_bucket) 선점 INSERT 후 조건부 UPDATE(virtual_krw >= reservedKrw)로 원자적 선차감
       // 7. Layer 2: intent_bucket 유니크 선점 INSERT (PENDING) + virtual_krw 원자적 선차감
       const intentId = options?.intentId ? String(options.intentId) : crypto.randomUUID();
@@ -1993,12 +2052,47 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
         continue;
       }
 
-      // 3) 5xx / 429 등 불확실 응답 -> UNKNOWN_TIMEOUT 상태 그대로 보존하여 다음 주기에 재정산
-      summary.pending++;
-      summary.details.push({ intent_id: intentId, side: intent.side, action: `RETRY_NEXT_HTTP_${resp.status}` });
+      // 3) 5xx / 429 등 불확실 응답 -> 재시도 횟수 누적 후 상한 초과 시 STUCK_NEEDS_MANUAL_REVIEW로 분리 (좀비 무한 잠금 방지)
+      const maxReconcileRetries = Math.max(1, Number(options?.maxReconcileRetries ?? 12));
+      const prevRetryMatch = String(intent.error_message || "").match(/\[reconcile_retries=(\d+)\]/);
+      const nextRetries = (prevRetryMatch ? Number(prevRetryMatch[1]) : 0) + 1;
+      const baseErr = String(intent.error_message || "").replace(/\s*\[reconcile_retries=\d+\]/g, "").trim();
+      const taggedErr = `${baseErr ? `${baseErr} | ` : ""}HTTP_${resp.status} [reconcile_retries=${nextRetries}]`;
+      if (nextRetries >= maxReconcileRetries) {
+        await db
+          .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ?")
+          .run(taggedErr, new Date().toISOString(), intentId);
+        summary.details.push({ intent_id: intentId, side: intent.side, action: "STUCK_NEEDS_MANUAL_REVIEW", retries: nextRetries });
+      } else {
+        await db
+          .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ?")
+          .run(taggedErr, new Date().toISOString(), intentId);
+        summary.pending++;
+        summary.details.push({ intent_id: intentId, side: intent.side, action: `RETRY_NEXT_HTTP_${resp.status}`, retries: nextRetries });
+      }
     } catch (err) {
-      summary.pending++;
-      summary.details.push({ intent_id: intentId, side: intent.side, action: "RETRY_NEXT_ERR", error: err.message });
+      const maxReconcileRetries = Math.max(1, Number(options?.maxReconcileRetries ?? 12));
+      const prevRetryMatch = String(intent.error_message || "").match(/\[reconcile_retries=(\d+)\]/);
+      const nextRetries = (prevRetryMatch ? Number(prevRetryMatch[1]) : 0) + 1;
+      const baseErr = String(intent.error_message || "").replace(/\s*\[reconcile_retries=\d+\]/g, "").trim();
+      const taggedErr = `${baseErr ? `${baseErr} | ` : ""}ERR:${err.message} [reconcile_retries=${nextRetries}]`;
+      try {
+        if (nextRetries >= maxReconcileRetries) {
+          await db
+            .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ?")
+            .run(taggedErr, new Date().toISOString(), intentId);
+          summary.details.push({ intent_id: intentId, side: intent.side, action: "STUCK_NEEDS_MANUAL_REVIEW", retries: nextRetries });
+        } else {
+          await db
+            .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ?")
+            .run(taggedErr, new Date().toISOString(), intentId);
+          summary.pending++;
+          summary.details.push({ intent_id: intentId, side: intent.side, action: "RETRY_NEXT_ERR", error: err.message, retries: nextRetries });
+        }
+      } catch {
+        summary.pending++;
+        summary.details.push({ intent_id: intentId, side: intent.side, action: "RETRY_NEXT_ERR", error: err.message });
+      }
     }
   }
 
