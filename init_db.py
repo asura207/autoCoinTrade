@@ -689,6 +689,7 @@ def init_database(db_path: Optional[str] = None) -> None:
                 buy_amount BIGINT NOT NULL,
                 buy_fee {real_type} NOT NULL DEFAULT 0,
                 trade_id BIGINT NOT NULL,
+                highest_price {real_type} DEFAULT 0.0,
                 status TEXT NOT NULL DEFAULT 'OPEN',
                 created_at TEXT NOT NULL,
                 closed_at TEXT,
@@ -702,11 +703,14 @@ def init_database(db_path: Optional[str] = None) -> None:
                 dict(r)["name"]
                 for r in conn.execute("PRAGMA table_info(paper_bot_positions);").fetchall()
             }
+            if "highest_price" not in existing_paper_pos_cols:
+                conn.execute(f"ALTER TABLE paper_bot_positions ADD COLUMN highest_price {real_type} DEFAULT 0.0;")
             if "buy_reason" not in existing_paper_pos_cols:
                 conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN buy_reason TEXT;")
             if "setup" not in existing_paper_pos_cols:
                 conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN setup TEXT;")
         else:
+            conn.execute(f"ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS highest_price {real_type} DEFAULT 0.0;")
             conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS buy_reason TEXT;")
             conn.execute("ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;")
 

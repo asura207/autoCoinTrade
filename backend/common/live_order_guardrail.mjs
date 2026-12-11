@@ -1421,14 +1421,17 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
         )
         .run(orderUuid || null, nowIso, intentId);
 
+      // 이미 환불/확정 처리된 intent에 대해 trades/bot_positions 중복 INSERT 차단 (fail-closed)
+      if (Number(updIntent?.changes || 0) !== 1) {
+        await rollbackWriteTx(db);
+        return { confirmed: false, alreadyProcessed: true, tradeId: null, positionId: null };
+      }
+
       // 선차감액과 실제 체결 소요액(원금+수수료)의 차액만 정확히 1회 정산
       const freshBot = await db.prepare("SELECT * FROM bots WHERE bot_id = ?").get(botId);
       const curVirtual = Math.max(0, Math.floor(Number(freshBot?.virtual_krw || 0)));
-      let finalVirtual = curVirtual;
-      if (Number(updIntent?.changes || 0) === 1) {
-        const diff = safeReserved - actualSpent; // 양수면 미사용 선차감 잔여분 환불, 음수면 추가 차감
-        finalVirtual = Math.max(0, curVirtual + diff);
-      }
+      const diff = safeReserved - actualSpent; // 양수면 미사용 선차감 잔여분 환불, 음수면 추가 차감
+      const finalVirtual = Math.max(0, curVirtual + diff);
 
       const expPrice = Number(expectedPrice || execPrice);
       const trRes = await db

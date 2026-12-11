@@ -656,7 +656,8 @@ def check_upper_wick_and_overextension(
                 return False, f"Overextension Cap Blocked: VWAP gap +{vwap_gap:.1f}% >= +6.0%"
 
     except Exception as exc:
-        logger.debug("check_upper_wick_and_overextension check error: %s", exc)
+        logger.warning("check_upper_wick_and_overextension check error (fail-closed): %s", exc)
+        return False, f"Filter calculation error (fail-closed): {exc}"
 
     return True, "OK"
 
@@ -1176,6 +1177,7 @@ def execute_buy_order(
     step_level: int = 1,
     db_path: Optional[str] = None,
     buy_reason: str = "",
+    setup: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     매수 주문 실행 및 SQLite 가상 원장(bot_positions, trades, bot_accounts, bots) 원자적 업데이트:
@@ -1392,35 +1394,33 @@ def execute_buy_order(
             conn.execute("BEGIN IMMEDIATE;")
 
             # trades 원장 동기 기록 (Daily Circuit Breaker / 통계 정합성)
-            trade_id = 0
-            try:
-                t_cur = conn.execute(
-                    """
-                    INSERT INTO trades (
-                        bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'HOLDING');
-                    """,
-                    (
-                        norm_bot_id,
-                        ticker,
-                        order_uuid,
-                        executed_price,
-                        vol_str,
-                        math.floor(invest_krw),
-                        now_kst,
-                    ),
-                )
-                trade_id = int(getattr(t_cur.cur, "lastrowid", 0) or 0)
-            except Exception as tr_exc:
-                logger.debug("[%s] Optional trades insert skipped: %s", norm_bot_id, tr_exc)
+            t_cur = conn.execute(
+                """
+                INSERT INTO trades (
+                    bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status, buy_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'HOLDING', ?);
+                """,
+                (
+                    norm_bot_id,
+                    ticker,
+                    order_uuid,
+                    executed_price,
+                    vol_str,
+                    math.floor(invest_krw),
+                    now_kst,
+                    safe_reason,
+                ),
+            )
+            trade_id = int(getattr(t_cur.cur, "lastrowid", 0) or 0)
 
-            # bot_positions 테이블에 신규 포지션 기록 (market + ticker + buy_reason + KST created_at)
+            # bot_positions 테이블에 신규 포지션 기록 (market + ticker + buy_reason + setup + KST created_at)
+            safe_setup = str(setup).strip().upper() if setup else None
             conn.execute(
                 """
                 INSERT INTO bot_positions (
                     bot_id, market, ticker, order_uuid, volume, avg_buy_price,
-                    buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, buy_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?);
+                    buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, buy_reason, setup
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?);
                 """,
                 (
                     norm_bot_id,
@@ -1436,6 +1436,7 @@ def execute_buy_order(
                     step_level,
                     now_kst,
                     safe_reason,
+                    safe_setup,
                 ),
             )
 

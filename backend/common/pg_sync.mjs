@@ -438,9 +438,10 @@ export class PgSyncManager {
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS realized_pnl NUMERIC(20,2);
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS pnl_pct NUMERIC(8,2);
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS buy_reason TEXT;
+          ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS expected_price NUMERIC(20,8);
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS slippage_bps NUMERIC(12,4);
-          ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS atr_sizing_mult NUMERIC(10,4);
+          ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS atr_sizing_mult NUMERIC(10,4) DEFAULT 1.0;
           ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS closing_lock INTEGER NOT NULL DEFAULT 0;
         `);
       } catch {}
@@ -453,8 +454,9 @@ export class PgSyncManager {
              id, bot_id, market, ticker, order_uuid, volume,
              avg_buy_price, buy_amount, buy_fee, trade_id,
              highest_price, step_level, status, created_at, closed_at,
-             sell_order_uuid, sell_price, sell_amount, sell_fee, realized_pnl, pnl_pct, buy_reason
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+             sell_order_uuid, sell_price, sell_amount, sell_fee, realized_pnl, pnl_pct, buy_reason,
+             setup, expected_price, slippage_bps, atr_sizing_mult
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
            ON CONFLICT (order_uuid) DO UPDATE SET
              bot_id = EXCLUDED.bot_id,
              market = EXCLUDED.market,
@@ -473,7 +475,11 @@ export class PgSyncManager {
              sell_fee = EXCLUDED.sell_fee,
              realized_pnl = EXCLUDED.realized_pnl,
              pnl_pct = EXCLUDED.pnl_pct,
-             buy_reason = COALESCE(EXCLUDED.buy_reason, bot_positions.buy_reason)`,
+             buy_reason = COALESCE(EXCLUDED.buy_reason, bot_positions.buy_reason),
+             setup = COALESCE(EXCLUDED.setup, bot_positions.setup),
+             expected_price = COALESCE(EXCLUDED.expected_price, bot_positions.expected_price),
+             slippage_bps = COALESCE(EXCLUDED.slippage_bps, bot_positions.slippage_bps),
+             atr_sizing_mult = COALESCE(EXCLUDED.atr_sizing_mult, bot_positions.atr_sizing_mult)`,
           [
             p.id, p.bot_id, mkt, p.ticker || mkt, p.order_uuid, String(p.volume),
             Number(p.avg_buy_price || 0), Math.floor(Number(p.buy_amount || 0)),
@@ -486,7 +492,11 @@ export class PgSyncManager {
             p.sell_fee !== null && p.sell_fee !== undefined ? Number(p.sell_fee) : null,
             p.realized_pnl !== null && p.realized_pnl !== undefined ? Number(p.realized_pnl) : null,
             p.pnl_pct !== null && p.pnl_pct !== undefined ? Number(p.pnl_pct) : null,
-            p.buy_reason ?? null
+            p.buy_reason ?? null,
+            p.setup ?? null,
+            p.expected_price !== null && p.expected_price !== undefined ? Number(p.expected_price) : null,
+            p.slippage_bps !== null && p.slippage_bps !== undefined ? Number(p.slippage_bps) : null,
+            p.atr_sizing_mult !== null && p.atr_sizing_mult !== undefined ? Number(p.atr_sizing_mult) : null
           ]
         );
       }
@@ -709,14 +719,18 @@ export class PgSyncManager {
             buy_amount BIGINT NOT NULL,
             buy_fee NUMERIC(16,4) NOT NULL DEFAULT 0,
             trade_id BIGINT NOT NULL,
+            highest_price NUMERIC(20,8) DEFAULT 0.0,
             status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
             created_at TIMESTAMP NOT NULL DEFAULT NOW(),
             closed_at TIMESTAMP,
-            buy_reason TEXT
+            buy_reason TEXT,
+            setup TEXT
           );
           ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS buy_reason TEXT;
           ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS sell_reason TEXT;
           ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS buy_reason TEXT;
+          ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS highest_price NUMERIC(20,8) DEFAULT 0.0;
+          ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
         `);
 
         const pTrades = sqliteDb.prepare("SELECT * FROM paper_trades").all();
@@ -761,21 +775,24 @@ export class PgSyncManager {
             `INSERT INTO paper_bot_positions (
                id, bot_id, market, order_uuid, volume,
                avg_buy_price, buy_amount, buy_fee, trade_id,
-               status, created_at, closed_at, buy_reason
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+               highest_price, status, created_at, closed_at, buy_reason, setup
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (order_uuid) DO UPDATE SET
                volume = EXCLUDED.volume,
                avg_buy_price = EXCLUDED.avg_buy_price,
                buy_amount = EXCLUDED.buy_amount,
                buy_fee = EXCLUDED.buy_fee,
+               highest_price = EXCLUDED.highest_price,
                status = EXCLUDED.status,
                closed_at = EXCLUDED.closed_at,
-               buy_reason = COALESCE(EXCLUDED.buy_reason, paper_bot_positions.buy_reason)`,
+               buy_reason = COALESCE(EXCLUDED.buy_reason, paper_bot_positions.buy_reason),
+               setup = COALESCE(EXCLUDED.setup, paper_bot_positions.setup)`,
             [
               p.id, p.bot_id, p.market, p.order_uuid, String(p.volume),
               Number(p.avg_buy_price), Math.floor(Number(p.buy_amount)),
               Number(p.buy_fee || 0), Number(p.trade_id),
-              p.status || "OPEN", p.created_at, p.closed_at ?? null, p.buy_reason ?? null
+              Number(p.highest_price || 0),
+              p.status || "OPEN", p.created_at, p.closed_at ?? null, p.buy_reason ?? null, p.setup ?? null
             ]
           );
         }

@@ -99,8 +99,10 @@ def get_cached_current_price(ticker: str) -> float:
         _PRICE_CACHE[ticker] = {"price": price, "ts": now}
         return price
 
-    # 실패 시 이전 캐시라도 있으면 반환
-    return cached["price"] if cached else 0.0
+    # 실패 시 최대 허용 stale 나이(30초) 이내의 직전 캐시만 반환 (무기한 stale 반환 금지)
+    if cached and (now - cached["ts"] <= 30.0):
+        return cached["price"]
+    return 0.0
 
 
 # [Antigravity-Doc] 역할: 지정 마켓·봉 주기·개수의 OHLCV 캔들 DataFrame을 10초 TTL 캐시로 조회
@@ -129,7 +131,10 @@ def get_cached_ohlcv(
     except Exception as exc:
         logger.debug("MarketHub OHLCV fetch error for %s (%s): %s", ticker, interval, exc)
 
-    return cached["df"].copy() if cached else None
+    # 실패 시 최대 허용 stale 나이(60초) 이내의 직전 캐시만 반환 (무기한 stale 반환 금지)
+    if cached and (now - cached["ts"] <= 60.0):
+        return cached["df"].copy()
+    return None
 
 
 # [Antigravity-Doc] 역할: 업비트 마켓 티커 목록을 5분(300초) TTL 캐시로 조회

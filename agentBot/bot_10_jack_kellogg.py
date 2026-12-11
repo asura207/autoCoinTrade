@@ -250,17 +250,28 @@ def compute_btc_waterfall_context(df_btc_15m: Optional[pd.DataFrame], btc_price:
     대장주(KRW-BTC) 15분봉 실시간 급락 투매(Falling Knife / Waterfall Dump) 감지기 (JS computeBtcWaterfallContext 동기화)
     """
     if df_btc_15m is None or len(df_btc_15m) < 2:
-        return False, ""
-    cur_open = float(df_btc_15m["open"].iloc[-1] or 0.0)
-    cur_close = float(btc_price if btc_price > 0 else df_btc_15m["close"].iloc[-1] or 0.0)
-    cur_high = max(float(df_btc_15m["high"].iloc[-1] or cur_close), cur_close)
-    cur_low = min(float(df_btc_15m["low"].iloc[-1] or cur_close), cur_close)
+        return True, "BTC 15분봉 데이터 없음 - 급락 여부 확인 불가, 역추세 진입 보류"
+    raw_cur_open = df_btc_15m["open"].iloc[-1]
+    raw_cur_close = btc_price if btc_price > 0 else df_btc_15m["close"].iloc[-1]
+    raw_cur_high = df_btc_15m["high"].iloc[-1]
+    raw_cur_low = df_btc_15m["low"].iloc[-1]
+    raw_closed_open = df_btc_15m["open"].iloc[-2]
+    raw_closed_close = df_btc_15m["close"].iloc[-2]
+    if any(pd.isna(v) for v in (raw_cur_open, raw_cur_close, raw_cur_high, raw_cur_low, raw_closed_open, raw_closed_close)):
+        return True, "BTC 15분봉 NaN 데이터 감지 - 급락 여부 확인 불가, 역추세 진입 보류"
+
+    cur_open = float(raw_cur_open or 0.0)
+    cur_close = float(raw_cur_close or 0.0)
+    cur_high = max(float(raw_cur_high or cur_close), cur_close)
+    cur_low = min(float(raw_cur_low or cur_close), cur_close)
+    if cur_open <= 0 or cur_close <= 0:
+        return True, "BTC 15분봉 시가/종가 0 이하 - 역추세 진입 보류"
     cur_range = cur_high - cur_low
-    cur_chg = ((cur_close - cur_open) / cur_open) * 100.0 if cur_open > 0 else 0.0
+    cur_chg = ((cur_close - cur_open) / cur_open) * 100.0
     cur_pos = ((cur_close - cur_low) / cur_range) if cur_range > 0 else 0.5
 
-    closed_open = float(df_btc_15m["open"].iloc[-2] or 0.0)
-    closed_close = float(df_btc_15m["close"].iloc[-2] or 0.0)
+    closed_open = float(raw_closed_open or 0.0)
+    closed_close = float(raw_closed_close or 0.0)
     closed_chg = ((closed_close - closed_open) / closed_open) * 100.0 if closed_open > 0 else 0.0
 
     is_heavy_single = (cur_chg <= -1.2) and (cur_pos < 0.35)
@@ -761,6 +772,7 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                                 step_level=2,
                                 db_path=db_path,
                                 buy_reason=eval_res["reason"],
+                                setup=eval_res.get("setup"),
                             )
                             if buy_res:
                                 available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))
@@ -860,6 +872,7 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                                     step_level=1,
                                     db_path=db_path,
                                     buy_reason=eval_res["reason"],
+                                    setup=eval_res.get("setup"),
                                 )
                                 if buy_res:
                                     available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))

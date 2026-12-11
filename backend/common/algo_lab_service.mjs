@@ -820,13 +820,17 @@ export function evaluateSmartExit({
       (setupVal === "B" ||
         (setupVal !== "A" && (buyReasonStr.includes("반등") || buyReasonStr.includes("Setup B") || inferredBot10Dip)));
     if (normId !== "bot_06" && !isBot10SetupB) {
-      // [Antigravity-Doc] 손익비 개선: 하드 손절을 -1.6×ATR로 타이트화하되 노이즈 휩소 방지를 위해 -1.0% 이하일 때만 발동
-      const hardStopPrice = avgBuy - 1.6 * atr;
+      // [Antigravity-Doc] 손익비 개선: 하드 손절을 -1.6×ATR로 타이트화하되 노이즈 휩소 방지를 위해 -1.0% 이하일 때만 발동,
+      // 또한 ATR이 클 경우 고정 손절(-stopLossPct%)보다 느슨해지지 않도록 더 타이트한 손절선을 적용한다.
+      const atrStopPrice = avgBuy - 1.6 * atr;
+      const fixedStopPctAbs = Math.abs(Number(stopLossPct || 2.5));
+      const fixedStopPrice = avgBuy * (1 - fixedStopPctAbs / 100);
+      const hardStopPrice = Math.max(atrStopPrice, fixedStopPrice);
       if (curPrice <= hardStopPrice && pnlPct <= -1.0) {
         return {
           signal: "SELL",
           exitType: "ATR_HARD_STOP",
-          reason: `동적 ATR 손절(Hard Stop): 진입가 대비 -1.6×ATR(${ko(1.6 * atr)}원) 이탈 (수익률 ${fmt(pnlPct)}%)`,
+          reason: `동적 ATR 손절(Hard Stop): 진입가 대비 -1.6×ATR(${ko(1.6 * atr)}원)/고정손절(-${fmt(fixedStopPctAbs, 1)}%) 이탈 (수익률 ${fmt(pnlPct)}%)`,
         };
       }
     }
@@ -1718,6 +1722,7 @@ const STRATEGIES = {
       return hold("보유 중 (목표 수익/익일 시가 청산 대기)");
     }
     const k = Number(params.k_value ?? 0.3); // 단일 원천: ARENA 시드 k_value=0.3 (README 0.4 / 폴백 0.35 불일치 수정)
+    if (!(d.prevHigh > d.prevLow)) return hold("전일 변동폭 0 (목표가 산출 불가)");
     const target = d.todayOpen + (d.prevHigh - d.prevLow) * k;
     const volMult = Number(params.volume_multiplier ?? 1.2);
     // 데이터 부족 시 통과하지 않는다 (이전: m15 없음 -> volOk=true, ma20 없음 -> trendOk=true).
@@ -1947,7 +1952,7 @@ const STRATEGIES = {
     const h4Aligned = h4.ma5 !== null && h4.ma20 !== null && h4.ma60 !== null && h4.ma5 > h4.ma20 && h4.ma20 > h4.ma60;
     const h4NotBearish = h4.ma20 !== null && h4.ma60 !== null && h4.ma20 >= h4.ma60 * 0.985;
     const trendOk = (dayUpTrend || h4Aligned) && h4NotBearish;
-    const band = Number(params.pullback_band_pct ?? 2.5);
+    const band = Number(params.pullback_band_pct ?? 1.5); // 단일 원천: ARENA 시드 pullback_band_pct=1.5 (이전 폴백 2.5 불일치 수정)
     const gapDay = d.ma20 !== null && d.ma20 !== undefined && d.ma20 > 0 ? pctChange(price, d.ma20) : null; // ma20 없음 시 pctChange가 0을 반환해 눌림목으로 오인하는 것 방지
     const gapH4 = h4.ma20 > 0 ? pctChange(price, h4.ma20) : null; // ma20 없음 시 999 위장값 사용 금지
     const nearDayMa20 = gapDay !== null && gapDay >= -1.5 && gapDay <= band;

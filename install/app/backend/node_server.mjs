@@ -1542,6 +1542,7 @@ export async function initializeDatabase() {
     ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS atr_sizing_mult DOUBLE PRECISION DEFAULT 1.0;
     ALTER TABLE bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
     ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS setup TEXT;
+    ALTER TABLE paper_bot_positions ADD COLUMN IF NOT EXISTS highest_price DOUBLE PRECISION DEFAULT 0.0;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS expected_price DOUBLE PRECISION;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS slippage_bps DOUBLE PRECISION;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS atr_sizing_mult DOUBLE PRECISION DEFAULT 1.0;
@@ -3316,21 +3317,40 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
  * @param {http.IncomingMessage} req
  * @returns {Promise<object>}
  */
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = "";
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
     req.on("data", (chunk) => {
-      body += chunk.toString("utf-8");
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (maxBytes > 0 && totalBytes > maxBytes) {
+        settled = true;
+        const err = new Error(`Request body exceeds limit (${maxBytes} bytes)`);
+        err.statusCode = 413;
+        req.resume();
+        return reject(err);
+      }
+      chunks.push(buf);
     });
     req.on("end", () => {
-      if (!body) return resolve({});
+      if (settled) return;
+      settled = true;
+      if (totalBytes === 0) return resolve({});
       try {
-        resolve(JSON.parse(body));
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
       } catch (e) {
+        e.statusCode = 400;
         reject(e);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -9086,18 +9106,43 @@ const server = http.createServer(async (req, res) => {
     const updateBotMatch = pathname.match(/^\/api\/bots\/([^/]+)$/);
     if (updateBotMatch && req.method === "PUT") {
       const botId = updateBotMatch[1];
+      const existingBot = (await getBots()).find((b) => b.bot_id === botId);
+      if (!existingBot) {
+        return sendJson(res, 404, { success: false, message: `존재하지 않는 봇입니다: ${botId}` });
+      }
       const body = await readJsonBody(req);
+      const rawSl = body.stop_loss_pct !== undefined ? Number(body.stop_loss_pct) : Number(existingBot.stop_loss_pct ?? 3.0);
+      const rawTp = body.take_profit_pct !== undefined ? Number(body.take_profit_pct) : Number(existingBot.take_profit_pct ?? 5.0);
+      const rawMinVol = body.min_volume_krw !== undefined ? Number(body.min_volume_krw) : Number(existingBot.min_volume_krw ?? 0);
+      if (!Number.isFinite(rawSl) || Math.abs(rawSl) < 0.1 || Math.abs(rawSl) > 50) {
+        return sendJson(res, 400, { success: false, message: "stop_loss_pct는 0.1 ~ 50 사이의 유효한 숫자여야 합니다." });
+      }
+      if (!Number.isFinite(rawTp) || rawTp < 0.1 || rawTp > 50) {
+        return sendJson(res, 400, { success: false, message: "take_profit_pct는 0.1 ~ 50 사이의 유효한 숫자여야 합니다." });
+      }
+      if (!Number.isFinite(rawMinVol) || rawMinVol < 0) {
+        return sendJson(res, 400, { success: false, message: "min_volume_krw는 0 이상의 유효한 숫자여야 합니다." });
+      }
+      const cfgInput = body.config !== undefined ? body.config : existingBot.config || {};
+      if (cfgInput === null || typeof cfgInput !== "object" || Array.isArray(cfgInput)) {
+        return sendJson(res, 400, { success: false, message: "config는 유효한 JSON 객체여야 합니다." });
+      }
+      for (const [k, v] of Object.entries(cfgInput)) {
+        if (typeof v === "number" && !Number.isFinite(v)) {
+          return sendJson(res, 400, { success: false, message: `config.${k} 값이 유효한 숫자가 아닙니다.` });
+        }
+      }
       const now = nowKSTString();
       await db.prepare(`
         UPDATE bots
         SET nickname = ?, min_volume_krw = ?, stop_loss_pct = ?, take_profit_pct = ?, config_json = ?, updated_at = ?
         WHERE bot_id = ?
       `).run(
-        String(body.nickname || "").trim(),
-        Math.floor(Number(body.min_volume_krw || 0)),
-        Number(body.stop_loss_pct || 3.0),
-        Number(body.take_profit_pct || 5.0),
-        JSON.stringify(body.config || {}),
+        String(body.nickname !== undefined ? body.nickname : existingBot.nickname || "").trim(),
+        Math.floor(rawMinVol),
+        Math.abs(rawSl),
+        rawTp,
+        JSON.stringify(cfgInput),
         now,
         botId
       );
@@ -9956,7 +10001,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/settings/import-json" && req.method === "POST") {
-      const payload = await readJsonBody(req);
+      const payload = await readJsonBody(req, 5 * 1024 * 1024);
       if (!payload || !Array.isArray(payload.bots) || !Array.isArray(payload.trades)) {
         return sendJson(res, 400, { detail: "유효하지 않은 마이그레이션 JSON 형식입니다." });
       }
@@ -9987,6 +10032,8 @@ const server = http.createServer(async (req, res) => {
           const importedKeys = new Set();
           for (const s of payload.system_settings || []) {
             if (!s?.key) continue;
+            // 민감 비밀키(entry_code, auth_session_secret, gemini_api_key 등)는 Import를 통한 평문 덮어쓰기 차단
+            if (preservedSecretKeys.has(s.key)) continue;
             importedKeys.add(s.key);
             await db.prepare("INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)").run(
               s.key,
@@ -10398,6 +10445,9 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { success: false, message: `존재하지 않는 봇입니다: ${botId}` });
         }
         const params = body.params || {};
+        if (typeof params !== "object" || Array.isArray(params)) {
+          return sendJson(res, 400, { success: false, message: "params는 유효한 JSON 객체여야 합니다." });
+        }
         const nextStopLoss =
           params.stop_loss_pct !== undefined
             ? Math.abs(Number(params.stop_loss_pct))
@@ -10406,9 +10456,21 @@ const server = http.createServer(async (req, res) => {
           params.take_profit_pct !== undefined
             ? Math.abs(Number(params.take_profit_pct))
             : Number(targetBot.take_profit_pct || 4.5);
+        if (!Number.isFinite(nextStopLoss) || nextStopLoss < 0.1 || nextStopLoss > 50) {
+          return sendJson(res, 400, { success: false, message: "stop_loss_pct는 0.1 ~ 50 사이의 유효한 숫자여야 합니다." });
+        }
+        if (!Number.isFinite(nextTakeProfit) || nextTakeProfit < 0.1 || nextTakeProfit > 50) {
+          return sendJson(res, 400, { success: false, message: "take_profit_pct는 0.1 ~ 50 사이의 유효한 숫자여야 합니다." });
+        }
         const mergedCfg = { ...(targetBot.config || {}) };
         for (const [k, v] of Object.entries(params)) {
           if (k !== "stop_loss_pct" && k !== "take_profit_pct") {
+            if (typeof v === "number" && !Number.isFinite(v)) {
+              return sendJson(res, 400, { success: false, message: `params.${k} 값이 유효한 숫자가 아닙니다.` });
+            }
+            if (typeof v === "string" && v.trim() !== "" && Number.isNaN(Number(v)) && k.endsWith("_pct")) {
+              return sendJson(res, 400, { success: false, message: `params.${k} 값이 유효한 숫자가 아닙니다.` });
+            }
             mergedCfg[k] = v;
           }
         }
@@ -10538,7 +10600,8 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { detail: "Not Found" });
   } catch (err) {
-    return sendJson(res, 500, { detail: err.message });
+    const status = Number(err?.statusCode || 500);
+    return sendJson(res, status, { detail: err.message });
   }
 });
 
@@ -11255,11 +11318,12 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
         "SELECT COALESCE(SUM(buy_amount), 0) AS invested FROM paper_bot_positions WHERE bot_id = ? AND status = 'OPEN'"
       )
       .get(bot.bot_id);
-    const newVirtualKrw = Math.max(0, Math.floor(Number(latestBot.allocated_capital || 0) - Number(inv?.invested || 0)));
+    const paperBaseCap = Number(latestBot.paper_initial_capital || latestBot.allocated_capital || 0);
+    const newPaperVirtualKrw = Math.max(0, Math.floor(paperBaseCap - Number(inv?.invested || 0)));
 
-    await db.prepare("UPDATE bots SET virtual_krw = ?, last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-      newVirtualKrw,
-      `[가상체결] ${market} ${bestBidPrice.toLocaleString("ko-KR")}원 매수 체결 (${actualBuyAmount.toLocaleString("ko-KR")}원 / 가상잔고 ${newVirtualKrw.toLocaleString("ko-KR")}원)`,
+    await db.prepare("UPDATE bots SET paper_virtual_krw = ?, last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
+      newPaperVirtualKrw,
+      `[가상체결] ${market} ${bestBidPrice.toLocaleString("ko-KR")}원 매수 체결 (${actualBuyAmount.toLocaleString("ko-KR")}원 / 가상잔고 ${newPaperVirtualKrw.toLocaleString("ko-KR")}원)`,
       now,
       bot.bot_id
     );
@@ -11403,9 +11467,21 @@ export async function executeBotBuyOrder(bot, market, orderKrw, currentPrice, bu
       });
 
       if (resp.status >= 400 && resp.status < 500) {
-        // 명확한 4xx 거절: 업비트에 주문 미생성 확정 -> FAILED_NOT_CREATED 및 선차감 원화 정확히 1회 환불
         const errData = await resp.json().catch(() => ({}));
+        const errName = String(errData?.error?.name || "").trim();
         const errMsg = errData?.error?.message || `HTTP ${resp.status}`;
+        if (resp.status === 429 || errName === "duplicated_identifier") {
+          // 429(레이트 리밋) 및 400 duplicated_identifier는 업비트 생성 여부를 단정할 수 없으므로 환불 금지 -> UNKNOWN_TIMEOUT 정산 위임
+          console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] 업비트 불확실 4xx (HTTP ${resp.status}, ${errName || "rate_limit"}) -> UNKNOWN_TIMEOUT 잠금: ${errMsg}`);
+          await markLiveIntentUnknownTimeout(
+            db,
+            { intentId, botId: bot.bot_id, market, errorMessage: `Upbit uncertain 4xx(${resp.status}/${errName}): ${errMsg}` },
+            guardrailTxDeps
+          );
+          markBotDiagnosticStatus(bot.bot_id);
+          return false;
+        }
+        // 명확한 4xx 거절: 업비트에 주문 미생성 확정 -> FAILED_NOT_CREATED 및 선차감 원화 정확히 1회 환불
         console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] 업비트 4xx 주문 거절 (HTTP ${resp.status}): ${errMsg}`);
         await refundFailedOrCanceledBuyIntentAtomic(
           db,
@@ -11865,6 +11941,7 @@ export async function settleLiveSellOrderInDb({
     try {
       await beginWriteTx(db);
 
+    let closedCount = 0;
     for (const p of targetPositions) {
       const pBuyAmt = Math.max(0, Number(p.buy_amount || 0));
       const pBuyFee = Math.max(0, Number(p.buy_fee || 0));
@@ -11874,13 +11951,15 @@ export async function settleLiveSellOrderInDb({
       const posNetProceeds = Math.max(0, posSellAmount - posSellFee);
       const posProfitKrw = Math.floor(posNetProceeds - pBuyAmt - pBuyFee);
       const posProfitPct = pBuyAmt > 0 ? Number(((posProfitKrw / pBuyAmt) * 100).toFixed(2)) : 0;
-      totalProfitKrw += posProfitKrw;
 
-      await db.prepare("UPDATE bot_positions SET status = 'CLOSED', closed_at = ? WHERE id = ? AND bot_id = ?").run(
-        now,
-        p.id,
-        bot.bot_id
-      );
+      const closeRes = await db
+        .prepare("UPDATE bot_positions SET status = 'CLOSED', closed_at = ? WHERE id = ? AND bot_id = ? AND status = 'OPEN'")
+        .run(now, p.id, bot.bot_id);
+      if (Number(closeRes?.changes || 0) === 0) {
+        continue;
+      }
+      closedCount++;
+      totalProfitKrw += posProfitKrw;
       if (p.trade_id) {
         await db.prepare(`
           UPDATE trades
@@ -11888,6 +11967,12 @@ export async function settleLiveSellOrderInDb({
           WHERE id = ? AND bot_id = ?
         `).run(sellUuid, Number(sellPrice), p.volume, posSellAmount, now, posProfitKrw, posProfitPct, reasonLabel || null, p.trade_id, bot.bot_id);
       }
+    }
+
+    // 멱등성 가드: 이미 CLOSED 처리된 포지션에 대한 중복 정산 호출이면 잔고/손익 이중 반영 스킵
+    if (closedCount === 0) {
+      await commitWriteTx(db);
+      return;
     }
 
     try {
@@ -12292,16 +12377,17 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
       `).run(sellUuid, Number(sellPrice), String(p.volume), posGrossFunds, now, profitKrw, profitPct, p.trade_id);
     }
 
-    const latestBot = await db.prepare("SELECT allocated_capital FROM bots WHERE bot_id = ?").get(bot.bot_id);
+    const latestBot = await db.prepare("SELECT paper_initial_capital, allocated_capital FROM bots WHERE bot_id = ?").get(bot.bot_id);
     const inv = await db
       .prepare(
         "SELECT COALESCE(SUM(buy_amount), 0) AS invested FROM paper_bot_positions WHERE bot_id = ? AND status = 'OPEN'"
       )
       .get(bot.bot_id);
-    const newVirtualKrw = Math.max(0, Math.floor(Number(latestBot?.allocated_capital || 0) - Number(inv?.invested || 0)));
+    const paperBaseCap = Number(latestBot?.paper_initial_capital || latestBot?.allocated_capital || 0);
+    const newPaperVirtualKrw = Math.max(0, Math.floor(paperBaseCap - Number(inv?.invested || 0)));
 
-    await db.prepare("UPDATE bots SET virtual_krw = ?, last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-      newVirtualKrw,
+    await db.prepare("UPDATE bots SET paper_virtual_krw = ?, last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
+      newPaperVirtualKrw,
       `[가상체결] ${currentPos.market} ${reasonLabel} 매도 체결 (${totalProfitKrw >= 0 ? "+" : ""}${totalProfitKrw.toLocaleString("ko-KR")}원 / ${targetPositions.length}건 통합)`,
       now,
       bot.bot_id
@@ -12674,7 +12760,17 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
 
     if (resp.status >= 400 && resp.status < 500) {
       const errData = await resp.json().catch(() => ({}));
+      const errName = String(errData?.error?.name || "").trim();
       const errMsg = errData?.error?.message || `HTTP ${resp.status}`;
+      if (resp.status === 429 || errName === "duplicated_identifier") {
+        console.warn(`[LiveSellSkip][${bot.bot_id}][${currentPos.market}] 업비트 매도 불확실 4xx (HTTP ${resp.status}, ${errName || "rate_limit"}) -> UNKNOWN_TIMEOUT 잠금: ${errMsg}`);
+        await markLiveIntentUnknownTimeout(
+          db,
+          { intentId: sellIntentId, botId: bot.bot_id, market: currentPos.market, errorMessage: `Sell uncertain 4xx(${resp.status}/${errName}): ${errMsg}` },
+          sellGuardrailDeps
+        );
+        return false;
+      }
       console.warn(`[LiveSellSkip][${bot.bot_id}][${currentPos.market}] 업비트 매도 4xx 거절 (HTTP ${resp.status}): ${errMsg}`);
       await releaseFailedSellIntentAtomic(
         db,
@@ -12721,8 +12817,9 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
     sellUuid = orderData.uuid;
     await markLiveIntentSubmitted(db, { intentId: sellIntentId, upbitOrderUuid: sellUuid }, sellGuardrailDeps);
 
-    // 매도 주문 체결 상세 조회 (GET /v1/order?uuid=...)
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // 매도 주문 체결 상세 조회 (GET /v1/order?uuid=...) — state done/cancel + 실체결 금액 확정 확인
+    let sellConfirmed = false;
+    for (let attempt = 0; attempt < 5; attempt++) {
       if (sellPollIntervalMs > 0) await new Promise((r) => setTimeout(r, sellPollIntervalMs));
       try {
         const qParams = { uuid: sellUuid };
@@ -12736,10 +12833,12 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
         });
         if (oResp.status === 200) {
           const oDetail = await oResp.json();
+          const oState = String(oDetail.state || "").toLowerCase();
           const tradesArr = Array.isArray(oDetail.trades) ? oDetail.trades : [];
           const fundsSum = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);
           const execSellVol = Number(oDetail.executed_volume || 0);
-          if (fundsSum > 0) {
+          const isTerminalState = !oState || oState === "done" || oState === "cancel";
+          if (isTerminalState && fundsSum > 0) {
             actualTotalFunds = Math.max(0, Math.floor(fundsSum) - cleanseTopupCostKrw);
             if (execSellVol > 0) {
               executedSellAvgPrice = normalizeExecPrice(fundsSum / execSellVol, sellPrice);
@@ -12748,12 +12847,22 @@ export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, opti
               const totalPaidFee = Math.ceil(Number(oDetail.paid_fee || actualTotalFee));
               actualTotalFee = cleanseTopupCostKrw > 0 ? Math.max(1, Math.floor(actualTotalFunds * 0.0005)) : totalPaidFee;
             }
+            sellConfirmed = true;
             break;
           }
         }
       } catch (sellPollErr) {
         console.warn(`[LiveSellPoll][${bot.bot_id}][${currentPos.market}] 매도 체결 상세 조회 오류:`, sellPollErr?.message || sellPollErr);
       }
+    }
+    if (!sellConfirmed) {
+      console.warn(`[LiveSellSkip][${bot.bot_id}][${currentPos.market}] 매도 체결 미확정(uuid=${sellUuid}) -> UNKNOWN_TIMEOUT 정산 대기`);
+      await markLiveIntentUnknownTimeout(
+        db,
+        { intentId: sellIntentId, botId: bot.bot_id, market: currentPos.market, errorMessage: `Sell fill unconfirmed after poll (uuid=${sellUuid})` },
+        sellGuardrailDeps
+      );
+      return false;
     }
   } catch (err) {
     console.warn(`[LiveSellSkip][${bot.bot_id}][${currentPos.market}] 업비트 매도 네트워크 예외 (${err.name || "Error"}: ${err.message}) -> UNKNOWN_TIMEOUT 잠금`);

@@ -886,7 +886,8 @@ def _call_gemini_api_with_model(
         for model in candidate_models:
             if model in unavailable_404:
                 continue
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            headers = {"x-goog-api-key": str(gemini_key)}
             gen_cfg: Dict[str, Any] = {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
@@ -905,10 +906,10 @@ def _call_gemini_api_with_model(
                 "generationConfig": gen_cfg,
             }
             try:
-                resp = requests.post(url, json=payload, timeout=55.0)
+                resp = requests.post(url, headers=headers, json=payload, timeout=55.0)
                 if resp.status_code == 400 and use_no_thinking and "thinking" in (resp.text or "").lower():
                     gen_cfg.pop("thinkingConfig", None)
-                    resp = requests.post(url, json=payload, timeout=55.0)
+                    resp = requests.post(url, headers=headers, json=payload, timeout=55.0)
                 if resp.status_code == 200:
                     result = resp.json()
                     candidates = result.get("candidates", [])

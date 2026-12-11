@@ -379,6 +379,7 @@ export async function fetchAndCacheHistoricalCandles(
       })
     );
   }
+  synth._isSynthetic = true;
   return synth;
 }
 
@@ -689,7 +690,7 @@ export function simulateBarByBarBacktest({
       for (const p of openPositions) {
         const pnlPct = ((price - p.avg_buy_price) / p.avg_buy_price) * 100;
         const posSl = normId === "bot_06" ? -9.0 : -Math.abs(slPct);
-        const posTp = normId === "bot_06" ? 1.8 : Math.abs(tpPct);
+        const posTp = Math.abs(tpPct);
         if (pnlPct <= posSl) {
           toSell.push(p);
           exitReason = `손절 기준(${posSl.toFixed(1)}%) 도달 (${pnlPct.toFixed(2)}%)`;
@@ -1197,10 +1198,12 @@ export async function runHistoricalBacktest(db, options = {}) {
     );
 
   const runId = Number(ins?.lastInsertRowid || 0);
+  const isSyntheticData = Boolean(candles?._isSynthetic || dayCandles?._isSynthetic);
   return {
     success: true,
     id: runId,
     run_id: runId,
+    synthetic_data: isSyntheticData,
     ...mainResult,
     walk_forward: walkForward,
     created_at: now,

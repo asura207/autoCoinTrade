@@ -99,8 +99,10 @@ export function getOrCreateMasterKeyMaterial(options = {}) {
     } catch {}
     return generated;
   } catch (err) {
-    // 파일 시스템 쓰기 불가 예외 시 프로세스 고정 폴백 시드
-    return `fallback-host-key-${os.hostname?.() || "local"}-${ROOT_DIR}`;
+    // 예측 가능한 호스트명 폴백(및 미임포트 os ReferenceError) 금지 — fail-closed
+    throw new Error(
+      `[CryptoVault] Failed to read or create vault master key (${keyFilePath}): ${err?.message || err}. Set AUTOCOIN_MASTER_KEY environment variable.`
+    );
   }
 }
 

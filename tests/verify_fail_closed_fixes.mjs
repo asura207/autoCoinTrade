@@ -238,4 +238,31 @@ check("bot_06 3rd split respects custom grid_step_2_pct - grid_step_1_pct", () =
   assert.equal(sigBuy.splitIndex, 3);
 });
 
+// 12. D11: bot_01 전일 레인지 0 (prevHigh === prevLow) 시 진입 차단
+check("bot_01 blocks entry when previous day range is zero", () => {
+  const ind = {
+    day: { todayOpen: 1000, prevHigh: 1000, prevLow: 1000, ma20: 950 },
+    m15: { volSurge5: 2.0, cur: { opening_price: 1000, high_price: 1005, low_price: 999, trade_price: 1005 }, ema20: 1000, vwap: 1000 },
+    mtf: { htfStronglyBearish: false },
+  };
+  const sig = evaluateStrategy("bot_01", { market: "KRW-BTC", price: 1005 }, ind, [], { isLive: true, enforceMtf: false });
+  assert.equal(sig.signal, "HOLD");
+});
+
+// 13. D15: evaluateSmartExit ATR 하드손절이 고정 손절보다 느슨해지지 않도록 더 타이트한 손절 적용
+check("evaluateSmartExit enforces tighter of ATR stop and fixed stopLossPct", () => {
+  // ATR=30 (3%), 1.6*ATR = 48 (952원, -4.8%) vs fixedStop=2.5% (975원) -> 970원(-3.0%)에서 손절 발동해야 함
+  const exit = evaluateSmartExit({
+    botId: "bot_01",
+    position: { id: 1, avg_buy_price: 1000 },
+    currentPrice: 970,
+    indicators: { m15: { atr14: 30 } },
+    peakPrice: 1000,
+    isLive: true,
+    stopLossPct: 2.5,
+  });
+  assert.equal(exit?.signal, "SELL");
+  assert.equal(exit?.exitType, "ATR_HARD_STOP");
+});
+
 console.log(`\n=== Fail-Closed Fixes: ${results.length}/${results.length} PASS ===`);
