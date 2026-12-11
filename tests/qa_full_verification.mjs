@@ -281,11 +281,38 @@ async function runHttpE2eSuite() {
       body: JSON.stringify({ code: "mySecret99!" }),
     });
     assert.equal(postImportLogin.status, 200, "JSON import must preserve custom entry_code secret");
+    const postLoginCookie = (postImportLogin.headers.get("set-cookie") || "").split(";")[0];
+
+    // S11: GET /api/ai/stream-analyze must be blocked (POST-only)
+    const getStreamResp = await fetch(`${baseUrl}/api/ai/stream-analyze`, {
+      method: "GET",
+      headers: { Cookie: postLoginCookie },
+    });
+    assert.equal(getStreamResp.status, 404, "GET /api/ai/stream-analyze must be disallowed (POST-only)");
+
+    // C5: PUT /api/bots/bot_01 with NaN stop_loss_pct must return 400
+    const badBotPut = await fetch(`${baseUrl}/api/bots/bot_01`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: postLoginCookie },
+      body: JSON.stringify({ stop_loss_pct: "abc", take_profit_pct: 5 }),
+    });
+    assert.equal(badBotPut.status, 400, "PUT /api/bots/:botId must reject NaN stop_loss_pct with 400");
+
+    // S8: POST /api/auth/logout must invalidate previously issued session cookie on server
+    const logoutResp = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: postLoginCookie },
+    });
+    assert.equal(logoutResp.status, 200, "Logout must succeed");
+    const staleCookieCheck = await fetch(`${baseUrl}/api/bots`, {
+      headers: { Cookie: postLoginCookie },
+    });
+    assert.equal(staleCookieCheck.status, 401, "Old session cookie must be rejected on server after logout");
 
     record(
       "HttpApiE2E",
-      "Auth/PaperMode/Statistics/ImportSecrets",
-      "401 gate, default ㄴ새차 -> custom lockout, paper_virtual_krw, ISO W01, cumulative_profit, secret preservation"
+      "Auth/PaperMode/Statistics/ImportSecrets/LogoutRevoke",
+      "401 gate, logout server-side revoke, POST-only SSE, NaN PUT 400, paper_virtual_krw, ISO W01, secret preservation"
     );
   } finally {
     child.kill("SIGTERM");

@@ -1745,15 +1745,23 @@ async function initVapidKeys() {
 
     if (pubRow?.value && privRow?.value) {
       vapidPublicKey = pubRow.value;
-      vapidPrivateKey = privRow.value;
+      vapidPrivateKey = decryptSecret(String(privRow.value));
+      // 레거시 평문 VAPID 비밀키를 발견하면 볼트 암호문으로 자동 승격
+      if (vapidPrivateKey && !isEncryptedSecret(String(privRow.value))) {
+        try {
+          await db
+            .prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('vapid_private_key', ?, ?)")
+            .run(encryptSecret(vapidPrivateKey), nowKSTString());
+        } catch {}
+      }
     } else {
       const keys = webpush.generateVAPIDKeys();
       vapidPublicKey = keys.publicKey;
       vapidPrivateKey = keys.privateKey;
       const nowStr = nowKSTString();
       await db.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('vapid_public_key', ?, ?)").run(vapidPublicKey, nowStr);
-      await db.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('vapid_private_key', ?, ?)").run(vapidPrivateKey, nowStr);
-      console.log("[WebPush] New VAPID keys generated and stored in system_settings.");
+      await db.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('vapid_private_key', ?, ?)").run(encryptSecret(vapidPrivateKey), nowStr);
+      console.log("[WebPush] New VAPID keys generated and encrypted in system_settings.");
     }
 
     webpush.setVapidDetails(
@@ -3118,13 +3126,35 @@ function parseRequestCookies(req) {
  * @param {string} entryCode
  * @returns {string}
  */
-function createSignedSessionToken(entryCode) {
+async function getSessionVersion() {
+  try {
+    const raw = await getSetting("auth_session_version", "1");
+    const v = Math.floor(Number(raw || 1));
+    return Number.isFinite(v) && v >= 1 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+async function bumpSessionVersion() {
+  const cur = await getSessionVersion();
+  const next = cur + 1;
+  try {
+    await getDb()
+      .prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('auth_session_version', ?, ?)")
+      .run(String(next), nowKSTString());
+  } catch {}
+  return next;
+}
+
+function createSignedSessionToken(entryCode, sessionVersion = 1) {
   const nowMs = Date.now();
   const payload = {
     iat: nowMs,
     exp: nowMs + SESSION_TTL_MS,
     kst_date: todayDateString(),
     v: entryCodeVersionTag(entryCode),
+    sv: Number(sessionVersion || 1),
     nonce: crypto.randomBytes(8).toString("hex"),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -3133,12 +3163,13 @@ function createSignedSessionToken(entryCode) {
 }
 
 /**
- * [Antigravity-Doc] 세션 토큰의 HMAC 서명, 만료시각(`exp`), 당일 KST 날짜(`kst_date`), 입장 코드 버전을 모두 검증한다.
+ * [Antigravity-Doc] 세션 토큰의 HMAC 서명, 만료시각(`exp`), 당일 KST 날짜(`kst_date`), 입장 코드 버전, 서버 세션 버전(`sv`)을 모두 검증한다.
  * @param {string} token
  * @param {string} entryCode
+ * @param {number} [sessionVersion=1]
  * @returns {boolean}
  */
-function verifySignedSessionToken(token, entryCode) {
+function verifySignedSessionToken(token, entryCode, sessionVersion = 1) {
   if (!token || typeof token !== "string") return false;
   const parts = token.split(".");
   if (parts.length !== 2) return false;
@@ -3156,6 +3187,7 @@ function verifySignedSessionToken(token, entryCode) {
     if (Number(payload.exp || 0) <= Date.now()) return false;
     if (String(payload.kst_date || "") !== todayDateString()) return false;
     if (!timingSafeEqualText(payload.v || "", entryCodeVersionTag(entryCode))) return false;
+    if (Number(payload.sv || 1) !== Number(sessionVersion || 1)) return false;
     return true;
   } catch {
     return false;
@@ -3163,20 +3195,24 @@ function verifySignedSessionToken(token, entryCode) {
 }
 
 /**
- * [Antigravity-Doc] `Set-Cookie` 헤더 문자열을 생성한다 (HTTPS/리버스프록시 감지 시 `Secure` 속성 자동 부여).
+ * [Antigravity-Doc] `Set-Cookie` 헤더 문자열을 생성한다 (TRUST_PROXY 활성 시 리버스프록시 HTTPS 또는 직접 TLS 감지 시 `Secure` 속성 부여).
  * @param {http.IncomingMessage} req
  * @param {string} token
  * @param {number} [maxAgeSec=86400]
  * @returns {string}
  */
 function buildSessionCookieHeader(req, token, maxAgeSec = 86400) {
-  const xfProto = String(req.headers?.["x-forwarded-proto"] || "").toLowerCase();
+  const trustProxy =
+    String(process.env.TRUST_PROXY || "").trim().toLowerCase() === "true" ||
+    String(process.env.TRUST_DOCKER_PROXY || "").trim().toLowerCase() === "true" ||
+    fs.existsSync("/.dockerenv");
+  const xfProto = trustProxy ? String(req.headers?.["x-forwarded-proto"] || "").toLowerCase() : "";
   const isHttps = xfProto.split(",")[0]?.trim() === "https" || Boolean(req.socket?.encrypted);
   return `${SESSION_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${isHttps ? "; Secure" : ""}`;
 }
 
 /**
- * [Antigravity-Doc] 요청 쿠키의 세션 토큰이 현재 유효한 입장 코드로 서명되었는지 비동기 검증한다.
+ * [Antigravity-Doc] 요청 쿠키의 세션 토큰이 현재 유효한 입장 코드 및 서버 세션 버전으로 서명되었는지 비동기 검증한다.
  * @param {http.IncomingMessage} req
  * @returns {Promise<boolean>}
  */
@@ -3185,7 +3221,8 @@ async function isRequestAuthenticated(req) {
   const token = cookies[SESSION_COOKIE_NAME];
   if (!token) return false;
   const effectiveCode = await getEffectiveEntryCode();
-  return verifySignedSessionToken(token, effectiveCode);
+  const sessionVersion = await getSessionVersion();
+  return verifySignedSessionToken(token, effectiveCode, sessionVersion);
 }
 
 /**
@@ -3215,10 +3252,11 @@ function isPrivateDockerBridgeIp(ipStr) {
 function getClientIpForAuth(req) {
   const rawRemote = String(req.socket?.remoteAddress || "127.0.0.1");
   const isLoopback = rawRemote === "127.0.0.1" || rawRemote === "::1" || rawRemote === "::ffff:127.0.0.1";
+  const trustProxy = String(process.env.TRUST_PROXY || "").trim().toLowerCase() === "true";
   const trustDockerProxy =
     String(process.env.TRUST_DOCKER_PROXY || "").trim().toLowerCase() === "true" ||
     fs.existsSync("/.dockerenv");
-  const isTrustedProxy = isLoopback || (trustDockerProxy && isPrivateDockerBridgeIp(rawRemote));
+  const isTrustedProxy = (trustProxy && isLoopback) || (trustDockerProxy && isPrivateDockerBridgeIp(rawRemote));
   if (isTrustedProxy) {
     const cfIp = String(req.headers?.["cf-connecting-ip"] || "").trim();
     if (cfIp) return cfIp;
@@ -3226,6 +3264,22 @@ function getClientIpForAuth(req) {
     if (xff) return xff.replace(/^::ffff:/, "");
   }
   return rawRemote.replace(/^::ffff:/, "");
+}
+
+const setupRateLimitMap = new Map();
+function checkSetupRateLimit(clientIp, maxRequests = 20, windowMs = 10 * 60 * 1000) {
+  const now = Date.now();
+  const key = String(clientIp || "unknown");
+  const rec = setupRateLimitMap.get(key);
+  if (!rec || now >= rec.resetAt) {
+    setupRateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
+    return { blocked: false, retryAfterSec: 0 };
+  }
+  rec.count += 1;
+  if (rec.count > maxRequests) {
+    return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)) };
+  }
+  return { blocked: false, retryAfterSec: 0 };
 }
 
 /**
@@ -3816,7 +3870,7 @@ async function getLatestAiBriefing() {
     console.warn("[getLatestAiBriefing] Failed to fetch market_regime_filter:", err.message);
   }
   const apiKey = await getGeminiApiKey();
-  const maskedKey = apiKey ? `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}` : "";
+  const maskedKey = apiKey ? `${apiKey.slice(0, 4)}••••` : "";
   const quota = await getGeminiQuotaStatus();
   const ollama = await checkOllamaStatus();
   const modelMeta = await loadDualAiModelMeta(db);
@@ -3846,7 +3900,7 @@ async function getLatestAiNewsBriefing() {
   const db = getDb();
   const row = await db.prepare("SELECT * FROM ai_news_briefings ORDER BY id DESC LIMIT 1").get();
   const apiKey = await getGeminiApiKey();
-  const maskedKey = apiKey ? `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}` : "";
+  const maskedKey = apiKey ? `${apiKey.slice(0, 4)}••••` : "";
   const quota = await getGeminiQuotaStatus();
   const ollama = await checkOllamaStatus();
   return {
@@ -8082,10 +8136,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/auth/logout" && req.method === "POST") {
+      await bumpSessionVersion();
       return sendJson(
         res,
         200,
-        { ok: true, authenticated: false, message: "로그아웃되었습니다." },
+        { ok: true, authenticated: false, message: "로그아웃되었습니다. (기존 세션이 서버에서 무효화되었습니다)" },
         { "Set-Cookie": buildSessionCookieHeader(req, "", 0) }
       );
     }
@@ -8125,7 +8180,8 @@ const server = http.createServer(async (req, res) => {
           : rawInputCode;
       if (normalizedInputCode && timingSafeEqualText(normalizedInputCode, expected)) {
         authFailedAttemptsByIp.delete(clientIp);
-        const token = createSignedSessionToken(expected);
+        const sessionVersion = await getSessionVersion();
+        const token = createSignedSessionToken(expected, sessionVersion);
         return sendJson(
           res,
           200,
@@ -8220,6 +8276,17 @@ const server = http.createServer(async (req, res) => {
         pathname === "/api/setup/test-keys" ||
         pathname === "/api/setup/test-ai" ||
         pathname === "/api/setup/complete";
+      if (isOnboardingMutation) {
+        const setupLimit = checkSetupRateLimit(getClientIpForAuth(req));
+        if (setupLimit.blocked) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: "셋업 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.", retry_after_sec: setupLimit.retryAfterSec },
+            { "Retry-After": String(setupLimit.retryAfterSec) }
+          );
+        }
+      }
       const allowOnboardingUnauth = isOnboardingMutation && !isConfigured;
       if (!authed && !allowOnboardingUnauth) {
         return sendJson(res, 401, {
@@ -8699,7 +8766,7 @@ const server = http.createServer(async (req, res) => {
         await startBackgroundWorkers();
       }
 
-      const setupToken = createSignedSessionToken(entryCode);
+      const setupToken = createSignedSessionToken(entryCode, await getSessionVersion());
       return sendJson(
         res,
         200,
@@ -8845,7 +8912,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         success: true,
         has_key: !!key,
-        masked_key: key ? `${key.slice(0, 6)}...${key.slice(-4)}` : "",
+        masked_key: key ? `${key.slice(0, 4)}••••` : "",
         quota: await getGeminiQuotaStatus(),
       });
     }
@@ -8856,7 +8923,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, statusCode, result);
     }
 
-    if (pathname === "/api/ai/stream-analyze" && (req.method === "POST" || req.method === "GET")) {
+    if (pathname === "/api/ai/stream-analyze" && req.method === "POST") {
       return generateAiMarketAnalysisStream(req, res);
     }
 
@@ -8871,7 +8938,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, statusCode, result);
     }
 
-    if (pathname === "/api/ai/stream-news-analyze" && (req.method === "POST" || req.method === "GET")) {
+    if (pathname === "/api/ai/stream-news-analyze" && req.method === "POST") {
       return generateAiNewsAnalysisStream(req, res);
     }
 
@@ -9958,7 +10025,7 @@ const server = http.createServer(async (req, res) => {
           console.warn("[pgSync] entry_code 동기화 실패:", e.message);
         }
       }
-      const refreshedToken = createSignedSessionToken(newCode);
+      const refreshedToken = createSignedSessionToken(newCode, await getSessionVersion());
       return sendJson(
         res,
         200,
@@ -10616,6 +10683,10 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { detail: "Not Found" });
   } catch (err) {
     const status = Number(err?.statusCode || 500);
+    if (status >= 500) {
+      console.error("[HTTP 500]", req.method, req.url, err?.stack || err?.message || err);
+      return sendJson(res, status, { detail: "Internal Server Error" });
+    }
     return sendJson(res, status, { detail: err.message });
   }
 });
