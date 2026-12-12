@@ -54,6 +54,7 @@ const {
   runLiveTradingBotsCycle,
   runAlwaysOnPaperArenaCycle,
   reconcileLiveOrderIntents,
+  reconcileOpenPositionsWithUpbit,
   getLiveGuardrailStatusPayload,
   acquireLiveExecutorLease,
   releaseLiveExecutorLeaseNow,
@@ -162,8 +163,8 @@ class MockUpbitExchange {
 
       const market = body.market;
       const side = body.side;
-      const unitPrice = Number(body.price || this.prices[market] || 100000);
-      const volume = Number(body.volume || 0);
+      const unitPrice = Number(body.ord_type === "price" ? this.prices[market] : body.price || this.prices[market] || 100000);
+      const volume = body.ord_type === "price" ? Number(body.price) / unitPrice : Number(body.volume || 0);
       const funds = Math.floor(unitPrice * volume);
       const fee = Math.ceil(funds * 0.0005);
       const orderUuid = `mock-upbit-${side}-${this.postOrderCalls.length}-${Date.now()}`;
@@ -190,6 +191,9 @@ class MockUpbitExchange {
         ],
       };
 
+      if (behavior?.mode === "REPRICE" && this.postOrderCalls.length === 1) {
+        Object.assign(orderRecord, { state: "wait", executed_volume: "0", trades: [] });
+      }
       this.ordersByUuid.set(orderUuid, orderRecord);
       if (body.identifier) {
         this.ordersByIdentifier.set(body.identifier, orderRecord);
@@ -220,6 +224,9 @@ class MockUpbitExchange {
         ? this.ordersByUuid.get(qUuid)
         : null;
 
+      if (this.nextBehavior?.mode === "REPRICE" && qUuid && found?.identifier?.endsWith("-ask1")) {
+        return new Response(null, { status: 503 });
+      }
       if (!found) {
         return new Response(
           JSON.stringify({ error: { name: "order_not_found", message: "주문을 찾지 못했습니다." } }),
@@ -263,7 +270,7 @@ class MockUpbitExchange {
         return {
           market: m,
           orderbook_units: [
-            { ask_price: p, bid_price: p, ask_size: 100, bid_size: 100 },
+            { ask_price: this.nextBehavior?.mode === "REPRICE" ? p + 1 : p, bid_price: p, ask_size: 100, bid_size: 100 },
             { ask_price: p * 1.001, bid_price: p * 0.999, ask_size: 100, bid_size: 100 },
           ],
         };
@@ -329,6 +336,8 @@ async function resetDbForScenario(db) {
   clearLiveCooldownCache();
   await db.exec(`
     DELETE FROM live_executor_lease;
+    DELETE FROM live_order_steps;
+    DELETE FROM live_sell_targets;
     DELETE FROM live_order_intents;
     DELETE FROM live_guardrail_events;
     DELETE FROM bot_positions;
@@ -521,6 +530,7 @@ async function main() {
         const partial = { uuid: "partial", state: "wait", executed_volume: "3", trades: [{ funds: "30000" }] };
         const pending = await reconcileUnknownTimeoutIntents({
           prepare(sql) {
+            if (sql.includes("FROM live_order_steps")) return { get: () => undefined };
             assert.match(sql, /SELECT \* FROM live_order_intents/);
             return { all: () => [{ ...t2Intent, side, target_position_uuid: "position" }] };
           },
@@ -972,6 +982,84 @@ async function main() {
       `실전비상정지=10/10봇, 가상Arena가동=10/10봇(paper_is_running=1, LLM/거시필터우회), 실전API호출=0건`
     );
 
+    await resetDbForScenario(db);
+    mockUpbit.reset();
+    await activateBot(db, "bot_02");
+    mockUpbit.nextBehavior = { mode: "REPRICE" };
+    assert.equal(await executeBotBuyOrder({ bot_id:"bot_02" }, "KRW-XRP", 50000, 1000, "retry",
+      { skipDelay:true, pollIntervalMs:0, pollAttempts:4, postCancelDelayMs:0 }), false);
+    assert.equal(mockUpbit.postOrderCalls.length, 2);
+    const retry = mockUpbit.postOrderCalls[1].body.identifier;
+    assert.ok(retry.endsWith("-ask1"));
+    await db.exec("UPDATE live_order_intents SET error_message=NULL");
+    assert.equal((await reconcileLiveOrderIntents()).confirmed, 1);
+    assert.equal(mockUpbit.getOrderCalls.at(-1).identifier, retry);
+    assert.equal((await db.prepare("SELECT order_uuid FROM bot_positions").get()).order_uuid,
+      mockUpbit.ordersByIdentifier.get(retry).uuid);
+    console.log("PASS recovery retry");
+
+    // 부분 매도 잔량 재청산, 합산 매도 및 보충 매수 응답 유실 복구
+    for (const mode of ["partial", "partial-timeout", "group", "group404", "topup", "topup-timeout"]) {
+      await resetDbForScenario(db);
+      mockUpbit.reset();
+      await activateBot(db, "bot_01");
+      const bot = { bot_id: "bot_01" };
+      const size = mode.startsWith("partial") ? 20 : mode.startsWith("topup") ? 2 : 4;
+      for (let i = 0; i < (mode.startsWith("partial") ? 1 : 2); i++) {
+        const id = mode + "-" + i;
+        const tr = await db.prepare(`INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status)
+          VALUES ('bot_01','KRW-XRP',?,1000,?,?,?,'HOLDING')`).run(id, String(size), size*1000, nowKstStr());
+        await db.prepare(`INSERT INTO bot_positions (bot_id,market,order_uuid,volume,avg_buy_price,buy_amount,buy_fee,trade_id,status,created_at)
+          VALUES ('bot_01','KRW-XRP',?,?,1000,?,2,?,'OPEN',?)`).run(id, String(size), size*1000, tr.lastInsertRowid, nowKstStr());
+      }
+      const positions = () => db.prepare("SELECT * FROM bot_positions WHERE status='OPEN' ORDER BY id").all();
+      const sell = async () => executeBotSellOrder(bot, (await positions())[0], 1000, mode, { skipDelay:true });
+      if (mode.startsWith("partial")) {
+        if (mode === "partial-timeout") {
+          mockUpbit.nextBehavior = { mode: "TIMEOUT_AFTER_CREATE" };
+          assert.equal(await sell(), false);
+          const order = mockUpbit.ordersByIdentifier.get(mockUpbit.postOrderCalls[0].body.identifier);
+          Object.assign(order, { state: "cancel", executed_volume: "12", paid_fee: "6", trades: [{ funds: "12000" }] });
+          assert.equal((await reconcileLiveOrderIntents()).confirmed, 1);
+          assert.equal((await reconcileLiveOrderIntents()).checked, 0);
+        } else {
+          mockUpbit.balances.XRP = 12;
+          assert.equal(await sell(), true);
+        }
+        mockUpbit.ordersByUuid.set(mode + "-0", { executed_volume: "20", paid_fee: "2" });
+        await reconcileOpenPositionsWithUpbit();
+        const [rem] = await positions();
+        assert.equal(Number(rem.volume), 8);
+        assert.equal(Number(rem.buy_amount), 8000);
+        assert.equal(Number(rem.closing_lock), 0);
+        assert.equal(Number((await db.prepare("SELECT sell_volume FROM trades WHERE status='COMPLETED'").get()).sell_volume),12);
+        assert.equal(await sell(), true);
+        assert.equal((await positions()).length, 0);
+      } else if (mode === "topup") {
+        assert.equal(await sell(), true);
+        assert.equal((await positions()).length, 0);
+        const row = await db.prepare("SELECT SUM(buy_amount) AS cost, SUM(profit_krw) AS pnl FROM trades").get();
+        assert.equal(Number(row.cost), 9500);
+        assert.equal(Number(row.pnl), -12);
+      } else {
+        mockUpbit.nextBehavior = { mode: mode === "group404" ? "TIMEOUT_NO_CREATE" : "TIMEOUT_AFTER_CREATE" };
+        assert.equal(await sell(), false);
+        assert.deepEqual((await positions()).map(p => Number(p.closing_lock)), [1,1]);
+        const summary = await reconcileLiveOrderIntents();
+        assert.equal(summary.confirmed + summary.refunded, 1, mode);
+        const open = await positions();
+        assert.equal(open.length, mode === "group" ? 0 : 2);
+        assert.ok(open.every(p => !Number(p.closing_lock)));
+        if (mode === "topup-timeout") {
+          assert.equal(Number(open[0].buy_amount), 7500);
+          assert.equal(Number(open[0].volume), 7.5);
+          assert.equal(await sell(), true);
+          assert.deepEqual(mockUpbit.postOrderCalls.map(c => c.body.side), ["bid","ask"]);
+        }
+        assert.equal((await reconcileLiveOrderIntents()).checked, 0);
+      }
+      console.log("PASS recovery", mode);
+    }
     await releaseLiveExecutorLeaseNow();
 
     console.log("\n======================================================================");

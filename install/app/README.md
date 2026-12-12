@@ -1,6 +1,6 @@
 # Upbit AutoCoinTrade (업비트 다중 전략 자동매매 & 실시간 AI 퀀트 시스템)
 
-[![Version](https://img.shields.io/badge/version-v0.0.38-green.svg)](history.md)
+[![Version](https://img.shields.io/badge/version-v0.0.40-green.svg)](history.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 > 업비트(Upbit) Open API를 기반으로 선택형(1~3개) 퀀트 실전 봇을 동시에 운용하고, 10대 알고리즘 상시 가상 경쟁(Always-On Arena)과 실시간 뉴스 인텔리전스, 그리고 듀얼 AI 스트리밍 시황 분석(30분 로컬 Ollama `qwen3-news` 1순위 ➔ Gemini Flash 백업 ➔ BTC 20MA 기계적 안전 모드 / 1시간 Gemini Pro 심층 교차 검증)을 결합한 통합 가상자산 퀀트 트레이딩 플랫폼입니다.
@@ -12,6 +12,14 @@
 
 ---
 
+
+## 운영 코드와 설치 패키지 관리
+
+현재 웹 서비스는 Node.js가 실행하며 Python 오케스트레이터는 독립 실행용이다. 초기 요구사항은 `initRule.md`, 배포 버전별 변경 사항은 `history.md`에서 확인한다.
+
+- 부분 매도 후 남은 수량은 계속 감시한다. 합산 매도는 포지션 ID 순으로 원가와 매도 대금을 배분한다.
+- 정정 주문과 소액 청산용 보충 매수는 저장한 주문 식별자로 조회한다. 최종 체결 확인 전에는 재주문을 보류한다.
+- 원본 수정 후 `./scripts/build_install_package.sh`로 설치 패키지를 갱신한다. CI가 빌드 결과와 커밋한 패키지의 차이를 검사한다.
 
 ## 🔧 전수검사 수정 내역 (2026-12-10, v0.0.37)
 

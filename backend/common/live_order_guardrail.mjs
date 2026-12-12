@@ -262,6 +262,16 @@ export async function ensureLiveGuardrailTables(db) {
       UNIQUE(bot_id, market, side, intent_bucket)
     );
 
+    CREATE TABLE IF NOT EXISTS live_order_steps (
+      intent_id TEXT PRIMARY KEY, identifier TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+      position_id BIGINT, applied INTEGER NOT NULL DEFAULT 0, order_uuid TEXT,
+      funds BIGINT, fee BIGINT, volume TEXT
+    );
+    CREATE TABLE IF NOT EXISTS live_sell_targets (
+      intent_id TEXT NOT NULL, position_id BIGINT NOT NULL, order_uuid TEXT NOT NULL,
+      adjusted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (intent_id, position_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sell_targets_uuid ON live_sell_targets(order_uuid, adjusted);
     CREATE INDEX IF NOT EXISTS idx_live_order_intents_bot_mkt_status
       ON live_order_intents (bot_id, market, side, status);
     CREATE INDEX IF NOT EXISTS idx_live_order_intents_created
@@ -1691,6 +1701,10 @@ export async function claimLiveSellIntentAtomic(db, params, deps = {}) {
              ) VALUES (?, ?, ?, 'SELL', ?, 0, ?, ?, NULL, 'PENDING', 0, NULL, ?, ?)`
           )
           .run(intentId, normBotId, currentPos.market, sellBucket, sellVolStr, targetPositionUuid, nowIso, nowIso);
+        for (const p of targetPositions) {
+          await db.prepare("INSERT INTO live_sell_targets (intent_id, position_id, order_uuid) VALUES (?, ?, ?)")
+            .run(intentId, p.id, p.order_uuid);
+        }
       } catch (insErr) {
         const msg = String(insErr?.message || "");
         if (msg.includes("UNIQUE") || msg.includes("duplicate key")) {
@@ -1740,7 +1754,7 @@ export async function releaseFailedSellIntentAtomic(
     try {
       await beginWriteTx(db);
       const archivedBucket = `${buildSellIntentBucket(targetPositionUuid)}:${nextStatus.toLowerCase()}:${String(intentId).slice(0, 8)}`;
-      await db
+      const released = await db
         .prepare(
           `UPDATE live_order_intents
            SET status = ?, intent_bucket = ?, error_message = ?, updated_at = ?
@@ -1748,6 +1762,10 @@ export async function releaseFailedSellIntentAtomic(
         )
         .run(nextStatus, archivedBucket, errorMessage ? String(errorMessage).slice(0, 400) : null, nowIso, intentId);
 
+      if (!Number(released.changes)) {
+        await commitWriteTx(db);
+        return false;
+      }
       for (const pid of targetPositionIds || []) {
         await db
           .prepare("UPDATE bot_positions SET closing_lock = 0 WHERE id = ? AND status = 'OPEN'")
@@ -1795,6 +1813,17 @@ export async function confirmSellIntentAtomic(db, { intentId, upbitOrderUuid = n
   };
 
   return typeof withDbWriteLock === "function" ? await withDbWriteLock(runTx) : await runTx();
+}
+
+// 이전 버전의 단일 주문은 대표 UUID로 복구한다.
+async function loadSellTargets(db, intent) {
+  const rows = await db.prepare(`SELECT p.* FROM live_sell_targets t JOIN bot_positions p
+    ON p.id = t.position_id AND p.order_uuid = t.order_uuid
+    WHERE t.intent_id = ? AND p.bot_id = ? AND p.status = 'OPEN' ORDER BY p.id`)
+    .all(intent.intent_id, intent.bot_id);
+  if (rows.length) return rows;
+  return db.prepare("SELECT * FROM bot_positions WHERE bot_id = ? AND order_uuid = ? AND status = 'OPEN'")
+    .all(intent.bot_id, intent.target_position_uuid);
 }
 
 // 취소 요청 성공만으로는 최종 체결량을 알 수 없다. 누락된 수량도 0으로 간주하지 않는다.
@@ -1853,8 +1882,10 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
     summary.checked++;
     const intentId = intent.intent_id;
     const retryIdMatch = String(intent.error_message || "").match(/identifier=([A-Za-z0-9_-]{8,64})/);
-    const lookupIdentifier = retryIdMatch?.[1] || intentId;
     try {
+      const step = await db.prepare("SELECT * FROM live_order_steps WHERE intent_id = ? AND applied = 0").get(intentId);
+      const topup = step?.kind === "TOPUP";
+      const lookupIdentifier = step?.identifier || retryIdMatch?.[1] || intentId;
       const qParams = { identifier: lookupIdentifier };
       const qToken = createUpbitJwt(accessKey, secretKey, qParams);
       const resp = await fetchImpl(`https://api.upbit.com/v1/order?identifier=${encodeURIComponent(lookupIdentifier)}`, {
@@ -1883,11 +1914,7 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
           summary.details.push({ intent_id: intentId, side: "BUY", action: "REFUNDED_404", refunded: refRes.refunded, amount: refRes.amount });
         } else {
           // SELL 404: 포지션 closing_lock 해제하여 재감시 가능하도록 복구
-          const posRows = intent.target_position_uuid
-            ? await db
-                .prepare("SELECT id FROM bot_positions WHERE bot_id = ? AND order_uuid = ? AND status = 'OPEN'")
-                .all(intent.bot_id, intent.target_position_uuid)
-            : [];
+          const posRows = await loadSellTargets(db, intent);
           await releaseFailedSellIntentAtomic(
             db,
             {
@@ -1941,6 +1968,18 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
         const tradesArr = Array.isArray(detail?.trades) ? detail.trades : [];
         const totalFunds = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);
 
+        if (topup && filledVol > 0) {
+          // 보충 매수만 접수된 뒤 중단된 경우 매도는 다음 사이클에 다시 선점한다.
+          await deps.applyTopup(db, intentId, detail);
+          const positions = await loadSellTargets(db, intent);
+          await releaseFailedSellIntentAtomic(db, {
+            intentId, targetPositionIds: positions.map(p => p.id), targetPositionUuid: intent.target_position_uuid,
+            nextStatus: "CANCELED", errorMessage: "보충 매수 복구 완료, 매도 재평가",
+          }, deps);
+          summary.confirmed++;
+          summary.details.push({ intent_id: intentId, side: "SELL", action: "TOPUP_RECOVERED" });
+          continue;
+        }
         if (intent.side === "BUY") {
           if (filledVol > 0) {
             const fallbackPrice = Number(detail?.price || 0) || (intent.requested_krw > 0 ? intent.requested_krw / filledVol : 0);
@@ -2002,11 +2041,7 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
           }
         } else {
           // SELL 정산
-          const openPosRows = intent.target_position_uuid
-            ? await db
-                .prepare("SELECT * FROM bot_positions WHERE bot_id = ? AND order_uuid = ? AND status = 'OPEN'")
-                .all(intent.bot_id, intent.target_position_uuid)
-            : [];
+          const openPosRows = await loadSellTargets(db, intent);
           if (filledVol > 0 && openPosRows.length > 0 && typeof settleLiveSellOrderInDb === "function") {
             const botRow = await db.prepare("SELECT * FROM bots WHERE bot_id = ?").get(intent.bot_id);
             const fallbackSellPrice = Number(detail?.price || openPosRows[0]?.avg_buy_price || 0);
@@ -2024,17 +2059,14 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
               db,
               bot: botRow || { bot_id: intent.bot_id },
               targetPositions: openPosRows,
+              sellIntentId: intentId,
+              executedVolume: detail.executed_volume,
               sellUuid: orderUuid,
               sellPrice: avgSellPrice,
               actualTotalFunds: actualFunds,
               actualTotalFee: actualFee,
               reasonLabel: "타임아웃매도정산",
             });
-            await confirmSellIntentAtomic(
-              db,
-              { intentId, upbitOrderUuid: orderUuid, targetPositionIds: openPosRows.map((p) => p.id) },
-              { withDbWriteLock, beginWriteTx, commitWriteTx, rollbackWriteTx }
-            );
             summary.confirmed++;
             summary.details.push({ intent_id: intentId, side: "SELL", action: "CONFIRMED_200", uuid: orderUuid });
           } else if (filledVol > 0) {
@@ -2045,7 +2077,7 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
             );
             summary.confirmed++;
             summary.details.push({ intent_id: intentId, side: "SELL", action: "ALREADY_CLOSED_CONFIRMED" });
-          } else if (state === "cancel") {
+          } else if (state === "cancel" || (topup && state === "done")) {
             await releaseFailedSellIntentAtomic(
               db,
               {

@@ -33,6 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { pgDb } from "./common/pg_db.mjs";
@@ -191,7 +192,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.38";
+let APP_VERSION = "0.0.40";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -7265,6 +7266,10 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
                       }
                       if (String(cDetail?.state || "") === "cancel") {
                         const retryIdentifier = `${intentId.slice(0, 36)}-ask1`;
+                        // 응답 유실이나 재시작 전에 실제 조회할 식별자를 영속화한다.
+                        await withDbWriteLock(() => db.prepare(
+                          "INSERT INTO live_order_steps (intent_id, identifier, kind) VALUES (?, ?, 'RETRY')"
+                        ).run(intentId, retryIdentifier));
                         const retryParams = {
                           market,
                           side: "bid",
@@ -7331,8 +7336,14 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
                             return false;
                           }
                         } else if (rResp.status >= 400 && rResp.status < 500) {
-                          // 원 주문은 이미 0체결 취소 확정 + 정정 재주문은 4xx 미생성 확정 -> 즉시 안전 환불 경로로 종료
+                          // 중복 식별자 및 요청 제한은 미생성으로 단정할 수 없다.
                           const rErr = await rResp.json().catch(() => ({}));
+                          if ([408, 429].includes(rResp.status) || rErr?.error?.name === "duplicated_identifier") {
+                            await markLiveIntentUnknownTimeout(db, {
+                              intentId, botId: bot.bot_id, market, errorMessage: "Retry uncertain HTTP " + rResp.status,
+                            }, guardrailTxDeps);
+                            return false;
+                          }
                           console.warn(
                             `[LiveBuyRetry][${bot.bot_id}][${normMkt}] 매도1호가 정정 재주문 4xx 거절 (HTTP ${rResp.status}, id=${retryIdentifier}): ${rErr?.error?.message || "unknown"} -> 원 주문 취소 확정 환불`
                           );
@@ -7538,10 +7549,48 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
   return true;
 }
 
+// 보충 주문은 거래소의 최종 체결 내역만 원장에 한 번 반영한다.
+async function applyTopup(db, intentId, detail) {
+  const funds = Math.floor((detail.trades || []).reduce((sum, trade) => sum + Number(trade.funds), 0));
+  const fee = Math.ceil(Number(detail.paid_fee));
+  if (!hasFinalExecution(detail) || !detail.uuid || !(funds > 0) || !Number.isFinite(fee) || fee < 0)
+    throw new Error("보충 체결 금액 또는 수수료 미확정");
+  return withDbWriteLock(async () => {
+    try {
+      await beginWriteTx(db);
+      const step = await db.prepare(`SELECT * FROM live_order_steps WHERE intent_id=? AND kind='TOPUP'`).get(intentId);
+      if (!step || (detail.identifier && detail.identifier !== step.identifier)) throw new Error("보충 주문 불일치");
+      const claim = await db.prepare(`UPDATE live_order_steps SET applied=1, order_uuid=?, funds=?, fee=?, volume=?
+        WHERE intent_id=? AND applied=0`).run(detail.uuid, funds, fee, String(detail.executed_volume), intentId);
+      if (!Number(claim.changes)) throw new Error("이미 반영된 보충 주문");
+      const p = await db.prepare(`SELECT p.* FROM bot_positions p JOIN live_sell_targets t
+        ON p.id=t.position_id AND p.order_uuid=t.order_uuid
+        WHERE t.intent_id=? AND p.id=? AND p.status='OPEN' AND p.closing_lock=1`).get(intentId, step.position_id);
+      if (!p) throw new Error("보충 대상 포지션 누락");
+      const volume = quantity(units(p.volume) + units(detail.executed_volume));
+      const amount = Number(p.buy_amount) + funds;
+      const avg = amount / Number(volume);
+      await db.prepare("UPDATE bot_positions SET volume=?, buy_amount=?, avg_buy_price=?, buy_fee=buy_fee+? WHERE id=?")
+        .run(volume, amount, avg, fee, p.id);
+      if (p.trade_id) await db.prepare("UPDATE trades SET buy_volume=?, buy_amount=?, buy_price=? WHERE id=?")
+        .run(volume, amount, avg, p.trade_id);
+      await db.prepare("UPDATE live_sell_targets SET adjusted=1 WHERE intent_id=? AND position_id=?").run(intentId, p.id);
+      await db.prepare("UPDATE bots SET virtual_krw=virtual_krw-? WHERE bot_id=?").run(funds + fee, p.bot_id);
+      await syncBotAccountsFromBots(db);
+      const updated = await db.prepare("SELECT * FROM bot_positions WHERE id=?").get(p.id);
+      await commitWriteTx(db);
+      return updated;
+    } catch (err) {
+      await rollbackWriteTx(db);
+      throw err;
+    }
+  });
+}
+
 /**
  * [Antigravity-Doc] 실전 매도 체결 완료 후 DB 원장 정산을 단일 `withDbWriteLock` 트랜잭션으로 원자적 처리한다.
  * 주요 처리 단계:
- *  1. 대상 포지션(`bot_positions`) CLOSED 처리 및 대응 `trades` 레코드 실현손익(`profit_krw`/`profit_pct`) 기록.
+ *  1. 대상 포지션(`bot_positions`) 잔량 갱신 또는 CLOSED 처리 및 대응 `trades` 레코드 실현손익(`profit_krw`/`profit_pct`) 기록.
  *  2. 탈락(Draining) 봇인 경우: `computeDrainSellCapitalRestoration`으로 90% 상한 불변식을 지키며 순회수금을 후임/활성 봇에 복원
  *     (초과 수익은 예비비 유보)하고 `capital_restoration_logs` 및 `drain_handoff_logs` 기록.
  *  3. 활성 봇인 경우: 이중 계상 없이 `prevVirtual + netProceeds`로 `virtual_krw`/`allocated_capital` 갱신.
@@ -7551,6 +7600,8 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
  */
 export async function settleLiveSellOrderInDb({
   db,
+  sellIntentId = null,
+  executedVolume = null,
   bot,
   targetPositions,
   sellUuid,
@@ -7563,7 +7614,7 @@ export async function settleLiveSellOrderInDb({
   const safeFunds = Number.isFinite(Number(actualTotalFunds)) ? Math.max(0, Math.floor(Number(actualTotalFunds))) : 0;
   const safeFee = Number.isFinite(Number(actualTotalFee)) ? Math.max(0, Math.floor(Number(actualTotalFee))) : 0;
   const netProceeds = Math.max(0, safeFunds - safeFee);
-  const totalBuyAmount = targetPositions.reduce((acc, p) => acc + Math.max(0, Number(p.buy_amount || 0)), 0) || 1;
+  let totalBuyAmount = 0, soldVolume = null;
   const primaryPos = targetPositions[0];
   let totalProfitKrw = 0;
 
@@ -7576,39 +7627,17 @@ export async function settleLiveSellOrderInDb({
     try {
       await beginWriteTx(db);
 
-    let closedCount = 0;
-    for (const p of targetPositions) {
-      const pBuyAmt = Math.max(0, Number(p.buy_amount || 0));
-      const pBuyFee = Math.max(0, Number(p.buy_fee || 0));
-      const weight = pBuyAmt / totalBuyAmount;
-      const posSellAmount = Math.floor(safeFunds * weight);
-      const posSellFee = Math.floor(safeFee * weight);
-      const posNetProceeds = Math.max(0, posSellAmount - posSellFee);
-      const posProfitKrw = Math.floor(posNetProceeds - pBuyAmt - pBuyFee);
-      const posProfitPct = pBuyAmt > 0 ? Number(((posProfitKrw / pBuyAmt) * 100).toFixed(2)) : 0;
-
-      const closeRes = await db
-        .prepare("UPDATE bot_positions SET status = 'CLOSED', closed_at = ? WHERE id = ? AND bot_id = ? AND status = 'OPEN'")
-        .run(now, p.id, bot.bot_id);
-      if (Number(closeRes?.changes || 0) === 0) {
-        continue;
-      }
-      closedCount++;
-      totalProfitKrw += posProfitKrw;
-      if (p.trade_id) {
-        await db.prepare(`
-          UPDATE trades
-          SET sell_order_uuid = ?, sell_price = ?, sell_volume = ?, sell_amount = ?, sell_date = ?, profit_krw = ?, profit_pct = ?, status = 'COMPLETED', sell_reason = ?
-          WHERE id = ? AND bot_id = ?
-        `).run(sellUuid, Number(sellPrice), p.volume, posSellAmount, now, posProfitKrw, posProfitPct, reasonLabel || null, p.trade_id, bot.bot_id);
-      }
-    }
-
-    // 멱등성 가드: 이미 CLOSED 처리된 포지션에 대한 중복 정산 호출이면 잔고/손익 이중 반영 스킵
-    if (closedCount === 0) {
+    const fills = await recordSellFills(db, targetPositions, {
+      intentId: sellIntentId, uuid: sellUuid, price: Number(sellPrice), volume: executedVolume,
+      funds: safeFunds, fee: safeFee, now, reason: reasonLabel || null,
+    });
+    if (!fills) {
       await commitWriteTx(db);
       return;
     }
+    totalProfitKrw = fills.profit;
+    totalBuyAmount = fills.cost;
+    soldVolume = fills.sold;
 
     try {
       await db
@@ -7641,7 +7670,7 @@ export async function settleLiveSellOrderInDb({
       isEquityTierAllocationMode(rotCfg.allocation_mode) || Boolean(freshBot?.replaced_by_bot_id);
 
     if (isDrainingBot) {
-      const prevStrayCash = Math.max(0, Math.floor(Number(freshBot?.virtual_krw || 0)));
+      const prevStrayCash = Math.floor(Number(freshBot?.virtual_krw || 0));
       const distributable = Math.max(0, netProceeds + prevStrayCash);
 
       const activeBots = await db
@@ -7869,7 +7898,7 @@ export async function settleLiveSellOrderInDb({
       } catch {}
     } else {
       // 활성 봇 매도 정산: 방금 닫힌 포지션 원금(buy_amount)이 allocated_capital에 잔류하므로 이중 계상 금지 — 기존 가용현금(prevVirtual) + 순정산금(netProceeds)만 정확히 합산
-      const prevVirtual = Math.max(0, Math.floor(Number(freshBot?.virtual_krw || 0)));
+      const prevVirtual = Math.floor(Number(freshBot?.virtual_krw || 0));
       const nextVirtual = prevVirtual + netProceeds;
       const nextAlloc = nextVirtual + remainingOpenUsed;
       const statusMsg = `${primaryPos.market} ${reasonLabel} 매도 완료 (${targetPositions.length}건 / ${
@@ -7911,6 +7940,7 @@ export async function settleLiveSellOrderInDb({
     }
   });
 
+  if (!soldVolume) return { duplicate: true, netProceeds: 0, totalProfitKrw: 0 };
   const totalProfitPct =
     totalBuyAmount > 0 ? Number(((totalProfitKrw / totalBuyAmount) * 100).toFixed(2)) : 0;
   dispatchMultiChannelNotification(
@@ -7921,7 +7951,7 @@ export async function settleLiveSellOrderInDb({
       botName: bot.nickname || bot.name || bot.bot_id,
       market: primaryPos?.market,
       price: sellPrice,
-      volume: primaryPos?.volume,
+      volume: soldVolume,
       amountKrw: safeFunds,
       profitKrw: totalProfitKrw,
       profitPct: totalProfitPct,
@@ -8079,7 +8109,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
     const actualTotalFee = Math.max(0, Math.floor(actualTotalFunds * 0.0005));
     try {
       const settled = await settleLiveSellOrderInDb({
-        db,
+        db, sellIntentId, executedVolume: sellVolNum,
         bot,
         targetPositions,
         sellUuid,
@@ -8088,11 +8118,6 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
         actualTotalFee,
         reasonLabel,
       });
-      await confirmSellIntentAtomic(
-        db,
-        { intentId: sellIntentId, upbitOrderUuid: sellUuid, targetPositionIds },
-        sellGuardrailDeps
-      );
       liveBotCooldownMap.set(`${bot.bot_id}|${currentPos.market}`, Date.now());
       if (settled.isDrainingBot) {
         console.log(
@@ -8177,7 +8202,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
 
   // [방어로직 1] 업비트 실계좌(가용+미체결 잠금)가 0이거나, 잔여 물량이 100% 타 봇 지분(maxAvailableForThisBot <= 0)인 경우
   // 절대 타 봇 코인을 대신 매도하지 않고 본인 봇의 고아 포지션만 안전하게 CLOSED 동기화
-  if (actualCoinBalance + actualCoinLocked <= 0.000001 || (actualCoinLocked <= 0.000001 && maxAvailableForThisBot <= 0.000001)) {
+  if (actualCoinBalance + actualCoinLocked === 0 || (actualCoinLocked === 0 && maxAvailableForThisBot === 0)) {
     console.log(
       `[Smart Cleanse] ${currentPos.market} 본인 봇 가용 수량 없음(실계좌=${actualCoinBalance}, 타봇보호=${otherBotsVol}) -> 타 봇 물량 보호 및 본인 포지션 CLOSED 동기화`
     );
@@ -8236,13 +8261,14 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
   let actualTotalFunds = Math.floor(Number(sellVolumeStr) * Number(sellPrice));
   let orderEvalFunds = actualTotalFunds;
   let actualTotalFee = Math.floor(actualTotalFunds * 0.0005);
-  let cleanseTopupCostKrw = 0;
+  let executedVolume;
   let executedSellAvgPrice = Number(sellPrice);
 
   // [방어로직 2] 평가금액이 업비트 최소주문금액(5,000원) 미만인 경우의 데드락 방어:
   // 무한 5,500원 보충 매수 루프 방지를 위해 포지션당 15분 쿨다운 적용 + identifier 부여 + 보충 매수 체결 수량을 DB에 선반영
   const cleanseGuardKey = `${bot.bot_id}|${currentPos.id}`;
   const lastCleanseAt = cleanseAttemptMap.get(cleanseGuardKey) || 0;
+  let topupStarted = false;
   if (orderEvalFunds < 5000 && Date.now() - lastCleanseAt >= 15 * 60 * 1000 && getLiveExecutorOwner(cfg) === "node") {
     cleanseAttemptMap.set(cleanseGuardKey, Date.now());
     console.warn(`[Smart Cleanse] ${currentPos.market} 평가액(${orderEvalFunds}원)이 업비트 최소주문(5,000원) 미만입니다. 청산용 보충 매수(Buy-to-Cleanse)를 시도합니다.`);
@@ -8251,13 +8277,16 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
       const orderableKrw = Number(acctInfo.orderable_krw || 0);
       if (orderableKrw >= 6000) {
         const topupKrw = 5500;
-        const topupBuyFee = Math.ceil(topupKrw * 0.0005);
+        const identifier = crypto.randomUUID();
+        await withDbWriteLock(() => db.prepare(`INSERT INTO live_order_steps (intent_id, identifier, kind, position_id)
+          VALUES (?, ?, 'TOPUP', ?)`).run(sellIntentId, identifier, currentPos.id));
+        topupStarted = true;
         const buyParams = {
           market: currentPos.market,
           side: "bid",
           price: String(topupKrw),
           ord_type: "price",
-          identifier: crypto.randomUUID(),
+          identifier,
         };
         const buyToken = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim(), buyParams);
         const buyResp = await fetch("https://api.upbit.com/v1/orders", {
@@ -8271,80 +8300,36 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
           signal: AbortSignal.timeout(8000),
         });
 
-        if (buyResp.status === 200 || buyResp.status === 201) {
-          const buyOrderData = await buyResp.json().catch(() => ({}));
-          const topupBuyUuid = buyOrderData?.uuid || "";
-          let topupAddedVol = 0;
-
-          // 보충 매수 주문 UUID 직접 체결 조회로 정확한 증가 수량 확보
-          if (topupBuyUuid) {
-            for (let attempt = 0; attempt < 3; attempt++) {
-              await new Promise((r) => setTimeout(r, 500));
-              try {
-                const bqParams = { uuid: topupBuyUuid };
-                const bqToken = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim(), bqParams);
-                const bqResp = await fetch(`https://api.upbit.com/v1/order?uuid=${encodeURIComponent(topupBuyUuid)}`, {
-                  headers: { Authorization: `Bearer ${bqToken}`, Accept: "application/json" },
-                  signal: AbortSignal.timeout(8000),
-                });
-                if (bqResp.status === 200) {
-                  const bDetail = await bqResp.json();
-                  const bVol = Number(bDetail?.executed_volume || 0);
-                  if (bVol > 0) {
-                    topupAddedVol = bVol;
-                    break;
-                  }
-                }
-              } catch {}
-            }
-          }
-
-          if (topupAddedVol <= 0) {
-            await new Promise((r) => setTimeout(r, 600));
-            const acctToken2 = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim());
-            const acctResp2 = await fetch("https://api.upbit.com/v1/accounts", {
-              headers: { Authorization: `Bearer ${acctToken2}`, Accept: "application/json" },
-              signal: AbortSignal.timeout(8000),
-            });
-            if (acctResp2.status === 200) {
-              const accs = await acctResp2.json();
-              const cAcc = Array.isArray(accs)
-                ? accs.find((a) => String(a.currency || "").toUpperCase() === currency.toUpperCase())
-                : null;
-              const newBal = Number(cAcc?.balance || 0);
-              topupAddedVol = Math.max(0, newBal - actualCoinBalance);
-            }
-          }
-
-          if (topupAddedVol > 0) {
-            const targetCleanseVol = Math.min(
-              Math.max(0, actualCoinBalance + topupAddedVol - otherBotsVol),
-              dbSumVolume + topupAddedVol
-            );
-            // 매도 실패 시에도 다음 사이클에 또 보충 매수하지 않도록 보충 수량을 포지션 원장에 즉시 반영
-            const updatedPrimaryVol = floorTo8DecimalsStr(Number(currentPos.volume || 0) + topupAddedVol);
-            const updatedPrimaryBuyAmt = Math.floor(Number(currentPos.buy_amount || 0)) + topupKrw;
-            await db
-              .prepare("UPDATE bot_positions SET volume = ?, buy_amount = ?, buy_fee = buy_fee + ? WHERE id = ? AND bot_id = ?")
-              .run(updatedPrimaryVol, updatedPrimaryBuyAmt, topupBuyFee, currentPos.id, bot.bot_id);
-            currentPos.volume = updatedPrimaryVol;
-            currentPos.buy_amount = updatedPrimaryBuyAmt;
-            currentPos.buy_fee = Number(currentPos.buy_fee || 0) + topupBuyFee;
-
-            if (targetCleanseVol > 0) {
-              sellVolumeStr = floorTo8DecimalsStr(targetCleanseVol);
-              orderEvalFunds = Math.floor(Number(sellVolumeStr) * Number(sellPrice));
-              cleanseTopupCostKrw = 0; // 보충 원금이 currentPos.buy_amount에 정확히 반영되었으므로 이중 차감 금지
-              actualTotalFunds = orderEvalFunds;
-              console.log(
-                `[Smart Cleanse] 새 청산 수량: ${sellVolumeStr} (보충 수량 +${topupAddedVol}, 타봇 보호 차감: ${otherBotsVol}, 주문평가액: ${orderEvalFunds}원 >= 5,000원)`
-              );
-            }
-          }
+        if (!buyResp.ok) throw new Error("보충 매수 응답 HTTP " + buyResp.status);
+        const submitted = await buyResp.json();
+        let detail = submitted;
+        for (let attempt = 0; attempt < 3 && !hasFinalExecution(detail); attempt++) {
+          if (sellRateDelayMs) await new Promise(r => setTimeout(r, 300));
+          const query = { identifier };
+          const token = createUpbitJwt(String(cfg.access_key).trim(), String(cfg.secret_key).trim(), query);
+          const lookup = await fetch("https://api.upbit.com/v1/order?identifier=" + encodeURIComponent(identifier), {
+            headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(8000),
+          });
+          if (lookup.ok) detail = await lookup.json();
+        }
+        if (!hasFinalExecution(detail)) throw new Error("보충 매수 체결 미확정");
+        if (Number(detail.executed_volume) > 0) {
+          const updated = await applyTopup(db, sellIntentId, detail);
+          Object.assign(targetPositions.find(p => String(p.id) === String(currentPos.id)), updated);
+          const added = units(detail.executed_volume);
+          sellVolumeStr = quantity(units(sellVolumeStr) + added);
+          orderEvalFunds = Math.floor(Number(sellVolumeStr) * Number(sellPrice));
+          actualTotalFee = Math.ceil(orderEvalFunds * 0.0005);
         }
       }
     } catch (cleanseErr) {
-      console.warn(`[Smart Cleanse] 보충 청산 시도 중 오류:`, cleanseErr.message);
+      if (topupStarted) {
+        await markLiveIntentUnknownTimeout(db, {
+          intentId: sellIntentId, botId: bot.bot_id, market: currentPos.market, errorMessage: cleanseErr.message,
+        }, sellGuardrailDeps);
+        return false;
+      }
+      console.warn("[Smart Cleanse]", cleanseErr.message);
     }
   }
 
@@ -8474,20 +8459,15 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
         });
         if (oResp.status === 200) {
           const oDetail = await oResp.json();
-          const oState = String(oDetail.state || "").toLowerCase();
+
           const tradesArr = Array.isArray(oDetail.trades) ? oDetail.trades : [];
           const fundsSum = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);
           const execSellVol = Number(oDetail.executed_volume || 0);
-          const isTerminalState = !oState || oState === "done" || oState === "cancel";
-          if (isTerminalState && fundsSum > 0) {
-            actualTotalFunds = Math.max(0, Math.floor(fundsSum) - cleanseTopupCostKrw);
-            if (execSellVol > 0) {
-              executedSellAvgPrice = normalizeExecPrice(fundsSum / execSellVol, sellPrice);
-            }
-            if (oDetail.paid_fee !== undefined) {
-              const totalPaidFee = Math.ceil(Number(oDetail.paid_fee || actualTotalFee));
-              actualTotalFee = cleanseTopupCostKrw > 0 ? Math.max(1, Math.floor(actualTotalFunds * 0.0005)) : totalPaidFee;
-            }
+          if (hasFinalExecution(oDetail) && execSellVol > 0 && fundsSum > 0) {
+            executedVolume = oDetail.executed_volume;
+            actualTotalFunds = Math.floor(fundsSum);
+            executedSellAvgPrice = normalizeExecPrice(fundsSum / execSellVol, sellPrice);
+            actualTotalFee = Math.ceil(Number(oDetail.paid_fee ?? fundsSum * 0.0005));
             sellConfirmed = true;
             break;
           }
@@ -8517,7 +8497,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
   }
 
   const settled = await settleLiveSellOrderInDb({
-    db,
+    db, sellIntentId, executedVolume,
     bot,
     targetPositions,
     sellUuid,
@@ -8526,11 +8506,6 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
     actualTotalFee,
     reasonLabel,
   });
-  await confirmSellIntentAtomic(
-    db,
-    { intentId: sellIntentId, upbitOrderUuid: sellUuid, targetPositionIds },
-    sellGuardrailDeps
-  );
   cleanseAttemptMap.delete(cleanseGuardKey);
   liveBotCooldownMap.set(`${bot.bot_id}|${currentPos.market}`, Date.now());
 
@@ -8647,6 +8622,7 @@ async function reconcileLiveOrderIntents(options = {}) {
       runtimeConfig: getRuntimeConfig(),
       createUpbitJwt,
       cancelUpbitOrder,
+      applyTopup,
       normalizeExecPrice,
       settleLiveSellOrderInDb,
       syncBotAccountsFromBots,
@@ -9449,7 +9425,7 @@ async function hydrateLivePeakMapFromDb() {
   }
 }
 
-async function reconcileOpenPositionsWithUpbit() {
+export async function reconcileOpenPositionsWithUpbit() {
   await hydrateLivePeakMapFromDb();
   if (!isLiveMode()) {
     return;
@@ -9461,7 +9437,9 @@ async function reconcileOpenPositionsWithUpbit() {
 
   const db = getDb();
   const openPositions = await db
-    .prepare("SELECT * FROM bot_positions WHERE status = 'OPEN' ORDER BY id ASC")
+    .prepare(`SELECT * FROM bot_positions p WHERE status = 'OPEN' AND COALESCE(closing_lock,0)=0
+      AND NOT EXISTS (SELECT 1 FROM live_sell_targets t WHERE t.order_uuid=p.order_uuid AND t.adjusted=1)
+      ORDER BY id ASC`)
     .all();
 
   for (const pos of openPositions) {

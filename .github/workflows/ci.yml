@@ -18,6 +18,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify generated install package
+        run: |
+          ./scripts/build_install_package.sh
+          git diff --exit-code -- install/app install/history.md
+          test -z "$(git ls-files --others --exclude-standard -- install/app)"
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
