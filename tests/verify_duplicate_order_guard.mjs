@@ -7,6 +7,7 @@
  * - 종료 시 임시 DB(-wal/-shm 포함)를 자동 삭제합니다.
  */
 
+import { reconcileUnknownTimeoutIntents } from "../backend/common/live_order_guardrail.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -511,6 +512,36 @@ async function main() {
     );
     assert.equal(t2SecondBlocked, false, "Re-buy MUST be 100% blocked while UNKNOWN_TIMEOUT intent is unresolved");
     assert.equal(mockUpbit.postOrderCalls.length, 1, "NO second POST /v1/orders allowed while UNKNOWN_TIMEOUT");
+
+    // 취소 전 부분 체결량은 확정 수량이 아니다. 매수·매도 모두 재조회가 불확실하면 보류한다.
+    for (const side of ["BUY", "SELL"]) {
+      for (const scenario of ["503", "network", "wait", "missing-volume"]) {
+        let reads = 0;
+        let cancels = 0;
+        const partial = { uuid: "partial", state: "wait", executed_volume: "3", trades: [{ funds: "30000" }] };
+        const pending = await reconcileUnknownTimeoutIntents({
+          prepare(sql) {
+            assert.match(sql, /SELECT \* FROM live_order_intents/);
+            return { all: () => [{ ...t2Intent, side, target_position_uuid: "position" }] };
+          },
+        }, {
+          runtimeConfig: { access_key: "mock", secret_key: "mock" },
+          createUpbitJwt: () => "mock",
+          cancelUpbitOrder: async () => { cancels++; },
+          fetchImpl: async () => {
+            if (++reads === 1) return Response.json(partial);
+            if (scenario === "503") return new Response(null, { status: 503 });
+            if (scenario === "network") throw new Error("mock timeout");
+            if (scenario === "missing-volume") return Response.json({ state: "cancel" });
+            return Response.json(partial);
+          },
+        });
+        assert.equal(reads, 2);
+        assert.equal(cancels, 1);
+        assert.equal(pending.details[0]?.action, "AWAIT_FINAL_EXECUTION", side + " " + scenario);
+        assert.deepEqual([pending.pending, pending.confirmed, pending.refunded], [1, 0, 0]);
+      }
+    }
 
     // 정산 함수(reconcileLiveOrderIntents) 실행 -> identifier 조회(200) -> 1건 확정 반영
     const recT2 = await reconcileLiveOrderIntents();

@@ -242,7 +242,10 @@ class TestPythonQaVerification(unittest.TestCase):
                     "trades": [],
                 }
 
-        os.environ["DRY_RUN"] = "False"
+        # 실제 API 키 유무와 무관하게 모의 클라이언트로 실전 실행 주체 검증
+        dry_run = patch.object(bots, "is_dry_run", return_value=False)
+        self.addCleanup(dry_run.stop)
+        dry_run.start()
         # Layer 1 Guardrail 검증: 기본 LIVE_EXECUTOR_OWNER='node' 상태에서는 Python 실전 매도 원천 차단
         os.environ["LIVE_EXECUTOR_OWNER"] = "node"
         with patch.object(bots, "is_backend_running", return_value=False), patch.object(

@@ -136,6 +136,7 @@ import {
   claimLiveSellIntentAtomic,
   releaseFailedSellIntentAtomic,
   confirmSellIntentAtomic,
+  hasFinalExecution,
   reconcileUnknownTimeoutIntents,
   resetGuardrailEmergencyState,
   getGuardrailStatus,
@@ -7188,7 +7189,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
             const oDetail = await oResp.json();
             const state = String(oDetail?.state || "");
             const filledVol = Number(oDetail?.executed_volume || 0);
-            if (state === "done" || state === "cancel") {
+            if (hasFinalExecution(oDetail)) {
               isOrderDone = true;
               if (filledVol > 0) {
                 execVolume = String(oDetail.executed_volume);
@@ -7243,6 +7244,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
                     });
                     if (cResp.status === 200) {
                       const cDetail = await cResp.json();
+                      if (!hasFinalExecution(cDetail)) continue;
                       const cFilled = Number(cDetail?.executed_volume || 0);
                       if (cFilled > 0) {
                         isOrderDone = true;
@@ -7391,7 +7393,8 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
           if (oResp.status === 200) {
             const oDetail = await oResp.json();
             const postState = String(oDetail?.state || "");
-            filledAfterCancel = Number(oDetail?.executed_volume || 0);
+            if (!hasFinalExecution(oDetail)) throw new Error("취소 후 최종 체결량 미확정");
+            filledAfterCancel = Number(oDetail.executed_volume);
             if (filledAfterCancel > 0) {
               postCancelVerified = true;
               execVolume = String(oDetail.executed_volume);

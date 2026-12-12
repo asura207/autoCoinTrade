@@ -1797,11 +1797,19 @@ export async function confirmSellIntentAtomic(db, { intentId, upbitOrderUuid = n
   return typeof withDbWriteLock === "function" ? await withDbWriteLock(runTx) : await runTx();
 }
 
+// 취소 요청 성공만으로는 최종 체결량을 알 수 없다. 누락된 수량도 0으로 간주하지 않는다.
+export function hasFinalExecution(detail) {
+  const state = String(detail?.state || "").toLowerCase();
+  const volume = detail?.executed_volume;
+  if (typeof volume !== "number" && (typeof volume !== "string" || !volume.trim())) return false;
+  return (state === "done" || state === "cancel") && Number.isFinite(Number(volume)) && Number(volume) >= 0;
+}
+
 /**
  * [Antigravity-Doc] [Layer 2] `UNKNOWN_TIMEOUT` 및 장기 고착(기본 90초 초과) `PENDING`/`SUBMITTED` 인텐트 업비트 사후 정산기
  * - `GET /v1/order?identifier={lookupIdentifier}`로 거래소 실제 주문 상태를 확정한다:
  *   1) HTTP 404(`order_not_found`): BUY는 `FAILED_NOT_CREATED` + 선차감 원화 1회 환불, SELL은 `closing_lock = 0` 해제
- *   2) HTTP 200: `wait` 상태면 취소 후 재조회 → 체결량(`executed_volume > 0`) 있으면 멱등 확정, 0체결 취소면 환불/락 해제
+ *   2) HTTP 200: `wait` 상태면 취소 후 재조회 → done/cancel 확인 후 체결량(`executed_volume > 0`) 있으면 멱등 확정, 0체결 취소면 환불/락 해제
  *   3) HTTP 5xx/429/네트워크 오류: 상태를 보존해 다음 주기에 안전하게 재시도
  */
 export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}) {
@@ -1923,7 +1931,13 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
           }
         }
 
-        const filledVol = Number(detail?.executed_volume || 0);
+        if (!hasFinalExecution(detail)) {
+          summary.pending++;
+          summary.details.push({ intent_id: intentId, side: intent.side, action: "AWAIT_FINAL_EXECUTION" });
+          continue;
+        }
+
+        const filledVol = Number(detail.executed_volume);
         const tradesArr = Array.isArray(detail?.trades) ? detail.trades : [];
         const totalFunds = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);
 
