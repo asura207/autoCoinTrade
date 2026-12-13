@@ -22,6 +22,7 @@
  *   이중 적용(0.9 × 0.9 = 81%)이나 Draining 봇의 `virtual_krw > 0` 유출이 발생하지 않도록 유지할 것.
  */
 
+import { sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
 // [Antigravity-Doc] 가상거래(Arena) 및 백테스트 공통 기준 상수 (업비트 원화마켓 수수료 0.05%, 최소주문 5,000원, 봇당 초기 시드 100만 원)
@@ -420,6 +421,12 @@ export function calculateKelloggIndicators(m15Candles, dayCandles, currentPrice,
  */
 export function buildIndicators(marketData, options = {}) {
   const price = Number(marketData?.price || 0);
+  const cfg = options.params || {};
+  const period = (value, fallback) => Number.isInteger(Number(value)) && Number(value)>=2 && Number(value)<=200 ? Number(value) : fallback;
+  const lookback = period(cfg.lookback_days, 8);
+  const bbPeriod = period(cfg.bb_period, 20);
+  const bbStd = Number(cfg.bb_std ?? cfg.bb_stddev ?? 2);
+  const atrPeriod = period(cfg.atr_period, 14);
   const day = marketData?.candles?.day || [];
   const m240 = marketData?.candles?.m240 || [];
   const m60 = marketData?.candles?.m60 || [];
@@ -431,7 +438,7 @@ export function buildIndicators(marketData, options = {}) {
     const closes = day.map((c) => Number(c.trade_price));
     const cur = day[day.length - 1];
     const prev = day[day.length - 2];
-    const base7 = day.length >= 8 ? Number(day[day.length - 8].trade_price) : null;
+    const base7 = day.length >= lookback ? Number(day[day.length - lookback].trade_price) : null;
     ind.day = {
       closes,
       curTime: cur.candle_date_time_kst || null,
@@ -439,7 +446,7 @@ export function buildIndicators(marketData, options = {}) {
       prevHigh: Number(prev.high_price),
       prevLow: Number(prev.low_price),
       ma5: computeSma(closes, 5),
-      ma20: computeSma(closes, 20),
+      ma20: computeSma(closes, period(cfg.ma_period, 20)),
       ma60: computeSma(closes, 60),
       momentum7dPct: base7 && base7 > 0 && price > 0 ? ((price - base7) / base7) * 100 : null,
       recentHigh20: Math.max(...day.slice(-21, -1).map((c) => Number(c.high_price))),
@@ -467,7 +474,7 @@ export function buildIndicators(marketData, options = {}) {
     const ema60Arr = computeEma(closes, 60);
     const ema20 = ema20Arr.length ? ema20Arr : [null];
     const ema60 = ema60Arr.length ? ema60Arr : [null];
-    const atr14 = computeAtrSeries(m60, 14);
+    const atr14 = computeAtrSeries(m60, atrPeriod);
     const lastClosedVol = Number(m60[m60.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m60, 2, 20);
     ind.m60 = {
@@ -487,8 +494,8 @@ export function buildIndicators(marketData, options = {}) {
     const rsiSeries = computeRsiSeries(closes, 14);
     const ema20Arr15 = computeEma(closes, 20);
     const ema60Arr15 = computeEma(closes, 60);
-    const macdSeries = computeMacdSeries(closes, 12, 26, 9);
-    const bandwidthSeries = computeBandwidthSeries(closes, 20, 2.0);
+    const macdSeries = computeMacdSeries(closes, period(cfg.fast_period,12), period(cfg.slow_period,26), period(cfg.signal_period,9));
+    const bandwidthSeries = computeBandwidthSeries(closes, bbPeriod, bbStd);
     const n = m15.length;
     const cur = m15[n - 1];
     const closed = m15[n - 2];
@@ -508,12 +515,12 @@ export function buildIndicators(marketData, options = {}) {
       }
     }
     const recentRsi = rsiSeries.slice(-3).filter((v) => v !== null && v !== undefined);
-    const atr14_15m = computeAtrSeries(m15, 14);
+    const atr14_15m = computeAtrSeries(m15, atrPeriod);
     ind.m15 = {
       closes,
       rsi: rsiSeries[n - 1] ?? null, // 데이터 부족 시 50 중립값으로 진입 판정을 통과시키지 않는다
       rsiMin3: recentRsi.length > 0 ? Math.min(...recentRsi) : null,
-      bb: computeBollinger(closes, 20, 2.0),
+      bb: computeBollinger(closes, bbPeriod, bbStd),
       bandwidthSeries,
       ema20: ema20Arr15.length ? ema20Arr15[n - 1] : null,
       ema60: ema60Arr15.length ? ema60Arr15[n - 1] : null,
@@ -1771,8 +1778,8 @@ const STRATEGIES = {
     const absTh = Number(params.abs_momentum_threshold_pct ?? 1.5); // 단일 원천: ARENA 시드 1.5% (폴백 1.2% 불일치 수정)
     const topN = Number(params.top_n ?? 2);
     if (held.length > 0) {
-      if (info.momPct < 0) return sell(`모멘텀 이탈 (7일 ${fmt(info.momPct)}%)`);
-      return hold(`보유 중 (7일 모멘텀 ${fmt(info.momPct)}% / ${info.rank}위)`);
+      if (info.momPct < 0) return sell(`모멘텀 이탈 (${Number(params.lookback_days || 8)-1}일 ${fmt(info.momPct)}%)`);
+      return hold(`보유 중 (${Number(params.lookback_days || 8)-1}일 모멘텀 ${fmt(info.momPct)}% / ${info.rank}위)`);
     }
     if (info.rank <= topN && info.momPct >= absTh) {
       const m15 = ind?.m15 || options.indicators?.m15;
@@ -1781,9 +1788,9 @@ const STRATEGIES = {
         const filter = checkUpperWickAndOverextension(m15.cur || m15.closed, curPrice, m15.ema20, m15.vwap);
         if (!filter.ok) return hold(filter.reason);
       }
-      return buy(`듀얼 모멘텀 ${info.rank}위 (7일 +${fmt(info.momPct)}% ≥ +${absTh}%)`);
+      return buy(`듀얼 모멘텀 ${info.rank}위 (${Number(params.lookback_days || 8)-1}일 +${fmt(info.momPct)}% ≥ +${absTh}%)`);
     }
-    return hold(`7일 모멘텀 ${info.rank}위 (${fmt(info.momPct)}%)`);
+    return hold(`${Number(params.lookback_days || 8)-1}일 모멘텀 ${info.rank}위 (${fmt(info.momPct)}%)`);
   },
 
   // [Antigravity-Doc] bot_04 (BB 스퀴즈 VCP 돌파): 15m 밴드폭 20봉 최저 응축(≤1.1배) 후 거래량 급증 + 상단 돌파 진입, 중심선 하향 이탈 청산
@@ -1843,10 +1850,16 @@ const STRATEGIES = {
 
   // [Antigravity-Doc] bot_06 (다단계 분할 그리드): 1h 급락 패닉 차단 + RSI ≤ 32 & BB 하단 부근 1차 진입 후 -3.0%/-6.0% 하락 시 최대 3차 분할 매수, 개별 포지션 +2.0% 개별 익절
   // bot_06: 다단계 분할 매수 그리드
-  bot_06({ price, ind, held, params }) {
+  bot_06({ price, ind, held, params, options }) {
     const m = ind.m15;
+    const aggregateStop = gridStop(held, price, params);
+    if (aggregateStop) return sell(aggregateStop,{ sellPositionIds:held.map(p=>p.id) });
+    const h = ind.m60;
+    const panic = options.btcContext?.isWaterfallDump || (h && (
+      (Number.isFinite(h.rsi) && h.rsi < 25) || (h.ema20>0 && pctChange(price,h.ema20)<-4.5) ||
+      (h.ema20>0 && h.ema60>h.ema20 && price<h.ema20)));
     const tp = Number(params.take_profit_pct ?? 2.0);
-    const maxSplits = Math.max(1, Number(params.max_splits ?? 3));
+    const maxSplits = Math.min(3, Math.max(1, Number(params.max_splits ?? 3)));
     const rawRatio = Number(params.order_ratio ?? 0.45);
     const normRatio = Math.min(1, rawRatio > 1 ? rawRatio / 100 : (rawRatio > 0 ? rawRatio : 0.45));
     const splitOrderRatio = normRatio / maxSplits;
@@ -1855,7 +1868,10 @@ const STRATEGIES = {
       if (winners.length > 0) {
         return sell(`그리드 개별 익절 (+${tp}% 도달 ${winners.length}건)`, { sellPositionIds: winners.map((p) => p.id) });
       }
-      if (held.length < maxSplits) {
+      if (panic || (options.btcContext && (!h || !Number.isFinite(h.rsi) || !(h.ema20>0))))
+        return hold("그리드 추가 매수 보류 · 급락/하락 추세 또는 데이터 부족");
+      const legs = options.cycleCount ?? held.length;
+      if (legs < maxSplits) {
         // 분할 기준은 최초 진입가가 아니라 '직전 분할' 평단가다.
         // 이전에는 1차 가격 기준으로 -3%/-6%를 재서, 2차 진입 후 3차 기준이 안 맞았다.
         const sortedHeld = held.slice().sort((a, b) => a.id - b.id);
@@ -1864,10 +1880,10 @@ const STRATEGIES = {
         const step1 = Number(params.grid_step_1_pct ?? 3.0);
         const step2 = Number(params.grid_step_2_pct ?? 6.0);
         const step2Delta = step2 > step1 ? step2 - step1 : step1;
-        if (held.length === 1 && drop >= step1) {
+        if (legs === 1 && drop >= step1) {
           return buy(`그리드 2차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 2, order_ratio: splitOrderRatio });
         }
-        if (held.length === 2 && drop >= step2Delta) {
+        if (legs === 2 && drop >= step2Delta) {
           // 직전 분할 대비 step2 - step1 (기본 3%, 누적 약 -6%)에서 3차 분할
           return buy(`그리드 3차 분할 매수 (직전 분할 대비 -${fmt(drop)}%)`, { splitIndex: 3, order_ratio: splitOrderRatio });
         }
@@ -1875,8 +1891,7 @@ const STRATEGIES = {
       return hold(`그리드 보유 ${held.length}분할`);
     }
     if (!m || !m.bb) return hold("15분봉 데이터 부족");
-    const h = ind.m60;
-    if (h && ((Number.isFinite(h.rsi) && h.rsi < 25) || (h.ema20 > 0 && pctChange(price, h.ema20) < -4.5))) {
+    if (panic) {
       return hold(`1시간봉 급락 패닉 그리드 진입 차단 (1h RSI ${fmt(h.rsi ?? 0, 1)})`);
     }
     const rsiEntry = Number(params.rsi_entry ?? 32);
@@ -2260,7 +2275,7 @@ export function evaluateStrategy(botId, marketData, indicators, position, option
   try {
     const resolvedInd =
       indicators ||
-      buildIndicators(marketData, { referenceTime: options?.referenceTime || marketData?.referenceTime || null });
+      buildIndicators(marketData, { params: options.params, referenceTime: options?.referenceTime || marketData?.referenceTime || null });
     const res = fn({
       price,
       marketData,
@@ -2300,7 +2315,7 @@ const candleCache = new Map();
 
 /** [Antigravity-Doc] 마켓·단위별 TTL 캐시 적중 시 즉시 반환하고 만료 시 `fetchCandlesFn` 호출 (실패 시 직전 캐시 폴백) */
 async function getCandlesCached(market, spec, fetchCandlesFn) {
-  const cacheKey = `${market}|${spec.unit}`;
+  const cacheKey = `${market}|${spec.unit}|${spec.count}`;
   const hit = candleCache.get(cacheKey);
   const nowMs = Date.now();
   if (hit && nowMs - hit.at < spec.ttlMs) return hit.rows;
@@ -2322,6 +2337,33 @@ async function getCandlesCached(market, spec, fetchCandlesFn) {
 }
 
 /** [Antigravity-Doc] 마켓별 최신 티커 + 4종 캔들(day/m240/m60/m15) + 통합 지표 패키지(`buildIndicators`) 조립 */
+// 공통 캐시를 변경하지 않고 봇별 지표를 계산한다.
+export async function strategyMarkets(base, botId, params, fetchCandles) {
+  if (!["bot_01","bot_02","bot_03","bot_04","bot_05","bot_07"].includes(botId)) return base;
+  const result = new Map();
+  for (const [market,md] of base) {
+    if (!md?.candles) { result.set(market, md); continue; }
+    const candles = {...md.candles};
+    const unit = botId==="bot_05" ? params.candle_unit || "minutes/15" : "minutes/15";
+    const requested = {
+      day: Math.max(Number(params.ma_period||0),Number(params.lookback_days||0)),
+      m60: Number(params.atr_period||0)+1,
+      m15: Math.max(Number(params.bb_period||0)+22, Number(params.slow_period||0)+Number(params.signal_period||0)+2, Number(params.atr_period||0)+1),
+    };
+    for (const spec of CANDLE_UNITS) {
+      const alt = spec.key==="m15" && unit!==spec.unit;
+      if (!alt && !(requested[spec.key]>spec.count)) continue;
+      if (alt && !/^minutes\/(1|3|5|10|15|30|60|240)$/.test(unit)) { candles.m15=[]; continue; }
+      const next = {...spec,unit:alt?unit:spec.unit,count:Math.min(200,Math.max(spec.count,requested[spec.key]||0))};
+      candles[spec.key]=await getCandlesCached(market,next,fetchCandles);
+    }
+    const local={...md,candles};
+    local.indicators=buildIndicators(local,{params});
+    result.set(market,local);
+  }
+  return result;
+}
+
 export async function buildMarketData(market, ticker, fetchCandlesFn) {
   const candles = {};
   for (const spec of CANDLE_UNITS) {
@@ -2377,6 +2419,7 @@ async function addColumnSafe(db, table, name, ddl) {
 
 /** [Antigravity-Doc] `bots`·`paper_trades`·`paper_bot_positions`·`bot_positions` 테이블의 Arena 확장 컬럼 안전 마이그레이션 */
 export async function ensureArenaSchema(db) {
+  await ensureStrategyTables(db);
   const cols = await columnNames(db, "bots");
   const hadSelectionColumn = cols.includes("is_selected_for_live");
   await addColumnSafe(db, "bots", "is_selected_for_live", "INTEGER NOT NULL DEFAULT 0");
@@ -2579,6 +2622,7 @@ async function paperBuy(db, bot, market, price, budgetKrw, reason, options = {})
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
     `)
     .run(bot.bot_id, market, uuid, volume, execPrice, buyAmount, fee, tradeId, execPrice, now, reason || null, options?.setup || null);
+  await registerEntry(db,{mode:"paper",bot,market,order:uuid,setup:options.setup||null,grid:options.grid});
   return { positionId: Number(pr.lastInsertRowid), tradeId, buyAmount, fee, volume, uuid, execPrice };
 }
 
@@ -2650,14 +2694,19 @@ const COOLDOWN_MS = 15 * 60 * 1000;
  * - (2) 신규/분할 진입: 동일 사이클 매도 마켓 및 15분 쿨다운 마켓 제외, BTC 급락 투매 회피·동시 역추세 1종목 제한·호가 품질 가드 통과 시 가상 매수.
  */
 export async function runPaperBot(db, bot, ctx) {
-  const { mdMap, universe, rankMap, tickerMap, getOrderbook } = ctx;
-  const btcContext = computeBtcWaterfallContext(mdMap.get("KRW-BTC"));
+  const { universe, tickerMap, getOrderbook } = ctx;
+  const btcContext = computeBtcWaterfallContext(ctx.mdMap.get("KRW-BTC"));
   const cfg = parseCfg(bot);
   const params = {
     ...cfg,
     stop_loss_pct: bot.stop_loss_pct,
     take_profit_pct: bot.take_profit_pct,
   };
+  const mdMap = await strategyMarkets(ctx.mdMap,bot.bot_id,params,ctx.fetchCandles);
+  const rankMap = bot.bot_id==="bot_03" ? computeMomentumRanking(mdMap,[...mdMap.keys()]) : ctx.rankMap;
+  const recent = await db.prepare(`SELECT market,buy_reason,profit_krw,sell_date FROM paper_trades
+    WHERE bot_id=? AND status='COMPLETED' AND sell_date>?`).all(bot.bot_id,kst(Date.now()-COOLDOWN_MS));
+  const dipStopped = recent.some(t=>Number(t.profit_krw)<0 && isDipReversionPositionOrSignal(bot.bot_id,t));
   const initial = Number(bot.paper_initial_capital || DEFAULT_PAPER_CAPITAL);
   const stopLoss = -Math.abs(Number(bot.stop_loss_pct || 2.5));
   const takeProfit = Math.abs(Number(bot.take_profit_pct || 4.5));
@@ -2681,6 +2730,13 @@ export async function runPaperBot(db, bot, ctx) {
     const md = mdMap.get(market);
     const price = Number(md?.price || tickerMap.get(market)?.trade_price || 0);
     if (!(price > 0)) continue;
+    const aggregateStop = bot.bot_id==="bot_06" && gridStop(group,price,cfg);
+    if (aggregateStop) {
+      await paperSell(db,bot,group,price,aggregateStop,{orderbook:md?.orderbook || getOrderbook?.(market)});
+      soldMarketsThisCycle.add(market);
+      lastAction=aggregateStop;
+      continue;
+    }
     const sellOb = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
     let groupPeak = 0;
     const perPosPeak = new Map();
@@ -2807,10 +2863,13 @@ export async function runPaperBot(db, bot, ctx) {
     if (bot.bot_id === "bot_10" && held.length >= 2) continue;
     if (held.length === 0 && heldByMarket.size >= maxMarkets) continue;
     const cdAt = cooldownMap.get(`${bot.bot_id}|${market}`) || 0;
-    if (held.length === 0 && Date.now() - cdAt < COOLDOWN_MS) continue;
+    if (held.length === 0 && (Date.now()-cdAt<COOLDOWN_MS || recent.some(t=>t.market===market))) continue;
+    const grid = bot.bot_id==="bot_06" ? await gridState(db,"paper",market,held) : null;
+    if (grid && recent.some(t=>t.market===market && t.profit_krw<0)) continue;
 
     const md = mdMap.get(market);
     const sig = evaluateStrategy(bot.bot_id, md, md.indicators, held, {
+      cycleCount:grid?.count,
       params,
       momentumRank: rankMap,
       market,
@@ -2829,7 +2888,7 @@ export async function runPaperBot(db, bot, ctx) {
         }
         continue;
       }
-      if (dipStopCdAt > 0 && Date.now() - dipStopCdAt < COOLDOWN_MS) {
+      if (dipStopped || (dipStopCdAt > 0 && Date.now() - dipStopCdAt < COOLDOWN_MS)) {
         if (!firstNote) {
           firstNote = `${market.replace("KRW-", "")}: [역추세 연쇄손절 쿨다운] 직전 손절 후 15분 시장 안정 대기`;
         }
@@ -2862,7 +2921,7 @@ export async function runPaperBot(db, bot, ctx) {
         continue;
       }
     }
-    const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { orderbook: candidateOb, setup: sig.setup || null });
+    const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { grid, orderbook: candidateOb, setup: sig.setup || null });
     if (filled) {
       lastAction = `[가상매수] ${market} ${sig.reason} (${ko(filled.buyAmount)}원)`;
       break;
@@ -2950,9 +3009,9 @@ function normalizeTimestampForCompare(v) {
 
 /**
  * 3대 전략군(TREND_SWING / VOLATILITY_BREAKOUT / REVERSAL_GRID) 주간 성과 평가 및 그룹별 1위 챔피언 선출
- * - 최근 7일 가상 실현손익 + 보유 포지션 미실현손익 기반 weekly_return_pct 계산
- * - 그룹 내 모든 봇의 7일 거래 횟수가 0회인 경우 Arena 누적 수익률(profit_rate_pct)로 안전 Fallback
- * - rotation_score = eval_return_pct - (|mdd_pct| * 0.5) + (eval_win_rate * 0.05) + (7일거래 >= minWeeklyTrades ? 1.0 : 0.0)
+ * - 최근 28일 가상 실현손익 + 보유 포지션 미실현손익 기반 weekly_return_pct 계산
+ * - 그룹 내 모든 봇의 28일 거래 횟수가 0회인 경우 Arena 누적 수익률(profit_rate_pct)로 안전 Fallback
+ * - rotation_score = eval_return_pct - (|mdd_pct| * 0.5) + (eval_win_rate * 0.05) + (28일거래 >= minWeeklyTrades ? 1.0 : 0.0)
  */
 function parseBotOverridesSafe(raw) {
   if (!raw) return {};
@@ -3073,7 +3132,7 @@ export function selectSingleMarketFitChampion(enrichedBots = [], { regimeContext
     }
   }
   if (pool.length === 0) {
-    return { champion: null, eligible_bot_ids: [], reason: `[${ctx.market_regime}/${ctx.recommended_action}] 적격 봇 없음 - 전원 BLOCK/거래 없음으로 이번 주 실전 선출 보류`, regime_context: ctx };
+    return { champion: null, eligible_bot_ids: [], reason: `[${ctx.market_regime}/${ctx.recommended_action}] 적격 봇 없음 - 성과 기준 미달 또는 시장 제한으로 실전 선출 보류`, regime_context: ctx };
   }
 
   pool.sort(
@@ -3090,7 +3149,7 @@ export function selectSingleMarketFitChampion(enrichedBots = [], { regimeContext
   const regimeLabel =
     bucket === "BEAR" ? "약세/방어장" : bucket === "BULL" ? "상승장" : "횡보장";
   const reason = winner
-    ? `[${ctx.market_regime}/${ctx.recommended_action}] ${regimeLabel} 적합 전략 1위 '${winner.nickname || winner.bot_id}'(${winner.strategy_group}) 단독 선출 (점수 ${winner.rotation_score >= 0 ? "+" : ""}${winner.rotation_score}, 주간수익 ${winner.weekly_return_pct}%, MDD ${winner.mdd_pct}%, 주간거래 ${winner.weekly_trade_count}건)`
+    ? `[${ctx.market_regime}/${ctx.recommended_action}] ${regimeLabel} 적합 전략 1위 '${winner.nickname || winner.bot_id}'(${winner.strategy_group}) 단독 선출 (점수 ${winner.rotation_score >= 0 ? "+" : ""}${winner.rotation_score}, ${winner.evaluation_window_days}일 수익 ${winner.weekly_return_pct}%, MDD ${winner.mdd_pct}%, 기간 거래 ${winner.weekly_trade_count}건)`
     : "선출 가능한 봇이 없습니다.";
 
   return { champion: winner, eligible_bot_ids: pool.map((b) => b.bot_id), reason, regime_context: ctx };
@@ -3098,7 +3157,7 @@ export function selectSingleMarketFitChampion(enrichedBots = [], { regimeContext
 
 /**
  * [Antigravity-Doc] 주간 3대 전략군(추세·스윙 / 변동성·돌파 / 역추세·그리드) 1위 챔피언 선출 및 실전 비중 산정기
- * - 최근 7일 롤링(ROLLING_7D) 가상 성과를 기본 평가하되, 그룹 내 7일 거래가 0건이면 누적 Arena 성적으로 자동 폴백.
+ * - 최근 28일 롤링(ROLLING_28D) 가상 성과를 기본 평가하되, 그룹 내 28일 거래가 0건이면 누적 Arena 성적으로 자동 폴백.
  * - `rotation_score = eval_return_pct - |mdd_pct| * 0.5 + eval_win_rate * 0.05 + (최소거래 충족 시 +1.0)`
  * - 배분 모드(`EQUAL_BY_EQUITY_TIER`, `SINGLE_MARKET_FIT_100`, `RANK_WEIGHTED_*`)에 따라 최종 실전 선출 봇과 목표 자본을 계산한다.
  */
@@ -3140,7 +3199,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
 
   const bots = await db.prepare("SELECT * FROM bots ORDER BY bot_id ASC").all();
   const allPaperTrades = await db
-    .prepare("SELECT bot_id, status, buy_date, sell_date, profit_krw FROM paper_trades")
+    .prepare("SELECT bot_id, status, buy_date, sell_date, profit_krw, buy_reason FROM paper_trades ORDER BY sell_date,id")
     .all();
 
   const tradesByBot = new Map();
@@ -3182,7 +3241,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
         const pnl = Number.isFinite(rawPnl) ? rawPnl : 0;
         if (closeTs && closeTs >= cutoffWindow) {
           weeklyRealized += pnl;
-          windowCompletedTrades.push({ closeTs, pnl });
+          windowCompletedTrades.push({ ...tr, closeTs, pnl });
           if (pnl > 0) weeklyWins++;
           else if (pnl < 0) weeklyLosses++;
         } else {
@@ -3234,6 +3293,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       paper_is_running: Number(bot.paper_is_running ?? 1),
       mdd_pct: mddPct,
       period_mdd_pct: effectiveWindowMddPct,
+      sample: metrics(windowCompletedTrades,baselineEquity),
+      setups: bot.bot_id==="bot_10" ? setupStats(windowCompletedTrades,safeInitialCap,parseCfg(bot)) : null,
       evaluation_window_days: evaluationDays,
       last_signal_text: bot.paper_status_msg || "시그널 대기 중",
       weekly_realized_krw: Math.floor(weeklyRealized),
@@ -3276,6 +3337,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       b.min_trade_bonus = tradeBonus;
       b.rotation_score = Number.isFinite(rawScore) ? Number(rawScore.toFixed(3)) : 0;
       b.evaluation_basis = basis;
+      b.hold_reasons = admission.reasons(b);
+      b.live_eligible = b.hold_reasons.length === 0;
     }
 
     gBots.sort(
@@ -3289,20 +3352,22 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
 
     gBots.forEach((b, idx) => {
       b.group_rank = idx + 1;
-      b.is_group_champion = idx === 0;
+      b.is_group_champion = false;
       b.champion_rank = null;
       b.recommended_ratio = 0;
     });
 
-    if (gBots.length > 0) {
-      champions.push(gBots[0]);
+    const champion = gBots.find(b=>b.live_eligible);
+    if (champion) {
+      champion.is_group_champion = true;
+      champions.push(champion);
     }
 
     groups[gCode] = {
       ...gMeta,
       evaluation_basis: basis,
       total_weekly_trades: totalGroupWeeklyTrades,
-      champion: gBots[0] || null,
+      champion: champion || null,
       candidates: gBots,
     };
   }
@@ -3312,7 +3377,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
   let marketRegimeContext = null;
   if (isSingleMarketFitMode) {
     marketRegimeContext = await readMarketRegimeContext(db, options.marketRegime);
-    const singlePick = selectSingleMarketFitChampion(enrichedBots, {
+    const singlePick = selectSingleMarketFitChampion(enrichedBots.filter(b=>b.live_eligible), {
       regimeContext: marketRegimeContext,
       minWeeklyTrades,
     });
@@ -3391,7 +3456,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
 
   return {
     evaluated_at: evaluatedAt,
-    cutoff_7d: cutoffWindow,
+    cutoff_7d: kst(Date.now()-7*86400000),
+    cutoff_28d: kst(Date.now()-28*86400000),
     cutoff_window: cutoffWindow,
     evaluation_days: evaluationDays,
     allocation_mode: allocationMode,
@@ -3489,13 +3555,17 @@ export async function runArenaCycle(db, deps) {
     .prepare("SELECT DISTINCT market FROM paper_bot_positions WHERE status = 'OPEN'")
     .all();
   const heldMarkets = heldRows.map((r) => r.market);
-  const markets = [...new Set([...universe, ...heldMarkets])];
-  const tickerMap = await deps.fetchTickersMap(markets);
+  const tracking = await db.prepare(`SELECT market FROM trades WHERE status='HOLDING' OR sell_date>=?
+    UNION SELECT market FROM paper_trades WHERE sell_date>=?`).all(kst(Date.now()-242*60000),kst(Date.now()-242*60000));
+  const markets = [...new Set([...universe,...heldMarkets])];
+  const sampleMarkets=[...new Set([...markets,...tracking.map(t=>t.market)])];
+  const tickerMap = await deps.fetchTickersMap(sampleMarkets);
   if (!tickerMap || tickerMap.size === 0) {
     lastCycleSummary = "업비트 시세 조회 실패 - 다음 사이클 재시도";
     return { ok: false, message: lastCycleSummary };
   }
   lastPriceMap = tickerMap;
+  await sampleTrades(db,tickerMap).catch(e=>console.warn("[Strategy samples]",e.message));
 
   const mdMap = new Map();
   for (const m of markets) {
@@ -3514,6 +3584,7 @@ export async function runArenaCycle(db, deps) {
         universe,
         rankMap,
         tickerMap,
+        fetchCandles: deps.fetchCandles,
         getOrderbook: deps?.getOrderbook,
       });
     } catch (err) {
@@ -3543,6 +3614,7 @@ export async function resetArena(db) {
         paper_is_running = 1,
         paper_status_msg = '가상거래 초기화 완료 (100만원 시드 순수 알고리즘 경쟁 재시작)'
   `).run();
+  await db.exec("DELETE FROM strategy_entries WHERE mode='paper'; DELETE FROM exit_observations WHERE mode='paper';");
   cooldownMap.clear();
   peakMap.clear();
 }

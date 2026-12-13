@@ -1,3 +1,4 @@
+import { gridStop } from "./strategy_risk.mjs";
 /**
  * [Antigravity-Doc] backend/common/backtest_service.mjs
  *
@@ -585,6 +586,7 @@ export function simulateBarByBarBacktest({
   let posSeq = 1;
 
   const openPositions = [];
+  let cycleCount = 0;
   const perPosPeak = new Map();
   const completedTrades = [];
   const equitySeries = [];
@@ -624,11 +626,12 @@ export function simulateBarByBarBacktest({
       dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
     } else {
       m15Slice = baseSlice;
-      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 4);
-      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 16);
+      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 60 / (Number(normUnit) || 15));
+      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 240 / (Number(normUnit) || 15));
       dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
     }
 
+    if (normId === "bot_05") m15Slice = baseSlice;
     const mdSlice = {
       market,
       price,
@@ -645,7 +648,7 @@ export function simulateBarByBarBacktest({
         m15: m15Slice,
       },
     };
-    const indSlice = buildIndicators(mdSlice, { referenceTime: barTime });
+    const indSlice = buildIndicators(mdSlice, { params: mergedParams, referenceTime: barTime });
     mdSlice.indicators = indSlice;
 
     const momPctVal = indSlice.day?.momentum7dPct;
@@ -658,9 +661,10 @@ export function simulateBarByBarBacktest({
         let strongerPeers = 0;
         for (const [, peerArr] of normalizedPeerDays) {
           const pastPeer = peerArr.filter((d) => tradingDateKST(d.candle_date_time_kst) < curTradingDate);
-          if (pastPeer.length >= 8) {
+          const lookback = Number(mergedParams.lookback_days || 8);
+          if (pastPeer.length >= lookback) {
             const pCur = Number(pastPeer[pastPeer.length - 1].trade_price || 0);
-            const pBase7 = Number(pastPeer[pastPeer.length - 8].trade_price || 0);
+            const pBase7 = Number(pastPeer[pastPeer.length - lookback].trade_price || 0);
             if (pCur > 0 && pBase7 > 0) {
               const pMom = ((pCur - pBase7) / pBase7) * 100;
               if (pMom > selfMom) strongerPeers++;
@@ -685,9 +689,9 @@ export function simulateBarByBarBacktest({
       }
 
       const toSell = [];
-      let exitReason = "";
-
-      for (const p of openPositions) {
+      let exitReason = normId === "bot_06" ? gridStop(openPositions, price, mergedParams) : "";
+      if (exitReason) toSell.push(...openPositions);
+      else for (const p of openPositions) {
         const pnlPct = ((price - p.avg_buy_price) / p.avg_buy_price) * 100;
         const posSl = normId === "bot_06" ? -9.0 : -Math.abs(slPct);
         const posTp = Math.abs(tpPct);
@@ -723,6 +727,7 @@ export function simulateBarByBarBacktest({
         if ((normId === "bot_10" || normId === "bot_06") && openPositions.length > 1) {
           // 다중 분할 봇(bot_06/bot_10)은 합산 평단가·개별 익절 판정을 위해 그룹 전체 기준으로 평가
           const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
+          cycleCount,
             params: mergedParams,
             peakPrice: groupPeak,
             market,
@@ -806,6 +811,7 @@ export function simulateBarByBarBacktest({
 
     // [Antigravity-Doc] 2단계: 신규 진입 또는 분할 추가 매수 평가 (동일 봉 매도 직후 재진입 금지, 수수료 포함 예산 및 최소 주문금액 5,000원 준수)
     // 2. 신규 매수 진입 또는 추가 분할 매수 평가 (동일 봉 매도 직후 재진입 금지)
+    if (!openPositions.length) cycleCount = 0;
     if (!soldThisBar && openPositions.length < maxSplitsPerMarket && cash >= PAPER_MIN_ORDER_KRW) {
       if (openPositions.length === 0 || isMultiSplitBot) {
         const groupPeak = openPositions.reduce(
@@ -813,6 +819,7 @@ export function simulateBarByBarBacktest({
           price
         );
         const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
+          cycleCount,
           params: mergedParams,
           peakPrice: groupPeak,
           market,
@@ -844,6 +851,7 @@ export function simulateBarByBarBacktest({
                 setup: sig.setup || null,
               };
               openPositions.push(newPos);
+              cycleCount++;
               perPosPeak.set(newPos.id, buyExecPrice);
               cash = Math.max(0, cash - buyAmount - buyFee);
             }

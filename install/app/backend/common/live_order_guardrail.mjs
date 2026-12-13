@@ -23,6 +23,8 @@
  * - Auto Kill-Switch(`tripGuardrailKillSwitchInTx`)는 실전 봇(`is_running=0`)만 정지하며, 10대 가상거래 Arena(`paper_is_running`)는 절대 건드리지 않는다.
  */
 
+import { admission, gridState, registerEntry } from "./strategy_risk.mjs";
+import { evaluateWeeklyStrategyChampions } from "./algo_lab_service.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 
@@ -838,18 +840,23 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
         botCfg = JSON.parse(latestBot.config_json || "{}");
       } catch {}
       const openPosRows = await db
-        .prepare("SELECT id, step_level, buy_amount FROM bot_positions WHERE bot_id = ? AND market = ? AND status = 'OPEN' ORDER BY id ASC")
+        .prepare("SELECT id, order_uuid, step_level, buy_amount FROM bot_positions WHERE bot_id = ? AND market = ? AND status = 'OPEN' ORDER BY id ASC")
         .all(normBotId, normMkt);
       const openCount = openPosRows.length;
       const isSplitBot = SPLIT_ALLOWED_BOTS.has(normBotId);
       const maxSteps =
         normBotId === "bot_06"
-          ? Math.min(5, Math.max(1, parsePositiveInt(botCfg.max_splits ?? botCfg.max_steps, 3)))
+          ? Math.min(3, Math.max(1, parsePositiveInt(botCfg.max_splits ?? botCfg.max_steps, 3)))
           : normBotId === "bot_10"
           ? 2
           : 1;
 
-      const requestedStep = options?.stepIndex !== undefined
+      const grid = normBotId==="bot_06" ? await gridState(db,"live",normMkt,openPosRows) : null;
+      if (grid && (grid.count>=maxSteps || (openCount && !options.gridSafe))) {
+        await commitWriteTx(db);
+        return {ok:false,code:"GRID_BLOCK",reason:"그리드 누적 차수 초과 또는 급락 확인 불가"};
+      }
+      const requestedStep = grid ? grid.count+1 : options?.stepIndex !== undefined
         ? Math.max(1, Math.floor(Number(options.stepIndex)))
         : openCount + 1;
 
@@ -1171,6 +1178,13 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
 
       // [Antigravity-Doc] 7단계: UNIQUE(bot_id, market, side, intent_bucket) 선점 INSERT 후 조건부 UPDATE(virtual_krw >= reservedKrw)로 원자적 선차감
       // 7. Layer 2: intent_bucket 유니크 선점 INSERT (PENDING) + virtual_krw 원자적 선차감
+      const evaluation = await evaluateWeeklyStrategyChampions(db);
+      const hold = await admission.check(db,latestBot,normMkt,reservedKrw,options.setup,evaluation);
+      if (hold) {
+        await db.prepare("UPDATE bots SET last_status_msg=? WHERE bot_id=?").run("[진입 보류] "+hold,normBotId);
+        await commitWriteTx(db);
+        return {ok:false,code:"ENTRY_HOLD",reason:hold};
+      }
       const intentId = options?.intentId ? String(options.intentId) : crypto.randomUUID();
       const intentBucket = buildBuyIntentBucket(normBotId, normMkt, requestedStep, options);
 
@@ -1203,6 +1217,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
         throw insErr;
       }
 
+      await registerEntry(db,{mode:"live",key:intentId,bot:latestBot,market:normMkt,setup:options.setup||null,grid});
       const deductRes = await db
         .prepare(
           `UPDATE bots
@@ -1457,6 +1472,10 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
     try {
       await beginWriteTx(db);
 
+      const entry = await db.prepare("SELECT * FROM strategy_entries WHERE entry_key=?").get(intentId);
+      setup = entry?.setup || setup;
+      if (setup && !buyReason?.includes("Setup ")) buyReason = `[Setup ${setup}] ${buyReason || ""}`;
+      stepLevel = entry?.leg || stepLevel;
       const intentRow = await db.prepare("SELECT * FROM live_order_intents WHERE intent_id = ?").get(intentId);
       if (!intentRow) {
         await commitWriteTx(db);
@@ -1556,6 +1575,7 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
           Number(atrSizingMult || 1.0)
         );
 
+      await db.prepare("UPDATE strategy_entries SET order_uuid=? WHERE entry_key=?").run(orderUuid,intentId);
       const invRow = await db
         .prepare("SELECT COALESCE(SUM(buy_amount), 0) AS invested FROM bot_positions WHERE bot_id = ? AND status = 'OPEN'")
         .get(botId);

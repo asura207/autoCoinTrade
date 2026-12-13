@@ -382,7 +382,7 @@ export default function ArenaTab({ ctx }) {
                       <th>봇 별명 / 알고리즘명</th>
                       <th>전략군</th>
                       <th style={{ textAlign: "right" }}>누적 수익률</th>
-                      <th style={{ textAlign: "right" }}>최근 7일 수익률</th>
+                      <th style={{ textAlign: "right" }}>최근 28일 수익률</th>
                       <th style={{ textAlign: "right" }}>로테이션 점수</th>
                       <th style={{ textAlign: "right" }}>총 평가자산</th>
                       <th style={{ textAlign: "right" }}>실현손익</th>
@@ -456,7 +456,7 @@ export default function ArenaTab({ ctx }) {
                                       border: "1px solid rgba(251, 191, 36, 0.55)",
                                       fontWeight: 800,
                                     }}
-                                    title={`그룹 내 1위 챔피언 · 차기 실전 후보 (${m.evaluation_basis === "ROLLING_7D" ? "7일 평가" : "누적 폴백"})`}
+                                    title={`그룹 내 1위 챔피언 · 차기 실전 후보 (${m.evaluation_basis === "ROLLING_28D" ? "28일 평가" : "누적 폴백"})`}
                                   >
                                     👑 전략군 1위 (차기 실전 후보)
                                   </span>
@@ -489,7 +489,7 @@ export default function ArenaTab({ ctx }) {
                             >
                               <div>{weeklyRate > 0 ? `+${weeklyRate}%` : `${weeklyRate}%`}</div>
                               <div style={{ fontSize: "10.5px", color: "#94a3b8", fontWeight: 500 }}>
-                                7일 {m.weekly_trade_count ?? 0}회
+                                28일 {m.weekly_trade_count ?? 0}회
                               </div>
                             </td>
                             <td style={{ textAlign: "right", fontWeight: 700, fontSize: "13px", color: isGroupChamp ? "#fde68a" : "#cbd5e1" }}>

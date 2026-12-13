@@ -33,6 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -73,6 +74,7 @@ import {
   normalizeBotId,
   getBotStrategyMeta,
   ensureArenaSchema,
+  strategyMarkets,
   seedArenaBots,
   evaluateStrategy,
   evaluateSmartExit,
@@ -192,7 +194,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.40";
+let APP_VERSION = "0.0.41";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -4323,6 +4325,12 @@ const server = http.createServer(async (req, res) => {
 
     // [Antigravity-Doc] GET /api/guardrail/status & POST /api/guardrail/reset-emergency —
     // 실전 주문 가드레일(리스/Kill-Switch/주문 속도 제한) 현황 조회 및 비상 정지 상태 수동 해제
+    if (pathname === "/api/strategy/report" && req.method === "GET") {
+      const evaluation = await evaluateWeeklyStrategyChampions(db);
+      const bots = evaluation.bots.map(({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
+        ({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live}));
+      return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db)});
+    }
     if (pathname === "/api/guardrail/status" && req.method === "GET") {
       const status = await getLiveGuardrailStatusPayload();
       return sendJson(res, 200, status);
@@ -4683,6 +4691,17 @@ const server = http.createServer(async (req, res) => {
       if (cfgInput === null || typeof cfgInput !== "object" || Array.isArray(cfgInput)) {
         return sendJson(res, 400, { success: false, message: "config는 유효한 JSON 객체여야 합니다." });
       }
+      const periods=["ma_period","lookback_days","atr_period","bb_period","fast_period","slow_period","signal_period"];
+      if (periods.some(k=>k in cfgInput && (!Number.isInteger(cfgInput[k]) || cfgInput[k]<2 || cfgInput[k]>178)) ||
+          (cfgInput.fast_period ?? 12)>=(cfgInput.slow_period ?? 26) ||
+          (cfgInput.slow_period ?? 26)+(cfgInput.signal_period ?? 9)>198 ||
+          ["bb_std","bb_stddev","grid_market_loss_pct"].some(k=>k in cfgInput && !(Number(cfgInput[k])>0 && Number(cfgInput[k])<=50)) ||
+          ["setup_a_enabled","setup_b_enabled"].some(k=>k in cfgInput && typeof cfgInput[k]!=="boolean") ||
+          (botId==="bot_05" && cfgInput.candle_unit && !/^minutes\/(1|3|5|10|15|30|60|240)$/.test(cfgInput.candle_unit))) {
+        return sendJson(res,400,{success:false,detail:"기간은 2~178, MACD 단기 < 장기, 장기+시그널 ≤ 198, 배수와 손절률은 0 초과 50 이하로 입력하세요."});
+      }
+      if (botId==="bot_05" && cfgInput.bb_std==null && cfgInput.bb_stddev!=null) cfgInput.bb_std=cfgInput.bb_stddev;
+      if (botId==="bot_05" && cfgInput.bb_std!=null) cfgInput.bb_stddev=cfgInput.bb_std;
       for (const [k, v] of Object.entries(cfgInput)) {
         if (typeof v === "number" && !Number.isFinite(v)) {
           return sendJson(res, 400, { success: false, message: `config.${k} 값이 유효한 숫자가 아닙니다.` });
@@ -5544,6 +5563,8 @@ const server = http.createServer(async (req, res) => {
         exported_at: nowKSTString(),
         system_settings: safeSystemSettings,
         bots: await db.prepare("SELECT * FROM bots").all(),
+        strategy_entries: await db.prepare("SELECT * FROM strategy_entries WHERE order_uuid IS NOT NULL").all(),
+        exit_observations: await db.prepare("SELECT * FROM exit_observations").all(),
         trades: await db.prepare("SELECT * FROM trades").all(),
         bot_positions: await db.prepare("SELECT * FROM bot_positions").all(),
         paper_trades: paperTrades,
@@ -5647,14 +5668,23 @@ const server = http.createServer(async (req, res) => {
           b.drain_started_at || null
         );
       }
+      for (const [table, fields] of [
+        ["strategy_entries", "entry_key mode order_uuid bot_id market setup version config_snapshot cycle_id leg low_price high_price"],
+        ["exit_observations", "mode trade_id sell_uuid minutes sampled_at price"]
+      ]) {
+        const cols = fields.split(" ");
+        await db.exec(`DELETE FROM ${table}`);
+        const insert = db.prepare(`INSERT INTO ${table} (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`);
+        for (const row of payload[table] || []) await insert.run(...cols.map(c => row[c] ?? null));
+      }
       for (const t of payload.trades || []) {
         await db.prepare(`
           INSERT INTO trades (
             id, bot_id, market, buy_order_uuid, sell_order_uuid,
             buy_price, buy_volume, buy_amount, buy_date,
             sell_price, sell_volume, sell_amount, sell_date,
-            profit_krw, profit_pct, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            profit_krw, profit_pct, status, buy_reason, sell_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           t.id,
           t.bot_id,
@@ -5671,7 +5701,7 @@ const server = http.createServer(async (req, res) => {
           t.sell_date ?? null,
           t.profit_krw !== null && t.profit_krw !== undefined ? Math.floor(Number(t.profit_krw)) : null,
           t.profit_pct ?? null,
-          t.status || "HOLDING"
+          t.status || "HOLDING", t.buy_reason ?? null, t.sell_reason ?? null
         );
       }
       const seenPositionOrderUuids = new Set();
@@ -6928,6 +6958,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       now,
       bot.bot_id
     );
+    await registerEntry(db,{mode:"paper",bot:latestBot,market,order:orderUuid,setup:options.setup||null});
     return true;
   }
 
@@ -6979,6 +7010,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
   );
 
   if (!claim || !claim.ok) {
+    if (claim?.code==="ENTRY_HOLD") markBotDiagnosticStatus(bot.bot_id);
     console.warn(
       `[LiveBuySkip][${bot.bot_id}][${normMkt}] 가드레일 선점 차단 (${claim?.code || "UNKNOWN"}): ${claim?.reason || ""}`
     );
@@ -8693,7 +8725,7 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
   try {
     openRows = await db
       .prepare(
-        `SELECT p.*, b.stop_loss_pct, b.take_profit_pct, b.nickname, b.name, b.is_selected_for_live
+        `SELECT p.*, b.stop_loss_pct, b.take_profit_pct, b.nickname, b.name, b.is_selected_for_live, b.config_json
          FROM bot_positions p
          JOIN bots b ON p.bot_id = b.bot_id
          WHERE p.market = ? AND p.status = 'OPEN'
@@ -8756,7 +8788,9 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
         stopLossPct,
       });
 
-      if (smartExit && smartExit.signal === "SELL") {
+      const gridExit=pos.bot_id==="bot_06" && gridStop(openRows.filter(p=>p.bot_id===pos.bot_id),price,JSON.parse(pos.config_json || "{}"));
+      if (gridExit) exitReason = gridExit;
+      else if (smartExit && smartExit.signal === "SELL") {
         exitReason = smartExit.reason;
       } else if (pnlPct <= stopLossPct) {
         exitReason = `틱즉시손절(${pnlPct.toFixed(2)}%)`;
@@ -8928,7 +8962,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
       }
     }
     const { computeMomentumRanking } = await import("./common/algo_lab_service.mjs");
-    const rankMap = options?.rankMapOverride || computeMomentumRanking(mdMap, allMarkets);
+    const sharedMarkets = mdMap;
     const btcContext = computeBtcWaterfallContext(mdMap.get("KRW-BTC"));
 
     const sellOpts = options?.skipUpbitApi ? { skipUpbitApi: true } : {};
@@ -8945,6 +8979,8 @@ export async function runLiveTradingBotsCycle(options = {}) {
         take_profit_pct: bot.take_profit_pct,
       };
 
+      const mdMap = await strategyMarkets(sharedMarkets,bot.bot_id,params,fetchUpbitCandlesSorted);
+      const rankMap = options?.rankMapOverride || computeMomentumRanking(mdMap,allMarkets);
       // 1) 보유 포지션 손절/익절 및 알고리즘 SELL 시그널 평가 (BLOCK/해제/일시정지/잔고부족 여부와 무관하게 무조건 실행)
       const openByMarket = new Map();
       for (const p of bot.open_positions || []) {
@@ -8985,6 +9021,11 @@ export async function runLiveTradingBotsCycle(options = {}) {
         }
 
         const md = mdMap.get(mkt);
+        const gridExit=bot.bot_id==="bot_06" && gridStop(openByMarket.get(mkt),curPrice,cfg);
+        if (gridExit) {
+          if (await executeBotSellOrder(bot,pos,curPrice,gridExit,sellOpts)) soldPosIds.add(pos.id);
+          continue;
+        }
 
         // 3단계 스마트 청산 유틸리티 (본절 스탑, 시간 제한 청산, 동적 ATR 트레일링 스탑)
         const smartExit = evaluateSmartExit({
@@ -9106,6 +9147,12 @@ export async function runLiveTradingBotsCycle(options = {}) {
         continue;
       }
 
+      const evaluated=(await evaluateWeeklyStrategyChampions(db)).by_bot_id[bot.bot_id];
+      if (!evaluated?.live_eligible) {
+        await db.prepare("UPDATE bots SET last_status_msg=?, updated_at=? WHERE bot_id=?")
+          .run("[진입 보류] "+(evaluated?.hold_reasons.join(", ")||"성과 확인 불가"),now,bot.bot_id);
+        continue;
+      }
       // [최소 주문금액(5,050원) 미달 자금 복원 대기 상태] 주문 거절 반복 없이 대기 후 복원 즉시 자동 매수 재개
       const availForNewBuy = Number(refreshedBot.virtual_krw || 0);
       if (availForNewBuy >= 0 && availForNewBuy < MIN_LIVE_ORDER_SAFE_KRW) {
@@ -9233,7 +9280,9 @@ export async function runLiveTradingBotsCycle(options = {}) {
         if (bot.bot_id === "bot_10" && held.length >= 2) continue;
 
         // 매도 직후 동일 종목 재진입 쿨다운(15분)은 아래 precheckLiveBuyPaceLimits에서 통합 검사 및 쓰로틀 로그/상태 기록
+        const grid = bot.bot_id==="bot_06" ? await gridState(db,"live",mkt,held) : null;
         const sig = evaluateStrategy(bot.bot_id, md, md.indicators, held, {
+          cycleCount:grid?.count,
           params,
           momentumRank: rankMap,
           market: mkt,
@@ -9301,6 +9350,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
               ...sellOpts,
               setup: sig.setup || null,
               stepIndex: held.length + 1,
+              gridSafe: Boolean(grid && !btcContext.isWaterfallDump),
               ignoreCooldown: Boolean(options?.ignoreCooldown),
               ignoreMinInterval: Boolean(options?.ignoreMinInterval),
               atrSizingMult: atrInfo.atr_sizing_mult,
@@ -9329,6 +9379,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
         const postMsg = String(postBotRow?.last_status_msg || "");
         const isHardPreservedMsg = postMsg.includes("가드레일") || postMsg.includes("타임아웃 정산");
         const isDiagnosticSkipMsg =
+          postMsg.includes("[진입 보류]") ||
           postMsg.includes("호가 품질 가드") ||
           postMsg.includes("블랙리스트") ||
           postMsg.includes("미체결") ||

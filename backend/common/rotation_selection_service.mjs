@@ -21,6 +21,7 @@ import {
   evaluateWeeklyStrategyChampions,
   getArenaLeaderboard,
 } from "./algo_lab_service.mjs";
+import { kst } from "./strategy_risk.mjs";
 import { dispatchMultiChannelNotification } from "./notification_hub.mjs";
 
 export function createRotationSelectionService(deps) {
@@ -132,6 +133,9 @@ export function createRotationSelectionService(deps) {
     if (unknown.length > 0) {
       throw new Error(`존재하지 않는 봇입니다: ${unknown.join(", ")}`);
     }
+    const evaluation = await evaluateWeeklyStrategyChampions(db);
+    const blocked = ids.filter(id=>!evaluation.by_bot_id[id]?.live_eligible);
+    if (blocked.length) throw new Error("실전 성과 기준 미달 · "+blocked.join(", "));
     const ratios = selected.map((it) => Number(it?.allocation_ratio));
     if (ratios.some((r) => !Number.isFinite(r) || r < 0 || r > 1)) {
       throw new Error("봇별 투자 비율(allocation_ratio)은 0 ~ 1 사이 값이어야 합니다.");
@@ -465,7 +469,7 @@ export function createRotationSelectionService(deps) {
           return (
             `${idx + 1}. [${b.bot_id}] ${b.nickname} (${b.name}) | 전략군: ${b.strategy_group || b.strategy_type} | AI필터: ${aiOverride}\n` +
             `   - 모의투자 누적손익: ${Number(b.cumulative_profit_krw || 0).toLocaleString("ko-KR")}원 (${b.profit_rate_pct}%)` +
-            (evalBot ? ` | 최근 7일: ${evalBot.weekly_return_pct}% (${evalBot.weekly_trade_count}건, 평가점수 ${evalBot.rotation_score})\n` : "\n") +
+            (evalBot ? ` | 최근 28일: ${evalBot.weekly_return_pct}% (${evalBot.weekly_trade_count}건, 평가점수 ${evalBot.rotation_score})\n` : "\n") +
             `   - 최대낙폭(MDD): ${b.mdd_pct}% | 승률: ${b.win_rate_pct}% (총 ${b.total_trades}전 ${b.win_trades}승 ${b.lose_trades}패)\n` +
             `   - 전략 상세: ${b.description}`
           );
@@ -490,8 +494,8 @@ export function createRotationSelectionService(deps) {
   ---
 
   ### [필수 선정 및 배분 원칙 (단일 봇 100% 집중 모드)]
-  1. AI필터가 BLOCK인 봇은 원칙적으로 제외하고, ALLOW 봇 중 현재 시장 체제에 가장 적합하며 최근 7일 거래 검증이 완료된 봇 단 1개만 선정하십시오 (약세장에서 거래 0건으로 0%인 추세봇 제외).
-  2. 하락장/약세장(${isBearish ? "현재 해당" : "해당 없음"}): 역추세·그리드·VWAP 올라운더 전략군 중 손실 방어력(MDD, 7일 수익, 승률)이 가장 뛰어난 1개 봇 선정.
+  1. AI필터가 BLOCK인 봇은 원칙적으로 제외하고, ALLOW 봇 중 현재 시장 체제에 가장 적합하며 최근 28일 거래 검증이 완료된 봇 단 1개만 선정하십시오 (약세장에서 거래 0건으로 0%인 추세봇 제외).
+  2. 하락장/약세장(${isBearish ? "현재 해당" : "해당 없음"}): 역추세·그리드·VWAP 올라운더 전략군 중 손실 방어력(MDD, 28일 수익, 승률)이 가장 뛰어난 1개 봇 선정.
   3. 상승장: 추세·스윙 / 변동성 돌파 / 올라운더 중 주간 수익률 및 리스크 대비 성과 1위 봇 1개 선정.
   4. selected_bots 배열 길이는 반드시 정확히 1이어야 하며 allocation_ratio는 반드시 1.0 이어야 합니다.
   5. 반드시 다른 부가 텍스트 없이 오직 유효한 순수 JSON 형식 하나만 출력하십시오:
@@ -626,7 +630,7 @@ export function createRotationSelectionService(deps) {
                 allocation_ratio: 1.0,
                 reason:
                   rotEvaluation.selection_reason ||
-                  `시장 적합도 및 주간 평가 1위 (점수 ${winner.rotation_score}, 주간수익 ${winner.weekly_return_pct}%, MDD ${winner.mdd_pct}%)`,
+                  `시장 적합도 및 주간 평가 1위 (점수 ${winner.rotation_score}, 28일 수익 ${winner.weekly_return_pct}%, MDD ${winner.mdd_pct}%)`,
               },
             ],
           };
@@ -654,9 +658,14 @@ export function createRotationSelectionService(deps) {
       }
 
       // 실전 봇 라인업 자동 적용 (계좌 유지 로직: 90% 원금 배분, 10% 안전 버퍼 엄격 보존)
-      const applyRes = await applyLiveBotsSelection(
+      const eligible = parsed.selected_bots.filter(b=>rotEvaluation.by_bot_id[b.bot_id]?.live_eligible);
+      if (eligible.length !== parsed.selected_bots.length) {
+        parsed.selected_bots=rotEvaluation.champions.map(c=>({bot_id:c.bot_id,rank:c.champion_rank,
+          allocation_ratio:c.recommended_ratio/100, reason:"성과 적격 후보로 대체"}));
+      }
+      const applyRes = parsed.selected_bots.length ? await applyLiveBotsSelection(
         parsed.selected_bots.map((b) => ({ bot_id: b.bot_id, allocation_ratio: b.allocation_ratio }))
-      );
+      ) : {cash_hold:true};
 
       const fullResult = {
         evaluated_at: nowStr,
@@ -1215,7 +1224,16 @@ export function createRotationSelectionService(deps) {
       });
 
       if (!evaluation.champions || evaluation.champions.length === 0) {
-        throw new Error("선출 가능한 전략군별 챔피언 봇이 없습니다.");
+        const now=nowKSTString();
+        const next=kst(Date.now()+86400000).slice(0,10)+" "+String(config.rotation_hour_kst).padStart(2,"0")+":00:00";
+        const summary="적격 봇 없음 · 현금 대기, 기존 포지션 청산 감시 유지";
+        const previous=evaluation.bots.filter(b=>b.is_selected_for_live);
+        await db.prepare(`INSERT INTO auto_rotation_history(trigger_type,previous_bots_json,elected_bots_json,
+          draining_positions_count,transferred_krw,summary_text,created_at) VALUES (?,?,'[]',0,0,?,?)`)
+          .run(triggerType,JSON.stringify(previous.map(b=>({bot_id:b.bot_id,nickname:b.nickname}))),summary,now);
+        await db.prepare("UPDATE auto_rotation_config SET last_rotated_at=?,next_rotation_at=?,updated_at=? WHERE id=1")
+          .run(now,next,now);
+        return {success:true,cash_hold:true,summary_text:summary,elected_bots:[],status:await getRotationStatusPayload({skipMarketFetch:true})};
       }
 
       let applyRes = null;
@@ -1250,7 +1268,7 @@ export function createRotationSelectionService(deps) {
           const hadAnyPreviousLive = currentLiveBots.length > 0;
           const wasAnyPreviousRunning = currentLiveBots.some((b) => Number(b.is_running) === 1);
           const nextRunningFlag =
-            triggerType === "SCHEDULED_WEEKLY" && hadAnyPreviousLive ? (wasAnyPreviousRunning ? 1 : 0) : 1;
+            ["SCHEDULED_WEEKLY","DAILY_REVIEW"].includes(triggerType) && hadAnyPreviousLive ? (wasAnyPreviousRunning ? 1 : 0) : 1;
 
           const botsInput = allBots.map((b) => ({
             bot_id: b.bot_id,
@@ -1399,7 +1417,7 @@ export function createRotationSelectionService(deps) {
         }));
 
         applyRes = await applyLiveBotsSelection(selected, [], forcedCapital, {
-          inheritRunningFromPrevious: triggerType === "SCHEDULED_WEEKLY",
+          inheritRunningFromPrevious: ["SCHEDULED_WEEKLY","DAILY_REVIEW"].includes(triggerType),
           rankPriorityMap,
           skipLiveAccountSync,
         });
@@ -1436,7 +1454,7 @@ export function createRotationSelectionService(deps) {
       const capMetaText = isEquityTierMode
         ? ` | 기준자산 ${principalKrw.toLocaleString("ko-KR")}원 → ${electedSummaryItems.length}봇 균등(목표 ${Number(applyRes.per_bot_target_krw || 0).toLocaleString("ko-KR")}원) · 90% 상한(${Number(applyRes.global_cap_krw || 0).toLocaleString("ko-KR")}원) 중 ${Number(applyRes.utilization_pct || 0)}% 사용 · Draining 차감 ${Number(applyRes.total_draining_locked_krw || 0).toLocaleString("ko-KR")}원`
         : "";
-      const summaryText = `${triggerType === "SCHEDULED_WEEKLY" ? "주간 자동" : "수동 즉시"} 로테이션 (${config.allocation_mode}): ${champText}${capMetaText}${evaluation.selection_reason ? ` | ${evaluation.selection_reason}` : ""} | 보호 포지션 ${applyRes.draining_positions_count}건 · 가용 원화 풀 ${immediateTransferredKrw.toLocaleString("ko-KR")}원(탈락 회수 ${Number(applyRes.reclaimed_virtual_krw || 0).toLocaleString("ko-KR")}원) 이관`;
+      const summaryText = `${["SCHEDULED_WEEKLY","DAILY_REVIEW"].includes(triggerType) ? "자동" : "수동 즉시"} 로테이션 (${config.allocation_mode}): ${champText}${capMetaText}${evaluation.selection_reason ? ` | ${evaluation.selection_reason}` : ""} | 보호 포지션 ${applyRes.draining_positions_count}건 · 가용 원화 풀 ${immediateTransferredKrw.toLocaleString("ko-KR")}원(탈락 회수 ${Number(applyRes.reclaimed_virtual_krw || 0).toLocaleString("ko-KR")}원) 이관`;
 
       await db
         .prepare(
@@ -1560,7 +1578,7 @@ export function createRotationSelectionService(deps) {
       if (Number(config.is_enabled) !== 1) return;
 
       const kst = getKstCalendarParts(new Date());
-      if (kst.dayOfWeek !== Number(config.rotation_day_of_week)) return;
+
       if (kst.hour < Number(config.rotation_hour_kst)) return;
 
       const lastRotated = String(config.last_rotated_at || "");
@@ -1571,10 +1589,17 @@ export function createRotationSelectionService(deps) {
         }
       }
 
+      const daily = kst.dayOfWeek !== Number(config.rotation_day_of_week);
+      if (daily) {
+        const evaluation=await evaluateWeeklyStrategyChampions(db,{allocationMode:config.allocation_mode,minWeeklyTrades:config.min_weekly_trades});
+        const selected=evaluation.bots.filter(b=>b.is_selected_for_live);
+        const last=await db.prepare("SELECT elected_bots_json FROM auto_rotation_history ORDER BY id DESC LIMIT 1").get();
+        if (last?.elected_bots_json!=="[]" && selected.some(b=>b.live_eligible)) return;
+      }
       console.log(
         `[Auto-Rotation Scheduler] KST ${kst.timestampStr} 예약 시점 도래 (요일=${config.rotation_day_of_week}, 시=${config.rotation_hour_kst}) -> 주간 전략별 1위 봇 자동 선출 실행`
       );
-      await executeWeeklyBotRotation({ triggerType: "SCHEDULED_WEEKLY" });
+      await executeWeeklyBotRotation({ triggerType: daily ? "DAILY_REVIEW" : "SCHEDULED_WEEKLY" });
     } catch (err) {
       console.warn("[Auto-Rotation Scheduler] 스케줄러 오류:", err.message);
     }

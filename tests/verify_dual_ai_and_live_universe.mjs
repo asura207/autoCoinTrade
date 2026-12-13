@@ -1,3 +1,7 @@
+import { admission } from "../backend/common/strategy_risk.mjs";
+// 성과 적격성은 verify_strategy_risk.mjs에서 검증하고 여기서는 주문·배분 시나리오를 격리한다.
+admission.reasons = () => [];
+admission.check = async () => null;
 /**
  * tests/verify_dual_ai_and_live_universe.mjs
  *

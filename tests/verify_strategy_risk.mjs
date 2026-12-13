@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
+
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
+Object.assign(process.env,{AUTOCOIN_LIBRARY_MODE:"1",AUTOCOIN_FORCE_LIVE_MODE:"1",LIVE_EXECUTOR_OWNER:"node",
+  AUTOCOIN_CONFIG_PATH:path.join(dir,"mock.json"),AUTOCOIN_ENV_PATH:path.join(dir,"empty"),
+  AUTOCOIN_DB_PATH:path.join(dir,"qa.db"),DB_MODE:"sqlite",PG_SYNC_ENABLED:"false"});
+fs.writeFileSync(process.env.AUTOCOIN_CONFIG_PATH, JSON.stringify({trade_mode:"live",access_key:"mock",secret_key:"mock"}));
+globalThis.fetch=async()=>{throw Error("network disabled in strategy tests");};
+const {initializeDatabase,getDb,executeWeeklyBotRotation,executeBotBuyOrder}=await import("../backend/node_server.mjs");
+await initializeDatabase();
+const db=getDb();
+const now=Date.now();
+const select=async id=>db.prepare("SELECT * FROM bots WHERE bot_id=?").get(id);
+const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
+  await db.prepare(`INSERT INTO ${table}(bot_id,market,buy_order_uuid,sell_order_uuid,buy_price,buy_volume,buy_amount,buy_date,
+    sell_price,sell_volume,sell_amount,sell_date,profit_krw,profit_pct,status,buy_reason)
+    VALUES(?,?,?,?,1000,'10',10000,?,1000,'10',10000,?,?,0,'COMPLETED',?)`)
+    .run(bot,market,id,"sell-"+id,kst(when-60000),kst(when),pnl,reason);
+};
+try {
+  assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
+  assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
+  const cold=await executeWeeklyBotRotation({forcedCapital:500000,skipLiveAccountSync:true});
+  assert.ok(cold.cash_hold);
+  assert.deepEqual(cold.elected_bots,[]);
+  await db.exec("UPDATE bots SET is_selected_for_live=1,is_running=1,allocated_capital=100000,virtual_krw=100000 WHERE bot_id='bot_01'");
+  const buy=async()=>executeBotBuyOrder({bot_id:"bot_01"},"KRW-XRP",10000,1000,"test",{skipUpbitApi:true,skipDelay:true});
+  assert.equal(await buy(),false);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM live_order_intents").get()).n,0);
+  for(let i=0;i<20;i++) {
+    await closed("paper_trades","a"+i,"bot_01","KRW-BTC",500);
+    await closed("paper_trades","b"+i,"bot_10","KRW-BTC",300,now-86400000,"[Setup B 반등]");
+  }
+  const ev=await evaluateWeeklyStrategyChampions(db);
+  assert.equal(ev.evaluation_days,28);
+  assert.equal(ev.by_bot_id.bot_01.live_eligible,true);
+  assert.equal(ev.by_bot_id.bot_10.live_eligible,true);
+  assert.ok(ev.by_bot_id.bot_10.setups.A.reasons.length);
+  assert.equal(ev.by_bot_id.bot_10.setups.B.reasons.length,0);
+  const b=await select("bot_01");
+  assert.match(await admission.check(db,b,"KRW-XRP",40001,null,ev),/40%/);
+  assert.equal(await buy(),true);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM strategy_entries WHERE order_uuid IS NOT NULL").get()).n,1);
+  await closed("trades","x1","bot_01","KRW-SOL",-100,now-120000);
+  await closed("trades","x2","bot_01","KRW-SOL",-200,now-60000);
+  assert.match(await admission.check(db,b,"KRW-SOL",5000,null,ev),/2연속/);
+  assert.equal((await marketStats(db,now+6*3600000))[0].until,null);
+  await closed("trades","x3","bot_01","KRW-SOL",-100,now);
+  assert.ok((await marketStats(db,now+23*3600000))[0].until);
+  assert.equal((await marketStats(db,now+24*3600000))[0].until,null);
+  const tickers=new Map([["KRW-SOL",{trade_price:1020}],["KRW-XRP",{trade_price:950}]]);
+  for (const min of [15,30,60,240]) {
+    await sampleTrades(db,tickers,now+min*60000);
+    await sampleTrades(db,tickers,now+min*60000);
+  }
+  assert.equal((await performanceReport(db)).observations.filter(o=>o.sell_date===kst(now)).length,4);
+  assert.equal((await db.prepare("SELECT low_price FROM strategy_entries WHERE mode='live'").get()).low_price,950);
+  assert.equal(metrics([{profit_krw:300},{profit_krw:-200}]).expectancy,50);
+  const gridBot=await select("bot_06");
+  const held=[];
+  for (let n=1;n<=3;n++) {
+    const grid=await gridState(db,"paper","KRW-XRP",held);
+    assert.equal(grid.count,n-1);
+    await registerEntry(db,{mode:"paper",bot:gridBot,market:"KRW-XRP",grid,order:"grid"+n});
+    held.push({order_uuid:"grid"+n,id:n,avg_buy_price:1000,buy_amount:10000,volume:10});
+  }
+  held.pop();
+  const state=await gridState(db,"paper","KRW-XRP",held);
+  assert.equal(state.count,3);
+  assert.notEqual((await gridState(db,"paper","KRW-XRP",[])).cycle,state.cycle);
+  assert.ok(gridStop(held,930,{}));
+  const check=(cycleCount,dump)=>evaluateStrategy("bot_06",{price:965},{m60:{rsi:35,ema20:970}},held,
+    {cycleCount,btcContext:{isWaterfallDump:dump}});
+  assert.equal(check(2,false).signal,"BUY");
+  assert.equal(check(3,false).signal,"HOLD");
+  assert.equal(check(2,true).signal,"HOLD");
+  const rows=Array.from({length:100},(_,i)=>({trade_price:100+i,opening_price:99+i,high_price:101+i,low_price:99+i-i%4,candle_acc_trade_volume:1}));
+  const md={price:199,candles:{day:rows,m60:rows,m15:rows}};
+  const custom=buildIndicators(md,{params:{ma_period:5,lookback_days:4,atr_period:3,bb_period:8,bb_std:3,fast_period:4,slow_period:10,signal_period:4}});
+  const defaults=buildIndicators(md);
+  assert.equal(custom.day.ma20,197);
+  assert.equal(custom.m15.bb.mid,195.5);
+  assert.notEqual(custom.m60.atr14,defaults.m60.atr14);
+  assert.notEqual(custom.day.momentum7dPct,defaults.day.momentum7dPct);
+  assert.notDeepEqual(custom.m15.macdSeries,defaults.m15.macdSeries);
+  const local=await strategyMarkets(new Map([["KRW-Z",md]]),"bot_05",{candle_unit:"minutes/5"},async(m,u)=>u==="minutes/5"?rows.slice(1):[]);
+  assert.equal(local.get("KRW-Z").candles.m15.length,99);
+  assert.equal(md.candles.m15.length,100);
+  // 메모리 쿨다운이 비어 있어도 원장의 직전 매도 이력으로 재진입을 차단한다.
+  await closed("paper_trades","cool","bot_06","KRW-Z",-100,now);
+  const mdMap=new Map([["KRW-BTC",{price:100,indicators:{m15:{cur:{opening_price:100,trade_price:100}}}}],
+    ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20},m60:{rsi:40,ema20:100}}}]]);
+  const ctx={mdMap,universe:["KRW-Z"],tickerMap:new Map([["KRW-Z",{acc_trade_price_24h:1e14}]])};
+  await runPaperBot(db,gridBot,ctx);
+  const opens=()=>db.prepare("SELECT count(*) AS n FROM paper_bot_positions WHERE status='OPEN'").get();
+  assert.equal((await opens()).n,0);
+  await db.prepare("UPDATE paper_trades SET sell_date=? WHERE buy_order_uuid='cool'").run(kst(now-901000));
+  await runPaperBot(db,gridBot,ctx);
+  assert.equal((await opens()).n,1);
+  console.log("PASS strategy admission, cash, markets, setups, grid, cooldown, version, indicators and exit observations");
+} finally {
+  await db.close();
+  fs.rmSync(dir,{recursive:true,force:true});
+}

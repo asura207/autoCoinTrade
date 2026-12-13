@@ -1,3 +1,4 @@
+import StrategyReport from "./components/StrategyReport.jsx";
 /**
  * [Antigravity-Doc] autoCoinTrade 프론트엔드 메인 React 애플리케이션 (App.jsx)
  *
@@ -1397,7 +1398,7 @@ export default function App() {
         const champLines = (data.elected_bots || [])
           .map(
             (c) =>
-              `• [${c.strategy_group}] ${c.nickname} (${c.allocation_ratio_pct}%) — 7일 ${c.weekly_return_pct >= 0 ? "+" : ""}${c.weekly_return_pct}% / 종합점수 ${c.rotation_score}`
+              `• [${c.strategy_group}] ${c.nickname} (${c.allocation_ratio_pct}%) — 28일 ${c.weekly_return_pct >= 0 ? "+" : ""}${c.weekly_return_pct}% / 종합점수 ${c.rotation_score}`
           )
           .join("\n");
         const drainCnt = Number(data.apply_result?.draining_positions_count || 0);
@@ -4960,6 +4961,7 @@ export default function App() {
               </div>
             </div>
 
+            <StrategyReport />
             {/* [Antigravity-Doc] 5중 실전 중복 주문 가드레일 비상 정지 / 타임아웃 경고 배너 및 수동 경고 해제 버튼 */}
             {guardrailStatus &&
               (guardrailStatus.emergency_halted ||

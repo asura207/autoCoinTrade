@@ -328,7 +328,7 @@ export default function SettingsTab({ ctx }) {
                     <span>🤖</span> 주간 전략별 1위 봇 자동 선출 (Auto-Rotation) 설정
                   </h3>
                   <p style={{ margin: "5px 0 0 0", fontSize: "12.5px", color: "#94a3b8", lineHeight: "1.5" }}>
-                    매주 1회 3대 전략군(📈 추세·스윙형 / ⚡ 변동성·돌파형 / 🔄 역추세·그리드형)에서 최근 7일 종합점수 1위 봇을 각각 1개씩 선출하여 실전 거래 봇(3개)으로 자동 배치합니다. 교체 시 미매도 코인은 <strong>Graceful Drain</strong>으로 안전 감시 후 청산 정산금을 활성 봇에 자동 이관합니다.
+                    최근 28일 성과를 심사한 뒤 배분 방식에 맞춰 적격 봇을 선출합니다. 적격 봇이 없으면 신규 매수를 보류하고 매일 설정 시각에 재평가합니다. 기존 보유분의 청산 감시는 유지됩니다.
                   </p>
                 </div>
 
@@ -475,7 +475,7 @@ export default function SettingsTab({ ctx }) {
 
                 <div>
                   <label style={{ display: "block", fontSize: "12px", color: "#94a3b8", marginBottom: "5px", fontWeight: 600 }}>
-                    7일 최소 체결 횟수 가산 기준 (+1.0점)
+                    28일 최소 체결 횟수 가산 기준 (+1.0점)
                   </label>
                   <div style={{ display: "flex", gap: "8px" }}>
                     <input
@@ -660,7 +660,7 @@ export default function SettingsTab({ ctx }) {
 
               {/* 현재 그룹 A / B / C 1위 챔피언 미리보기 카드 3개 */}
               <div style={{ fontSize: "12.5px", fontWeight: 800, color: "#e2e8f0", marginBottom: "10px" }}>
-                👑 현재 3대 전략군별 주간 성과 1위 챔피언 미리보기 (실시간 시뮬레이션 기준)
+                👑 현재 3대 전략군별 28일 성과 1위 챔피언 미리보기 (실시간 시뮬레이션 기준)
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "12px", marginBottom: "16px" }}>
                 {STRATEGY_GROUP_ORDER_UI.map((gCode) => {
@@ -707,7 +707,7 @@ export default function SettingsTab({ ctx }) {
                           </div>
                           <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", fontSize: "11.5px", color: "#cbd5e1", marginBottom: "4px" }}>
                             <span>
-                              7일 수익:{" "}
+                              28일 수익:{" "}
                               <strong style={{ color: Number(champ.weekly_return_pct) >= 0 ? "#4ade80" : "#f87171" }}>
                                 {Number(champ.weekly_return_pct) >= 0 ? "+" : ""}
                                 {champ.weekly_return_pct}%
@@ -721,9 +721,9 @@ export default function SettingsTab({ ctx }) {
                             </span>
                           </div>
                           <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                            7일 거래 {champ.weekly_trade_count}회 · 승률 {champ.eval_win_rate_pct ?? champ.win_rate_pct}% · MDD -{champ.mdd_pct}% ·{" "}
-                            <span style={{ color: champ.evaluation_basis === "ROLLING_7D" ? "#86efac" : "#93c5fd" }}>
-                              {champ.evaluation_basis === "ROLLING_7D" ? "7일 기준" : "누적 폴백"}
+                            28일 거래 {champ.weekly_trade_count}회 · 승률 {champ.eval_win_rate_pct ?? champ.win_rate_pct}% · MDD -{champ.mdd_pct}% ·{" "}
+                            <span style={{ color: champ.evaluation_basis === "ROLLING_28D" ? "#86efac" : "#93c5fd" }}>
+                              {champ.evaluation_basis === "ROLLING_28D" ? "28일 기준" : "누적 폴백"}
                             </span>
                           </div>
                         </>
@@ -767,7 +767,7 @@ export default function SettingsTab({ ctx }) {
                                   padding: "2px 7px",
                                   borderRadius: "6px",
                                   fontWeight: 700,
-                                  background: h.trigger_type === "SCHEDULED_WEEKLY" ? "rgba(59, 130, 246, 0.2)" : "rgba(245, 158, 11, 0.2)",
+                                  background: h.trigger_type === "DAILY_REVIEW" ? "일일 재평가" : h.trigger_type === "SCHEDULED_WEEKLY" ? "rgba(59, 130, 246, 0.2)" : "rgba(245, 158, 11, 0.2)",
                                   color: h.trigger_type === "SCHEDULED_WEEKLY" ? "#93c5fd" : "#fcd34d",
                                 }}
                               >
@@ -1953,6 +1953,30 @@ export default function SettingsTab({ ctx }) {
                         </div>
                       )}
 
+                      {({
+                        bot_01:[["ma_period","일봉 이동평균 기간",20]],
+                        bot_02:[["atr_period","ATR 기간",14]],
+                        bot_03:[["lookback_days","모멘텀 표본 일수 (현재 일봉 포함)",8]],
+                        bot_04:[["bb_period","밴드 기간",20],["bb_std","표준편차 배수",2]],
+                        bot_05:[["bb_period","밴드 기간",20]],
+                        bot_06:[["grid_market_loss_pct","종목 합산 손절률 (%)",6]],
+                        bot_07:[["fast_period","MACD 단기",12],["slow_period","MACD 장기",26],["signal_period","시그널 기간",9]]
+                      }[b.bot_id]||[]).map(([key,label,fallback])=>
+                        <div key={key} className="form-row"><label>{label}</label>
+                          <input className="form-input" type="number" step="any" value={form.config?.[key]??fallback}
+                            onChange={e=>updateConfigField(key,e.target.value===""?"":Number(e.target.value))}/>
+                        </div>)}
+                      {b.bot_id==="bot_05" && <div className="form-row"><label>볼린저 기준 봉</label>
+                        <select className="form-input" value={form.config?.candle_unit||"minutes/15"}
+                          onChange={e=>updateConfigField("candle_unit",e.target.value)}>
+                          {[1,3,5,10,15,30,60,240].map(n=><option key={n} value={"minutes/"+n}>{n}분</option>)}
+                        </select></div>}
+                      {b.bot_id==="bot_10" && ["a","b"].map(k=>{
+                        const key="setup_"+k+"_enabled";
+                        return <div className="form-row" key={key}><label>
+                          <input type="checkbox" checked={form.config?.[key]!==false} onChange={e=>updateConfigField(key,e.target.checked)}/>
+                          {" "}Setup {k.toUpperCase()} 성과 통과 시 실전 진입 허용</label></div>;
+                      })}
                       {(b.bot_id === "bot_05" || b.bot_id === "bot_bollinger_reversal") && (
                         <div className="form-row">
                           <label>볼린저 밴드 표준편차 배수 (σ / 추천: 2.0)</label>

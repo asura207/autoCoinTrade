@@ -1,0 +1,210 @@
+// 주문 선점과 로테이션에서 같은 기준을 사용한다. 원화 손익은 수수료 포함 원장 기준.
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const release = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url))).version;
+export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6 });
+export const kst = (ms = Date.now()) => new Date(ms + 9*3600000).toISOString().slice(0,19).replace("T"," ");
+const timestamp = s => Date.parse(String(s).replace(" ","T") + "+09:00");
+const round = x => Math.round(x*10000)/10000;
+export const setupOf = t => t.setup || /Setup ([AB])/.exec(t.buy_reason || "")?.[1] || null;
+
+export async function ensureStrategyTables(db) {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS strategy_entries (
+      entry_key TEXT PRIMARY KEY, mode TEXT NOT NULL, order_uuid TEXT, bot_id TEXT NOT NULL,
+      market TEXT NOT NULL, setup TEXT, version TEXT NOT NULL, config_snapshot TEXT NOT NULL,
+      cycle_id TEXT, leg INTEGER, low_price DOUBLE PRECISION, high_price DOUBLE PRECISION
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_strategy_uuid ON strategy_entries(mode,order_uuid);
+    CREATE INDEX IF NOT EXISTS idx_strategy_cycle ON strategy_entries(cycle_id);
+    CREATE TABLE IF NOT EXISTS exit_observations (
+      mode TEXT NOT NULL, trade_id BIGINT NOT NULL, sell_uuid TEXT NOT NULL,
+      minutes INTEGER NOT NULL, sampled_at TEXT NOT NULL, price DOUBLE PRECISION NOT NULL,
+      PRIMARY KEY(mode,trade_id,sell_uuid,minutes)
+    );
+  `);
+}
+
+export function metrics(rows, initial=1000000) {
+  let gain=0, loss=0, wins=0, peak=initial, drawdown=0, equity=initial;
+  for (const row of rows) {
+    const pnl=Number(row.profit_krw);
+    if (pnl>0) { gain+=pnl; wins++; } else loss-=pnl;
+    equity+=pnl;
+    peak=Math.max(peak,equity);
+    drawdown=Math.max(drawdown,100*(peak-equity)/peak);
+  }
+  const count=rows.length;
+  return { count, pnl:gain-loss, gain, loss, pf:loss ? gain/loss : null,
+    win_pct:count ? round(wins*100/count) : 0, expectancy:count ? round((gain-loss)/count) : 0, mdd:drawdown };
+}
+
+export function admissionReasons(s, ret, mdd, score) {
+  const reasons=[];
+  if (!(s.count>=limits.minTrades)) reasons.push("청산 20건 미만");
+  if (!(ret>0)) reasons.push("수익률 0% 이하");
+  if (!(s.gain>0 && (!s.loss || s.gain/s.loss>=limits.minPF))) reasons.push("PF 1.1 미만");
+  if (!(mdd<=limits.maxMdd)) reasons.push("MDD 8% 초과");
+  if (!(score>0)) reasons.push("평가점수 0 이하");
+  return reasons;
+}
+
+export function setupStats(rows, initial, cfg) {
+  return Object.fromEntries(["A","B"].map(key=>{
+    const s=metrics(rows.filter(t=>setupOf(t)===key),initial);
+    const ret=100*s.pnl/initial;
+    const reasons=admissionReasons(s,ret,s.mdd,ret-s.mdd*0.5+s.win_pct*0.05+(s.count>=5?1:0));
+    if (cfg["setup_"+key.toLowerCase()+"_enabled"]===false) reasons.push("설정에서 비활성");
+    return [key,{ ...s,reasons }];
+  }));
+}
+
+export const admission = {
+  // 테스트에서는 기존 자산 분배·주문 경합 검증을 위해 이 경계만 모킹한다.
+  reasons(bot) {
+    const reasons=admissionReasons(bot.sample,bot.weekly_return_pct,bot.period_mdd_pct,bot.rotation_score);
+    if (bot.setups && Object.values(bot.setups).every(v=>v.reasons.length)) reasons.push("Setup A/B 모두 보류");
+    return reasons;
+  },
+  async check(db,bot,market,amount,setup,evaluation) {
+    const b=evaluation.by_bot_id[bot.bot_id];
+    if (!b || !b.live_eligible) return b?.hold_reasons.join(", ") || "성과 확인 불가";
+    if (bot.bot_id==="bot_10") {
+      const item=b.setups?.[setup];
+      if (!item || item.reasons.length) return "Setup "+(setup||"?")+" "+(item?.reasons.join(", ") || "판별 불가");
+      const regime=await db.prepare("SELECT market_regime FROM market_regime_filter WHERE id=1").get();
+      if (["CRASH","HIGH_VOLATILITY_SHOCK"].includes(regime?.market_regime) ||
+          (setup==="A" && regime?.market_regime==="BEAR")) return "시장 국면과 Setup 불일치";
+    }
+    if (bot.bot_id==="bot_06") {
+      const stopped=await db.prepare(`SELECT id FROM trades WHERE bot_id='bot_06' AND market=? AND status='COMPLETED'
+        AND profit_krw<0 AND sell_date>? LIMIT 1`).get(market,kst(Date.now()-900000));
+      if (stopped) return "그리드 손실 후 15분 재진입 보류";
+    }
+    const locked=(await marketStats(db)).find(r=>r.market===market && r.until);
+    if (locked) return market+" "+locked.streak+"연속 손실 · "+locked.until+" KST까지";
+    const exposure=await marketExposure(db,market);
+    if (exposure.used+amount>exposure.limit) return market+" 실전 배정자산 40% 한도";
+    return null;
+  }
+};
+
+export async function marketExposure(db,market) {
+  const row=await db.prepare(`SELECT
+    (SELECT COALESCE(SUM(allocated_capital),0) FROM bots WHERE is_selected_for_live=1) AS capital,
+    (SELECT COALESCE(SUM(buy_amount),0) FROM bot_positions WHERE status='OPEN' AND market=?) AS held,
+    (SELECT COALESCE(SUM(requested_krw),0) FROM live_order_intents WHERE market=? AND side='BUY'
+      AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW')) AS pending`).get(market,market);
+  return {used:Number(row.held)+Number(row.pending), limit:Math.floor(Number(row.capital)*limits.marketPct/100)};
+}
+
+// 합산 청산은 동일 매도 UUID당 한 번만 센다. 시간 제한은 만료되며 다음 손실까지 연속 횟수는 유지한다.
+export async function marketStats(db, now=Date.now()) {
+  const trades=await db.prepare(`SELECT market, sell_order_uuid, sell_date, profit_krw FROM trades
+    WHERE status='COMPLETED' AND sell_date>=? ORDER BY sell_date,id`).all(kst(now-28*86400000));
+  const groups=new Map();
+  for (const t of trades) {
+    if (!groups.has(t.market)) groups.set(t.market,new Map());
+    const orders=groups.get(t.market);
+    const key=t.sell_order_uuid || t;
+    orders.set(key,{sell_date:t.sell_date,profit_krw:Number(t.profit_krw)+(orders.get(key)?.profit_krw||0)});
+  }
+  return [...groups].map(([market,orders])=>{
+    const rows=[...orders.values()];
+    let streak=0, until=0;
+    for (const t of rows) {
+      const at=timestamp(t.sell_date);
+      if (t.profit_krw>=0) { streak=0; continue; }
+      streak++;
+      if (streak>=2) until=Math.max(until,at+(streak>=3?24:6)*3600000);
+    }
+    return {market,...metrics(rows),streak,until:until>now?kst(until):null};
+  });
+}
+
+export async function gridState(db,mode,market,held) {
+  if (!held.length) return {cycle:randomUUID(), count:0};
+  const first=held[0];
+  const saved=await db.prepare("SELECT cycle_id FROM strategy_entries WHERE mode=? AND order_uuid=?").get(mode,first.order_uuid);
+  if (saved?.cycle_id) {
+    const row=await db.prepare("SELECT MAX(leg) AS n FROM strategy_entries WHERE cycle_id=? AND order_uuid IS NOT NULL").get(saved.cycle_id);
+    return {cycle:saved.cycle_id,count:Math.max(held.length,Number(row.n))};
+  }
+  // 구버전 보유분은 이미 매도된 차수의 정확한 복원이 어려워 추가 진입을 보류한다.
+  return {cycle:"legacy-"+first.order_uuid,count:Infinity};
+}
+
+export async function registerEntry(db,{mode,bot,market,order=null,key=order,setup=null,grid=null}) {
+  const config=JSON.stringify([bot.config_json,bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);
+  const version=release+"-"+createHash("sha256").update(config).digest("hex").slice(0,10);
+  await db.prepare(`INSERT INTO strategy_entries (entry_key,mode,order_uuid,bot_id,market,setup,version,config_snapshot,cycle_id,leg)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(key,mode,order,bot.bot_id,market,setup,version,config,grid?.cycle??null,grid?grid.count+1:null);
+}
+
+export function gridStop(group, price, cfg) {
+  const cost=group.reduce((s,p)=>s+Number(p.buy_amount)+Number(p.buy_fee||0),0);
+  const value=group.reduce((s,p)=>s+Number(p.volume)*price,0);
+  const limit=Number(cfg.grid_market_loss_pct ?? limits.gridLossPct);
+  if (cost>0 && price>0 && limit>0 && 100*(cost-value)/cost>=limit) return "그리드 종목 합산 손절 (-"+limit+"%)";
+  return null;
+}
+
+const windows=[15,30,60,240];
+const tables=[["live","trades"],["paper","paper_trades"]];
+
+// 관측 기한 2분을 넘긴 과거 시점은 현재 시세로 소급 생성하지 않는다.
+export async function sampleTrades(db,tickers,now=Date.now()) {
+  for (const [mode,table] of tables) {
+    const rows=await db.prepare(`SELECT t.id,t.market,t.sell_order_uuid,t.sell_date,t.buy_order_uuid,
+      e.low_price,e.high_price FROM ${table} t LEFT JOIN strategy_entries e
+      ON e.order_uuid=t.buy_order_uuid AND e.mode=?
+      WHERE (t.status='HOLDING' AND e.entry_key IS NOT NULL)
+         OR (t.status='COMPLETED' AND t.sell_date>=?)`).all(mode,kst(now-242*60000));
+    for (const t of rows) {
+      const price=Number(tickers.get(t.market)?.trade_price);
+      if (!(price>0)) continue;
+      if (!t.sell_date) {
+        if (!t.low_price || price<t.low_price || price>t.high_price)
+          await db.prepare(`UPDATE strategy_entries SET low_price=?,high_price=? WHERE mode=? AND order_uuid=?`)
+            .run(Math.min(price,t.low_price||price),Math.max(price,t.high_price||price),mode,t.buy_order_uuid);
+        continue;
+      }
+      const elapsed=(now-timestamp(t.sell_date))/60000;
+      const minutes=windows.find(n=>elapsed>=n && elapsed<n+2);
+      if (!minutes || !t.sell_order_uuid) continue;
+      await db.prepare(`INSERT INTO exit_observations(mode,trade_id,sell_uuid,minutes,sampled_at,price)
+        VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(mode,t.id,t.sell_order_uuid,minutes,kst(now),price);
+    }
+  }
+}
+
+export async function performanceReport(db) {
+  const versions=[], observations=[];
+  for (const [mode,table] of tables) {
+    const rows=await db.prepare(`SELECT t.*,e.version,e.setup,e.low_price,e.high_price FROM ${table} t
+      LEFT JOIN strategy_entries e ON e.order_uuid=t.buy_order_uuid AND e.mode=?
+      WHERE t.status='COMPLETED' AND t.sell_date>=? ORDER BY t.sell_date,t.id`).all(mode,kst(Date.now()-28*86400000));
+    const groups=new Map();
+    for (const t of rows) {
+      const key=[t.bot_id,t.version||"기존",setupOf(t)||"-"].join("|");
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(t);
+    }
+    for (const [key,trades] of groups) {
+      const [bot_id,version,setup]=key.split("|");
+      const average=items=>items.length?round(items.reduce((a,b)=>a+b,0)/items.length):null;
+      const measured=trades.filter(t=>t.low_price && t.buy_price>0);
+      const {count,pnl,win_pct,pf,expectancy,gain,mdd}=metrics(trades);
+      versions.push({mode,bot_id,version,setup,count,pnl,win_pct,pf,expectancy,gain,mdd,
+        minutes:average(trades.map(t=>(timestamp(t.sell_date)-timestamp(t.buy_date))/60000)),
+        mae:average(measured.map(t=>100*Math.min(0,t.low_price/t.buy_price-1))),
+        mfe:average(measured.map(t=>100*Math.max(0,t.high_price/t.buy_price-1)))});
+    }
+    const samples=await db.prepare(`SELECT t.bot_id,t.market,t.sell_date,t.profit_krw,t.sell_price,o.minutes,o.price
+      FROM exit_observations o JOIN ${table} t ON t.id=o.trade_id AND t.sell_order_uuid=o.sell_uuid
+      WHERE o.mode=? ORDER BY t.sell_date DESC LIMIT 100`).all(mode);
+    observations.push(...samples.map(t=>({...t,mode})));
+  }
+  return {versions,observations};
+}
