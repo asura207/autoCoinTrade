@@ -458,6 +458,7 @@ export function buildIndicators(marketData, options = {}) {
     const lastClosedVol = Number(m240[m240.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m240, 2, 20);
     ind.m240 = {
+      atr14: computeAtrSeries(m240, atrPeriod).at(-1) ?? null,
       closes,
       ma5: computeSma(closes, 5),
       ma20: computeSma(closes, 20),
@@ -516,7 +517,15 @@ export function buildIndicators(marketData, options = {}) {
     }
     const recentRsi = rsiSeries.slice(-3).filter((v) => v !== null && v !== undefined);
     const atr14_15m = computeAtrSeries(m15, atrPeriod);
+    // 진행 봉을 제외하고 터치 당시의 밴드와 RSI를 비교한다.
+    const closedBand = computeBollinger(closes.slice(0,-1), bbPeriod, bbStd);
+    const priorBand = computeBollinger(closes.slice(0,-2), bbPeriod, bbStd);
+    const closedRsi = rsiSeries.slice(-4,-1);
     ind.m15 = {
+      closedBand,
+      closedRsi,
+      closedTouch: Boolean((closedBand && closed.low_price <= closedBand.lower) ||
+        (priorBand && m15[n-3].low_price <= priorBand.lower)),
       closes,
       rsi: rsiSeries[n - 1] ?? null, // 데이터 부족 시 50 중립값으로 진입 판정을 통과시키지 않는다
       rsiMin3: recentRsi.length > 0 ? Math.min(...recentRsi) : null,
@@ -729,15 +738,21 @@ export function scoreDipEntryCandidate(market, ind) {
   return score;
 }
 
-/**
- * [Antigravity-Doc] 횡보장 자금 잠김(Position Lock) 해소 및 손익비 개선용 3단계 스마트 청산(Smart Exit) 엔진
- * 1) 2단계 계단식 본절·수익잠금 스탑(Stepped Breakeven & Profit-Lock):
- *    - 최고 +1.95% 이상 도달 후 +0.95% 이하 반락 시 상단 수익 잠금 청산
- *    - 최고 +1.40% 이상 도달 후 +0.55% 이하 반락 시 수수료 차감 후 실질 순수익(+0.45%↑) 보존 청산 (+1.2% 조기 커트 방지)
- * 2) 시간 제한 청산(Time-Stop): 단타 봇(`bot_01`/`04`/`05`/`09`/`10`)이 실전 4h/가상 2h 경과 후 -0.5%~+0.45% 정체 박스권 & RVOL < 1.0이면 자금 회수 (+0.5% 이상 수익 순항 포지션은 조기 청산 금지)
- * 3) ATR 동적 스탑: 진입가 -1.6×ATR 하드 손절(≤-1.0% 노이즈 가드, `bot_06`·`bot_10 Setup B` 제외), 최고 +1.4% 이상 후 `peak - 1.2×ATR`(≥평단가+0.55%) 트레일링 익절
- *    (ATR 산출 불가 시 고정 `stopLossPct`로 폴백)
- */
+// 단기 수익 잠금과 시간 제한 청산을 먼저 평가한다. 03번은 스윙 추적과 고정 손절을 유지한다.
+// [봉 주기, 손절 ATR 배수, 추적 ATR 배수]. 다른 주기의 ATR로 대체하지 않는다.
+const exitProfiles = {
+  bot_01: ["m15", 1.6, 1.2],
+  bot_02: ["m60", 2, 2.5],
+  bot_03: ["m240", 2, 2],
+  bot_04: ["m15", 1.6, 1.2],
+  bot_05: ["m15", 1.5, 1.2],
+  bot_06: ["m15", null, 1.2],
+  bot_07: ["m15", 1.8, 1.4],
+  bot_08: ["m240", 2, 1.8],
+  bot_09: ["m15", 1.6, 1.2],
+  bot_10: ["m15", 1.6, 1.2],
+};
+
 export function evaluateSmartExit({
   botId,
   position,
@@ -759,14 +774,15 @@ export function evaluateSmartExit({
   const peakPnlPct = pctChange(curPeak, avgBuy);
 
   // 1. 2단계 계단식 본절·수익잠금 스탑 (Stepped Breakeven Stop — +1.2% 조기 청산 방지 및 보존 수익폭 +0.55%/+0.95% 상향)
-  if (peakPnlPct >= 1.95 && pnlPct <= 0.95) {
+  const swing = normId === "bot_03";
+  if (!swing && peakPnlPct >= 1.95 && pnlPct <= 0.95) {
     return {
       signal: "SELL",
       exitType: "BREAKEVEN_STOP",
       reason: `본절 스탑(Breakeven-Exit): 최고 +${fmt(peakPnlPct)}% 도달 후 +${fmt(pnlPct)}% 상단 수익잠금(+0.95%) 청산`,
     };
   }
-  if (peakPnlPct >= 1.4 && pnlPct <= 0.55) {
+  if (!swing && peakPnlPct >= 1.4 && pnlPct <= 0.55) {
     return {
       signal: "SELL",
       exitType: "BREAKEVEN_STOP",
@@ -814,7 +830,8 @@ export function evaluateSmartExit({
   }
 
   // 3. ATR 기반 동적 트레일링 스탑 (Dynamic ATR Trailing Stop)
-  const atr = Number(indicators?.m15?.atr14 || indicators?.m60?.atr14 || indicators?.atr || 0);
+  const [frame, hard, trail] = exitProfiles[normId] || exitProfiles.bot_01;
+  const atr = Number(indicators?.[frame]?.atr14 || 0);
   if (atr > 0) {
     // 3-1. 진입가 대비 1.6 * ATR 하락 시 손절
     // (분할 그리드 bot_06 및 Jack Kellogg Setup B 2분할 반등 포지션은 자체 분할/기준선 손절을 사용하므로 15m ATR 선손절 제외)
@@ -829,7 +846,7 @@ export function evaluateSmartExit({
     if (normId !== "bot_06" && !isBot10SetupB) {
       // [Antigravity-Doc] 손익비 개선: 하드 손절을 -1.6×ATR로 타이트화하되 노이즈 휩소 방지를 위해 -1.0% 이하일 때만 발동,
       // 또한 ATR이 클 경우 고정 손절(-stopLossPct%)보다 느슨해지지 않도록 더 타이트한 손절선을 적용한다.
-      const atrStopPrice = avgBuy - 1.6 * atr;
+      const atrStopPrice = avgBuy - hard * atr;
       const fixedStopPctAbs = Math.abs(Number(stopLossPct || 2.5));
       const fixedStopPrice = avgBuy * (1 - fixedStopPctAbs / 100);
       const hardStopPrice = Math.max(atrStopPrice, fixedStopPrice);
@@ -837,19 +854,20 @@ export function evaluateSmartExit({
         return {
           signal: "SELL",
           exitType: "ATR_HARD_STOP",
-          reason: `동적 ATR 손절(Hard Stop): 진입가 대비 -1.6×ATR(${ko(1.6 * atr)}원)/고정손절(-${fmt(fixedStopPctAbs, 1)}%) 이탈 (수익률 ${fmt(pnlPct)}%)`,
+          reason: `동적 ATR 손절(Hard Stop): 진입가 대비 -${hard}×${frame} ATR(${ko(hard * atr)}원)/고정손절(-${fmt(fixedStopPctAbs, 1)}%) 이탈 (수익률 ${fmt(pnlPct)}%)`,
         };
       }
     }
 
-    // 3-2. 최고가 +1.4% 이상 수익 도달 후 최소 순수익 확보선(+0.55% 이상) 위에서 -1.2 * ATR 하락 시 트레일링 익절
-    if (peakPnlPct >= 1.4) {
-      const trailingStopPrice = curPeak - 1.2 * atr;
+    // 추적선이 평단가보다 0.55% 이상 높을 때만 추적 청산한다.
+    if (peakPnlPct >= (swing ? 3 : 1.4)) {
+      const multiplier = isBot10SetupB ? 1.5 : trail;
+      const trailingStopPrice = curPeak - multiplier * atr;
       if (trailingStopPrice >= avgBuy * 1.0055 && curPrice <= trailingStopPrice) {
         return {
           signal: "SELL",
           exitType: "ATR_TRAILING_STOP",
-          reason: `동적 ATR 트레일링 스탑: 최고가(${ko(curPeak)}) 대비 -1.2×ATR(${ko(1.2 * atr)}원) 이탈 (수익률 ${fmt(pnlPct)}%)`,
+          reason: `동적 ATR 트레일링 스탑: 최고가(${ko(curPeak)}) 대비 -${multiplier}×${frame} ATR(${ko(multiplier * atr)}원) 이탈 (수익률 ${fmt(pnlPct)}%)`,
         };
       }
     }
@@ -1838,14 +1856,13 @@ const STRATEGIES = {
       return hold(`1시간봉 급락 패닉 차단 (1h RSI ${fmt(h.rsi ?? 0, 1)}, EMA20 이격 ${fmt(h.ema20 > 0 ? pctChange(price, h.ema20) : 0)}%)`);
     }
     const rsiTh = Number(params.rsi_threshold ?? 32);
-    const touched = m.minLow2 <= m.bb.lower;
-    if (touched && m.curBullish && price > m.bb.lower && m.rsiMin3 !== null && m.rsiMin3 !== undefined && m.rsiMin3 <= rsiTh) {
-      if (options?.btcContext?.isWaterfallDump) {
-        return hold(`[BTC 급락 칼날 회피] ${options.btcContext.reason}`);
-      }
-      return buy(`BB 하단 터치 후 양봉 복귀 · RSI ${fmt(m.rsiMin3, 1)} ≤ ${rsiTh} 과매도 반등`);
-    }
-    return hold(`BB 하단 ${ko(m.bb.lower)} / RSI ${fmt(m.rsi, 1)} (기준 ≤ ${rsiTh})`);
+    const rsi = m.closedRsi;
+    if (!m.closedBand || rsi?.length !== 3 || !rsi.every(Number.isFinite)) return hold("확정봉 지표 대기");
+    if (options.btcContext?.isWaterfallDump) return hold("[BTC 급락 칼날 회피] " + options.btcContext.reason);
+    if (!m.closedTouch || !m.closedBullish || !(m.closed.trade_price > m.closedBand.lower && price > m.closedBand.lower))
+      return hold("확정 양봉의 BB 하단 복귀 대기");
+    if (Math.min(...rsi) > rsiTh || rsi[2] <= rsi[1]) return hold("확정봉 RSI 과매도 후 상승 전환 대기");
+    return buy(`BB 하단 확정 양봉 복귀 · RSI ${fmt(rsi[1],1)} → ${fmt(rsi[2],1)}`);
   },
 
   // [Antigravity-Doc] bot_06 (다단계 분할 그리드): 1h 급락 패닉 차단 + RSI ≤ 32 & BB 하단 부근 1차 진입 후 -3.0%/-6.0% 하락 시 최대 3차 분할 매수, 개별 포지션 +2.0% 개별 익절
@@ -1993,7 +2010,8 @@ const STRATEGIES = {
       const avgBuyPrice = totalVol > 0 ? totalCost / totalVol : Number(held[0].avg_buy_price || 0);
       const peak = Math.max(Number(options.peakPrice || 0), price);
       const peakPnl = avgBuyPrice > 0 ? pctChange(peak, avgBuyPrice) : 0;
-      if (peak > 0 && peakPnl > 0 && price <= peak * (1 - trailPct / 100)) {
+      const stop = peak * (1 - trailPct / 100);
+      if (avgBuyPrice > 0 && trailPct > 0 && peakPnl >= 1.4 && stop >= avgBuyPrice * 1.0055 && price <= stop) {
         return sell(`고점 대비 -${trailPct}% 트레일링 스탑 (최고 +${fmt(peakPnl)}%)`);
       }
       return hold("보유 중 (트레일링 스탑 감시)");

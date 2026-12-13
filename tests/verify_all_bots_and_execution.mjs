@@ -184,14 +184,15 @@ function buildScenarioPack() {
 
   // 5) bot_05: 볼린저 역추세 반등 (BB 하단 터치 후 양봉 복귀 & RSI<=30)
   const mdBot05 = (() => {
-    const m15 = makeSteadySeriesCandles(60, 15, (i) => {
+    const m15 = makeSteadySeriesCandles(61, 15, (i) => {
       if (i < 50) return { open: 1050, high: 1052, low: 1048, close: 1050, vol: 1000 };
       if (i < 58) {
         const c = 1050 - (i - 49) * 12;
         return { open: c + 5, high: c + 6, low: c - 2, close: c, vol: 1200 };
       }
       if (i === 58) return { open: 954, high: 955, low: 938, close: 940, vol: 1800 };
-      // 현재봉: 942 -> 956 양봉 반등 (BB 하단 위로 복귀하면서 RSI3은 과매도 유지)
+      if (i === 60) return { open: 956, high: 957, low: 955, close: 956, vol: 100 };
+      // 확정봉: 942 -> 956 양봉 반등 (BB 하단 위로 복귀하면서 RSI3은 과매도 유지)
       return { open: 942, high: 957, low: 939, close: 956, vol: 1600 };
     });
     const price = 956;
@@ -416,7 +417,29 @@ async function runTests() {
     );
     reportRows.push({ suite: "Strategy", bot: "bot_04", check: "BB Squeeze Breakout + Mid Exit", status: "PASS" });
 
+    const exit = (botId, price, peakPrice, indicators) => evaluateSmartExit({
+      botId, currentPrice: price, peakPrice, indicators, position: {avg_buy_price: 1000},
+    });
+    const frames = {m15:{atr14:2}, m60:{atr14:8}, m240:{atr14:15}};
+    assert.equal(exit("bot_02", 988, 1000, frames), null);
+    assert.equal(exit("bot_02", 982, 1000, frames)?.exitType, "ATR_HARD_STOP");
+    for (const bot of ["bot_03", "bot_08"]) {
+      assert.equal(exit(bot, 982, 1000, frames), null);
+      assert.equal(exit(bot, 982, 1000, {m15:frames.m15}), null);
+      assert.equal(exit(bot, 970, 1000, {})?.exitType, "FIXED_STOP_LOSS");
+    }
+    assert.equal(exit("bot_03", 1004, 1020, frames), null);
+    assert.equal(exit("bot_03", 1018, 1050, frames)?.exitType, "ATR_TRAILING_STOP");
+
     // --- bot_05 ---
+    const pending = structuredClone(packs.mdBot05);
+    pending.candles.m15.pop();
+    assert.equal(evaluateStrategy("bot_05", pending, buildIndicators(pending), []).signal, "HOLD");
+    for (const closedRsi of [[22,23,22], [30,30,30], [null,18,20], [40,41,42]]) {
+      const indicators = structuredClone(packs.mdBot05.indicators);
+      indicators.m15.closedRsi = closedRsi;
+      assert.equal(evaluateStrategy("bot_05", packs.mdBot05, indicators, []).signal, "HOLD");
+    }
     const b5Buy = evaluateStrategy("bot_05", packs.mdBot05, packs.mdBot05.indicators, [], { isLive: true });
     assert.equal(b5Buy.signal, "BUY", `bot_05 oversold bounce should BUY, got: ${b5Buy.reason}`);
     assert.equal(
@@ -539,8 +562,13 @@ async function runTests() {
     );
     assert.equal(
       evaluateStrategy("bot_09", { ...packs.mdBot09, price: 999 }, packs.mdBot09.indicators, [{ id: 1, avg_buy_price: 1015 }], { isLive: true, peakPrice: 1020 }).signal,
+      "HOLD",
+      "A small peak must not activate the bot_09 trail"
+    );
+    assert.equal(
+      evaluateStrategy("bot_09", {price: 1010}, {}, [{avg_buy_price: 1000, highest_price: 1030}]).signal,
       "SELL",
-      "bot_09 must SELL when -1.5% trailing stop hit"
+      "The armed trail survives restart"
     );
     reportRows.push({ suite: "Strategy", bot: "bot_09", check: "Volume Spike + BullTrap + Trailing Exit", status: "PASS" });
 

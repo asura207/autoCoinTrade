@@ -698,12 +698,12 @@ def evaluate_smart_exit(
     peak_pnl_pct = ((highest_price - avg_buy) / avg_buy) * 100.0
 
     # 1. 2단계 계단식 본절·수익잠금 스탑 (Stepped Breakeven & Profit-Lock Stop)
-    if peak_pnl_pct >= 1.95 and pnl_pct <= 0.95:
+    if norm_id != "bot_03" and peak_pnl_pct >= 1.95 and pnl_pct <= 0.95:
         return {
             "signal": "SELL",
             "reason": f"BREAKEVEN_STOP: Peak +{peak_pnl_pct:.2f}% locked at {pnl_pct:+.2f}% (>=+0.95% tier)",
         }
-    if peak_pnl_pct >= 1.4 and pnl_pct <= 0.55:
+    if norm_id != "bot_03" and peak_pnl_pct >= 1.4 and pnl_pct <= 0.55:
         return {
             "signal": "SELL",
             "reason": f"BREAKEVEN_STOP: Peak +{peak_pnl_pct:.2f}% dropped to {pnl_pct:+.2f}% (+0.55% floor)",
@@ -748,21 +748,26 @@ def evaluate_smart_exit(
             )
         )
     )
+    hard, trail = {
+        "bot_02": (2, 2.5), "bot_03": (2, 2), "bot_05": (1.5, 1.2),
+        "bot_07": (1.8, 1.4), "bot_08": (2, 1.8),
+        "bot_10": (1.6, 1.5 if is_grid_or_dip_scale else 1.2),
+    }.get(norm_id, (1.6, 1.2))
     if atr > 0 and math.isfinite(atr):
         if not is_grid_or_dip_scale:
-            hard_stop_price = avg_buy - (1.6 * atr)
+            hard_stop_price = max(avg_buy - hard * atr, avg_buy * (1 - abs(float(stop_loss_pct or 2.5)) / 100))
             if current_price <= hard_stop_price and pnl_pct <= -1.0:
                 return {
                     "signal": "SELL",
-                    "reason": f"ATR_HARD_STOP: -1.6xATR ({hard_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
+                    "reason": f"ATR_HARD_STOP: -{hard}xATR ({hard_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
                 }
 
-        if peak_pnl_pct >= 1.4:
-            trailing_stop_price = highest_price - (1.2 * atr)
+        if peak_pnl_pct >= (3 if norm_id == "bot_03" else 1.4):
+            trailing_stop_price = highest_price - trail * atr
             if trailing_stop_price >= avg_buy * 1.0055 and current_price <= trailing_stop_price:
                 return {
                     "signal": "SELL",
-                    "reason": f"ATR_TRAILING_STOP: -1.2xATR from peak ({trailing_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
+                    "reason": f"ATR_TRAILING_STOP: -{trail}xATR from peak ({trailing_stop_price:,.0f} KRW) hit (PnL {pnl_pct:+.2f}%)",
                 }
     elif not is_grid_or_dip_scale:
         fixed_stop = -abs(float(stop_loss_pct or 2.5))
@@ -2261,6 +2266,13 @@ def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return tr.rolling(period).mean()
 
 
+def _exit_atr_15m(ticker):
+    candles = get_cached_ohlcv(ticker, interval="minute15", count=65)
+    if candles is None or len(candles) < 15:
+        return 0.0
+    return float(compute_atr(candles).iloc[-1])
+
+
 def compute_bollinger_bands(df: pd.DataFrame, period: int = 20, num_std: float = 2.0) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
     """볼린저 밴드 (중심선, 상단, 하단, 밴드폭)을 계산합니다."""
     close = df["close"]
@@ -2327,7 +2339,7 @@ def run_bot_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = None
 
             conn = get_db_connection(db_path)
             allow_new_buys = True
-            b_row = conn.execute("SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
+            b_row = conn.execute("SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
             if b_row is not None:
                 b_dict = dict(b_row)
                 allow_new_buys = bool(b_dict.get("is_selected_for_live")) and bool(b_dict.get("is_running"))
@@ -2396,7 +2408,8 @@ def run_bot_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = None
                         norm_id,
                         open_pos_dict,
                         current_price,
-                        atr=atr_val,
+                        atr=_exit_atr_15m(ticker),
+                        stop_loss_pct=b_row["stop_loss_pct"] if b_row else 2.5,
                         rvol=rvol_val,
                         is_live=not is_dry_run(),
                     )
@@ -2504,7 +2517,7 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
             params = _strategy_params(bot_id, db_path)
             period = int(params.get("bb_period", 20))
             allow_new_buys = True
-            b_row = conn.execute("SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
+            b_row = conn.execute("SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
             if b_row is not None:
                 b_dict = dict(b_row)
                 allow_new_buys = bool(b_dict.get("is_selected_for_live")) and bool(b_dict.get("is_running"))
@@ -2557,7 +2570,8 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                         norm_id,
                         pos_dict,
                         current_price,
-                        atr=atr_val,
+                        atr=_exit_atr_15m(ticker),
+                        stop_loss_pct=b_row["stop_loss_pct"] if b_row else 2.5,
                         rvol=rvol_val,
                         is_live=not is_dry_run(),
                     )
@@ -2693,7 +2707,7 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
 
             conn = get_db_connection(db_path)
             allow_new_buys = True
-            b_row = conn.execute("SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
+            b_row = conn.execute("SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
             if b_row is not None:
                 b_dict = dict(b_row)
                 allow_new_buys = bool(b_dict.get("is_selected_for_live")) and bool(b_dict.get("is_running"))
@@ -2766,6 +2780,7 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                     pos_dict,
                     current_price,
                     atr=atr_val,
+                    stop_loss_pct=b_row["stop_loss_pct"] if b_row else 9.0,
                     rvol=rvol_val,
                     is_live=not is_dry_run(),
                 )
@@ -3006,7 +3021,7 @@ def _run_specialized_single_pos_bot(
                 reconcile_python_unknown_timeout_intents(db_path=db_path)
 
             conn = get_db_connection(db_path)
-            b_row = conn.execute("SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
+            b_row = conn.execute("SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
             allow_new_buys = bool(b_row["is_selected_for_live"]) and bool(b_row["is_running"]) if b_row else True
             bot_acc = conn.execute("SELECT virtual_krw FROM bot_accounts WHERE bot_id = ?;", (norm_id,)).fetchone()
             available_krw = float(bot_acc["virtual_krw"]) if bot_acc else 0.0
@@ -3044,7 +3059,8 @@ def _run_specialized_single_pos_bot(
 
                 sig, reason, atr_val, rvol_val = eval_fn(tk, cur_price, pos_dict, scan_tickers)
                 smart_exit = evaluate_smart_exit(
-                    norm_id, pos_dict, cur_price, atr=atr_val, rvol=rvol_val, is_live=not is_dry_run()
+                    norm_id, pos_dict, cur_price, atr=atr_val, rvol=rvol_val, is_live=not is_dry_run(),
+                    stop_loss_pct=b_row["stop_loss_pct"] if b_row else 2.5,
                 )
                 if smart_exit:
                     execute_sell_order(pos_id, reason=smart_exit["reason"], db_path=db_path)
@@ -3125,7 +3141,8 @@ def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Option
         cfg = _strategy_params(bot_id, db_path)
         lookback = int(cfg.get("lookback_days", 8))
         df15 = get_cached_ohlcv(tk, interval="minute15", count=30)
-        atr15 = float(compute_atr(df15, 14).iloc[-1]) if df15 is not None and len(df15) >= 16 else 0.0
+        df4 = get_cached_ohlcv(tk, interval="minute240", count=65)
+        swing_atr = float(compute_atr(df4, 14).iloc[-1]) if df4 is not None and len(df4) >= 20 else 0.0
         rvol = 1.0
         if df15 is not None and len(df15) >= 22:
             vm = float(df15["volume"].iloc[-22:-2].mean())
@@ -3139,21 +3156,21 @@ def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Option
                 if base7 > 0:
                     moms[m] = ((cur_c - base7) / base7) * 100.0
         if tk not in moms:
-            return "HOLD", "", atr15, rvol
+            return "HOLD", "", swing_atr, rvol
         my_mom = moms[tk]
         if pos is not None:
             if my_mom < 0.0:
-                return "SELL", f"DUAL_MOMENTUM_NEG({my_mom:.2f}%)", atr15, rvol
-            return "HOLD", "", atr15, rvol
+                return "SELL", f"DUAL_MOMENTUM_NEG({my_mom:.2f}%)", swing_atr, rvol
+            return "HOLD", "", swing_atr, rvol
         rank = 1 + sum(1 for v in moms.values() if v > my_mom)
         if rank <= int(cfg.get("top_n", 2)) and my_mom >= float(cfg.get("abs_momentum_threshold_pct", 1.5)):
             if df15 is not None and len(df15) >= 20:
                 ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
                 ok_w, _ = check_upper_wick_and_overextension(df15, price, ma20=ma20)
                 if not ok_w:
-                    return "HOLD", "", atr15, rvol
-            return "BUY", f"DUAL_MOMENTUM_RANK_{rank}(+{my_mom:.2f}%)", atr15, rvol
-        return "HOLD", "", atr15, rvol
+                    return "HOLD", "", swing_atr, rvol
+            return "BUY", f"DUAL_MOMENTUM_RANK_{rank}(+{my_mom:.2f}%)", swing_atr, rvol
+        return "HOLD", "", swing_atr, rvol
 
     _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=2, order_ratio=0.35, interval_sec=15, db_path=db_path)
 
@@ -3191,10 +3208,12 @@ def run_bot_05_bb_reversal(stop_event, bot_id: str = "bot_05", db_path: Optional
             ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
             if rsi60 < 25.0 or (ema20_60 > 0 and ((price - ema20_60) / ema20_60 * 100.0) < -4.0):
                 return "HOLD", "", atr_val, rvol
-        min_low2 = min(float(df15["low"].iloc[-1]), float(df15["low"].iloc[-2]))
-        rsi_min3 = float(rsi_s.iloc[-3:].min())
-        cur_bull = float(df15["close"].iloc[-1]) > float(df15["open"].iloc[-1])
-        if min_low2 <= low_val and cur_bull and price > low_val and rsi_min3 <= float(cfg.get("rsi_threshold", 32)):
+        touched = any(df15["low"].iloc[k] <= low_b.iloc[k] for k in (-3, -2))
+        closed = df15["close"].iloc[-2]
+        recent = rsi_s.iloc[-4:-1]
+        if (touched and closed > df15["open"].iloc[-2] and min(price, closed) > low_b.iloc[-2]
+                and recent.notna().all() and recent.iloc[-1] > recent.iloc[-2]
+                and recent.min() <= float(cfg.get("rsi_threshold", 32))):
             return "BUY", "BB_REVERSAL_BOUNCE", atr_val, rvol
         return "HOLD", "", atr_val, rvol
 
@@ -3290,8 +3309,10 @@ def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optiona
         if pos is not None:
             avg_b = float(pos.get("avg_buy_price") or price)
             peak = max(float(pos.get("highest_price") or price), price)
-            if peak > avg_b and price <= peak * 0.985:
-                return "SELL", "VOLUME_SPIKE_TRAILING_1.5PCT", atr_val, closed_rvol
+            trail = float(_strategy_params(bot_id, db_path).get("trailing_stop_pct", 1.5))
+            stop = peak * (1 - trail / 100)
+            if trail > 0 and peak >= avg_b * 1.014 and stop >= avg_b * 1.0055 and price <= stop:
+                return "SELL", f"VOLUME_SPIKE_TRAILING_{trail}PCT", atr_val, closed_rvol
             return "HOLD", "", atr_val, closed_rvol
         closed_c = float(df15["close"].iloc[-2])
         closed_o = float(df15["open"].iloc[-2])

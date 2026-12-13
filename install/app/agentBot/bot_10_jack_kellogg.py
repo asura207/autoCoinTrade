@@ -614,7 +614,7 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
             conn = get_db_connection(db_path)
             allow_new_buys = True
             b_row = conn.execute(
-                "SELECT is_selected_for_live, is_running FROM bots WHERE bot_id = ?;",
+                "SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;",
                 (bot_id,),
             ).fetchone()
             if b_row is not None:
@@ -715,6 +715,7 @@ def run_bot_jack_kellogg(stop_event, bot_id: str = "bot_10", db_path: Optional[s
                         p,
                         cur_price,
                         atr=atr_val,
+                        stop_loss_pct=b_row["stop_loss_pct"] if b_row else 3.0,
                         rvol=k.get("rvol", 0.0),
                         is_live=not is_dry_run(),
                     )
