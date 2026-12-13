@@ -449,6 +449,18 @@ class TestPythonQaVerification(unittest.TestCase):
         for bid in std_ids:
             self.assertIs(main_orchestrator.BOT_CONFIGS[bid], bots.BOT_RUNNERS[bid])
 
+    def test_10_supertrend_transition_identity(self):
+        closes = [1120 - i * 2 for i in range(58)] + [1045, 1065, 1070]
+        bars = pd.DataFrame({"close": closes, "high": np.array(closes) + 3,
+                             "low": np.array(closes) - 2},
+                            index=pd.date_range("2026-12-01", periods=61, freq="h"))
+        for size in (59, 60, 61):
+            up, flip, line, atr = bots.compute_supertrend_df(bars.iloc[:size])
+            self.assertTrue(up)
+            self.assertEqual(flip, "2026-12-03 10:00:00")
+            self.assertGreater(atr, 0)
+            self.assertLess(line, closes[size-1])
+
     def test_09_db_wrapper_context_manager_and_bot10_parity(self):
         # Verify SqliteConnectionWrapper supports `with` context manager and column-name access (`market_regime`)
         with init_db.get_db_connection(self.db_path) as conn:

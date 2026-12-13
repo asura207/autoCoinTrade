@@ -1917,12 +1917,12 @@ export default function SettingsTab({ ctx }) {
 
                       {(b.bot_id === "bot_01" || b.bot_id === "bot_volatility") && (
                         <div className="form-row">
-                          <label>변동성 돌파 K 계수 (0.1 ~ 0.9 / 추천: 0.4)</label>
+                          <label>돌파 기본 K (최근 20일 기준 최대 ±0.10 조정)</label>
                           <input
                             type="number"
                             step="0.05"
                             className="form-input"
-                            placeholder="K 계수 입력 (추천: 0.4)"
+                            placeholder="기본값 0.3"
                             value={form.config?.k_value ?? ""}
                             onChange={(e) =>
                               updateConfigField(

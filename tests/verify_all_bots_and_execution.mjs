@@ -168,12 +168,12 @@ function buildScenarioPack() {
 
   // 4) bot_04: 볼린저 스퀴즈 돌파
   const mdBot04 = (() => {
-    const m15 = makeSteadySeriesCandles(60, 15, (i) => {
+    const m15 = makeSteadySeriesCandles(61, 15, (i) => {
       if (i < 58) {
         const alt = i % 2 === 0 ? 1000 : 1000.6;
         return { open: alt, high: alt + 0.4, low: alt - 0.4, close: alt, vol: 1000 };
       }
-      if (i === 58) return { open: 1000.5, high: 1001, low: 1000, close: 1000.8, vol: 1000 };
+      if (i === 58) return { open: 1000.5, high: 1001, low: 1000, close: 1000.5, vol: 1000 };
       return { open: 1001, high: 1019, low: 1000.5, close: 1018, vol: 3000 };
     });
     const price = 1018;
@@ -220,7 +220,7 @@ function buildScenarioPack() {
       const c = 900 + i * 3;
       return { open: c - 1, high: c + 2, low: c - 2, close: c, vol: 1000 };
     });
-    const m15 = makeSteadySeriesCandles(70, 15, (i) => {
+    const m15 = makeSteadySeriesCandles(71, 15, (i) => {
       // 초반 상승으로 EMA20 > EMA60 확립 후 눌림으로 MACD 하향 전환, 최근 7봉 반등으로 최종봉 MACD 골든크로스 + RSI ~57.8
       let c;
       if (i < 45) c = 1000 + i * 2.0 + (i % 2 === 0 ? 0.5 : -0.5);
@@ -243,8 +243,8 @@ function buildScenarioPack() {
         return 1090 - (i - 59) * 4; // 마지막 1070: ma5(1078) > ma20(1063.5) > ma60(986.5), 이격 +0.61%
       },
       highAt: (i) => (i === 59 ? 1105 : 1092),
-      lowAt: () => 845,
-      openAt: (i) => (i === 64 ? 1074 : 1000),
+      lowAt: (i) => i === 63 ? 1060 : 845,
+      openAt: (i) => (i === 64 ? 1074 : i === 63 ? 1064 : 1000),
     });
     const m240 = makeSteadySeriesCandles(65, 240, (i) => {
       const c = 900 + i * 2.1;
@@ -315,6 +315,10 @@ async function runTests() {
     // --- bot_01 ---
     const b1Buy = evaluateStrategy("bot_01", packs.mdBot01, packs.mdBot01.indicators, [], { isLive: true });
     assert.equal(b1Buy.signal, "BUY", `bot_01 valid breakout should BUY, got: ${b1Buy.reason}`);
+    const failed = structuredClone(packs.mdBot01.indicators);
+    failed.m15.closed.trade_price = 1001;
+    assert.equal(evaluateStrategy("bot_01", packs.mdBot01, failed, []).signal, "HOLD");
+    assert.ok(b1Buy.reason.includes("K=0.399")); // 0.3 + ((19 + 0.875) / 20 - 0.5) * 0.2
     // Bull trap block
     const b1TrapMd = structuredClone(packs.mdBot01);
     b1TrapMd.candles.m15[59].high_price = 1090;
@@ -346,6 +350,11 @@ async function runTests() {
       "bot_02 must HOLD immediately after BUY"
     );
     const atr2 = packs.mdBot02.indicators.m60.atr14;
+    assert.match(b2Buy.setup, /^ST60@/);
+    const stFrames = {m60:{atr14:2}, m240:{atr14:20}};
+    const stPos = {avg_buy_price:1000,setup:"ST240@2026-12-12 09:00:00"};
+    assert.equal(evaluateSmartExit({botId:"bot_02",position:stPos,currentPrice:985,indicators:stFrames}),null);
+    assert.equal(evaluateStrategy("bot_02",{price:985},stFrames,[stPos]).signal,"HOLD");
     const b2ExitMd = { ...packs.mdBot02, price: 1120 - 3 * atr2 };
     assert.equal(
       evaluateStrategy("bot_02", b2ExitMd, packs.mdBot02.indicators, [{ id: 1, avg_buy_price: 1065 }], { isLive: true, peakPrice: 1120 }).signal,
@@ -402,6 +411,9 @@ async function runTests() {
     reportRows.push({ suite: "Strategy", bot: "bot_03", check: "DualMom + DeadCode Wick/Overext Guard Restored", status: "PASS" });
 
     // --- bot_04 ---
+    const unconfirmed = structuredClone(packs.mdBot04);
+    unconfirmed.candles.m15.pop();
+    assert.equal(evaluateStrategy("bot_04",unconfirmed,buildIndicators(unconfirmed),[]).signal,"HOLD");
     const b4Buy = evaluateStrategy("bot_04", packs.mdBot04, packs.mdBot04.indicators, [], { isLive: true });
     assert.equal(b4Buy.signal, "BUY", `bot_04 BB squeeze breakout should BUY, got: ${b4Buy.reason}`);
     assert.equal(
@@ -510,12 +522,24 @@ async function runTests() {
     );
     assert.equal(
       evaluateStrategy("bot_07", packs.mdBot07, b7ChurnInd, [{ id: 1, avg_buy_price: packs.mdBot07.price }], { isLive: true }).signal,
-      "SELL",
-      "bot_07 must SELL held position on MACD dead cross"
+      "HOLD",
+      "An unclosed reversal cannot trigger a sell"
+    );
+    b7ChurnInd.m15.macdSeries.macd.push(0.75);
+    b7ChurnInd.m15.macdSeries.signal.push(1);
+    assert.equal(
+      evaluateStrategy("bot_07", packs.mdBot07, b7ChurnInd, [{avg_buy_price:1000}]).signal,
+      "SELL", "Confirmed MACD dead cross"
     );
     reportRows.push({ suite: "Strategy", bot: "bot_07", check: "MACD Cross + Dead-Cross Churn Block", status: "PASS" });
 
     // --- bot_08 --- (직전 고점 부근 여지 부족 즉시매도 차단 회귀 포함)
+    const mixed = structuredClone(packs.mdBot08.indicators);
+    mixed.day.ma60 = mixed.day.ma20 + 1;
+    assert.equal(evaluateStrategy("bot_08",packs.mdBot08,mixed,[]).signal,"HOLD");
+    const bearish = structuredClone(packs.mdBot08.indicators);
+    bearish.day.closed.opening_price = bearish.day.closed.trade_price + 1;
+    assert.equal(evaluateStrategy("bot_08",packs.mdBot08,bearish,[]).signal,"HOLD");
     const b8Buy = evaluateStrategy("bot_08", packs.mdBot08, packs.mdBot08.indicators, [], { isLive: true });
     assert.equal(b8Buy.signal, "BUY", `bot_08 aligned pullback with upside room should BUY, got: ${b8Buy.reason}`);
     assert.equal(

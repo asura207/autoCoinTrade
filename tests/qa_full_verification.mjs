@@ -378,7 +378,7 @@ async function runAllChecks() {
       { market: "KRW-BTC", price: 105000, candles: { day: [], m15: [] } },
       {
         day: { todayOpen: 103000, prevHigh: 104000, prevLow: 103000, ma20: 100000 },
-        m15: { volSurge5: 2.0 },
+        m15: { volSurge5: 2.0, closedBullish: true, closed: { opening_price: 103300, low_price: 103200, high_price: 105100, trade_price: 105000 } },
       },
       null,
       { params: { k_value: 0.4 }, isLive: false }

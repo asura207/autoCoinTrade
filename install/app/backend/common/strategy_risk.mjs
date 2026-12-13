@@ -60,6 +60,21 @@ export function setupStats(rows, initial, cfg) {
   }));
 }
 
+// 체결된 전환만 소진한다. 취소된 예약은 재시도할 수 있다.
+export async function usedTransition(db, mode, market, setup) {
+  if (!/^ST(60|240)@\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(setup)) return true;
+  const hit = await db.prepare(`SELECT 1 FROM strategy_entries WHERE mode=? AND bot_id='bot_02'
+    AND market=? AND setup=? AND order_uuid IS NOT NULL LIMIT 1`).get(mode,market,setup);
+  if (hit) return true;
+  // 구버전 체결에는 전환 시각이 없다. 해당 전환 이후 같은 주기로 매수한 기록이 있으면 보류한다.
+  const table = mode === "live" ? "trades" : "paper_trades";
+  const [frame, since] = setup.split("@");
+  const hours = frame === "ST240" ? 4 : 1;
+  return Boolean(await db.prepare(`SELECT 1 FROM ${table} WHERE bot_id='bot_02' AND market=? AND buy_date>=?
+    AND (buy_reason LIKE ? OR buy_reason LIKE ?) AND buy_reason NOT LIKE '%ST%@%' LIMIT 1`)
+    .get(market,since,`%${hours}시간봉 SuperTrend%`,`%SUPERTREND_${hours}H%`));
+}
+
 export const admission = {
   // 테스트에서는 기존 자산 분배·주문 경합 검증을 위해 이 경계만 모킹한다.
   reasons(bot) {
@@ -70,6 +85,8 @@ export const admission = {
   async check(db,bot,market,amount,setup,evaluation) {
     const b=evaluation.by_bot_id[bot.bot_id];
     if (!b || !b.live_eligible) return b?.hold_reasons.join(", ") || "성과 확인 불가";
+    if (bot.bot_id==="bot_02" && await usedTransition(db,"live",market,setup))
+      return "SuperTrend 전환 정보 누락 또는 동일 신호 체결 완료";
     if (bot.bot_id==="bot_10") {
       const item=b.setups?.[setup];
       if (!item || item.reasons.length) return "Setup "+(setup||"?")+" "+(item?.reasons.join(", ") || "판별 불가");
@@ -187,7 +204,7 @@ export async function performanceReport(db) {
       WHERE t.status='COMPLETED' AND t.sell_date>=? ORDER BY t.sell_date,t.id`).all(mode,kst(Date.now()-28*86400000));
     const groups=new Map();
     for (const t of rows) {
-      const key=[t.bot_id,t.version||"기존",setupOf(t)||"-"].join("|");
+      const key=[t.bot_id,t.version||"기존",(t.bot_id==="bot_02" ? t.setup?.split("@")[0] : setupOf(t))||"-"].join("|");
       if (!groups.has(key)) groups.set(key,[]);
       groups.get(key).push(t);
     }

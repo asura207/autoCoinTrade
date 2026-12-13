@@ -22,7 +22,7 @@
  *   이중 적용(0.9 × 0.9 = 81%)이나 Draining 봇의 `virtual_krw > 0` 유출이 발생하지 않도록 유지할 것.
  */
 
-import { sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
+import { usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
 // [Antigravity-Doc] 가상거래(Arena) 및 백테스트 공통 기준 상수 (업비트 원화마켓 수수료 0.05%, 최소주문 5,000원, 봇당 초기 시드 100만 원)
@@ -240,7 +240,7 @@ export function computeSuperTrend(candles, period = 10, multiplier = 3.0) {
       break;
     }
   }
-  return { dir, line, atr, flipUpBarsAgo, isUp: dir[n - 1] === 1, lastLine: line[n - 1] };
+  return { dir, line, atr, flipTime: flipUpBarsAgo == null ? null : candleKstKey(candles[n-1-flipUpBarsAgo]), flipUpBarsAgo, isUp: dir[n - 1] === 1, lastLine: line[n - 1] };
 }
 
 function candleVolumes(candles) {
@@ -439,7 +439,14 @@ export function buildIndicators(marketData, options = {}) {
     const cur = day[day.length - 1];
     const prev = day[day.length - 2];
     const base7 = day.length >= lookback ? Number(day[day.length - lookback].trade_price) : null;
+    // 최근 완료 일봉의 꼬리 비중으로 기본 K를 최대 ±0.10 조정한다.
+    const noise = day.slice(-21,-1).map(c => {
+      const range = c.high_price - c.low_price;
+      return range > 0 ? 1 - Math.abs(c.trade_price - c.opening_price) / range : NaN;
+    }).filter(v => v >= 0 && v <= 1);
     ind.day = {
+      noise: noise.length === 20 ? noise.reduce((a,b)=>a+b,0)/20 : 0.5,
+      closed: prev,
       closes,
       curTime: cur.candle_date_time_kst || null,
       todayOpen: Number(cur.opening_price),
@@ -458,6 +465,7 @@ export function buildIndicators(marketData, options = {}) {
     const lastClosedVol = Number(m240[m240.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m240, 2, 20);
     ind.m240 = {
+      closed: m240.at(-2),
       atr14: computeAtrSeries(m240, atrPeriod).at(-1) ?? null,
       closes,
       ma5: computeSma(closes, 5),
@@ -479,6 +487,7 @@ export function buildIndicators(marketData, options = {}) {
     const lastClosedVol = Number(m60[m60.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m60, 2, 20);
     ind.m60 = {
+      closedEma20: ema20.at(-2), closedEma60: ema60.at(-2),
       closes,
       rsi: computeRsi(closes, 14),
       ema20: ema20[ema20.length - 1],
@@ -523,6 +532,8 @@ export function buildIndicators(marketData, options = {}) {
     const closedRsi = rsiSeries.slice(-4,-1);
     ind.m15 = {
       closedBand,
+      priorBand,
+      closedEma20: ema20Arr15.at(-2), closedEma60: ema60Arr15.at(-2),
       closedRsi,
       closedTouch: Boolean((closedBand && closed.low_price <= closedBand.lower) ||
         (priorBand && m15[n-3].low_price <= priorBand.lower)),
@@ -830,7 +841,8 @@ export function evaluateSmartExit({
   }
 
   // 3. ATR 기반 동적 트레일링 스탑 (Dynamic ATR Trailing Stop)
-  const [frame, hard, trail] = exitProfiles[normId] || exitProfiles.bot_01;
+  const [baseFrame, hard, trail] = exitProfiles[normId] || exitProfiles.bot_01;
+  const frame = normId === "bot_02" ? supertrendFrame(position) : baseFrame;
   const atr = Number(indicators?.[frame]?.atr14 || 0);
   if (atr > 0) {
     // 3-1. 진입가 대비 1.6 * ATR 하락 시 손절
@@ -1515,7 +1527,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "변동성·돌파",
     strategy_sub_label: "변동성 돌파",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "장중 단타 / 1일 보유 | 변동성 돌파(K=0.3) + 20일 이평선 추세 필터 전략",
+    description: "장중 단타 / 1일 보유 | 기본 K에 최근 20일 꼬리 비율 반영 · 15분 확정 양봉 돌파 및 추세 확인",
     min_volume_krw: 10000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 4.5,
@@ -1531,7 +1543,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "ATR 추세추종",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "1시간/4시간봉 SuperTrend 상승 전환 & 거래량(20봉 평균 1.5배) 돌파 진입 | 최고가 대비 2.5×ATR(14) 하락 시 트레일링 스탑",
+    description: "1시간/4시간봉 SuperTrend 상승 전환 & 거래량(20봉 평균 1.5배) 돌파 진입 | 동일 전환 1회 진입 · 진입 주기 2.5×ATR(14) 추적",
     min_volume_krw: 8000000000,
     stop_loss_pct: 4.0,
     take_profit_pct: 15.0,
@@ -1563,7 +1575,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "변동성·돌파",
     strategy_sub_label: "스퀴즈 VCP 돌파",
     strategy_rule: "BULL ALLOW, 스퀴즈 응축 시 조건부 허용",
-    description: "볼린저(20,2) 밴드폭이 최근 20봉 최저 수준으로 수축 후 거래량 급증과 함께 상단선 돌파 시 매수 | 중심선 이탈 시 청산",
+    description: "볼린저(20,2) 밴드폭이 최근 20봉 최저 수준으로 수축 후 거래량이 증가한 15분 확정 양봉의 상단선 돌파 시 매수 | 중심선 이탈 시 청산",
     min_volume_krw: 5000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 5.0,
@@ -1611,7 +1623,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "MACD+RSI 추세",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "15분/60분봉 EMA(20>60) 정배열 상태에서 MACD 시그널선 상향 돌파 & RSI 45~65 추세 확장 구간 매수",
+    description: "15분/60분봉 EMA(20>60) 정배열 상태에서 15분 확정봉 MACD 시그널선 상향 돌파 & RSI 45~65 추세 확장 구간 매수",
     min_volume_krw: 8000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 5.0,
@@ -1627,7 +1639,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "20일선 눌림목",
     strategy_rule: "상승 눌림/횡보 반등 ALLOW, 급락 쇼크 BLOCK",
-    description: "일봉/4시간봉 정배열(5>20>60) 상승 추세 종목이 거래량 감소와 함께 20선 부근(±1.5%) 지지 확인 시 매수 | 직전 고점 부근 익절",
+    description: "일봉 또는 4시간봉에서 상승 추세와 같은 주기의 20선 지지 및 확정 양봉 반등 확인 | 직전 고점 부근 익절",
     min_volume_krw: 10000000000,
     stop_loss_pct: 3.0,
     take_profit_pct: 6.0,
@@ -1714,6 +1726,10 @@ export function getBotStrategyMeta(botId) {
 // 4. 순수 알고리즘 전략 함수 (LLM / Regime 필터 비참조)
 // ============================================================================
 const hold = (reason) => ({ signal: "HOLD", reason });
+function supertrendFrame(position) {
+  return /^ST240@/.test(position?.setup || "") || /ST240@|4시간봉 SuperTrend|SUPERTREND_4H/.test(position?.buy_reason || "") ? "m240" : "m60";
+}
+
 const buy = (reason, extra = {}) => ({ signal: "BUY", reason, ...extra });
 const sell = (reason, extra = {}) => ({ signal: "SELL", reason, ...extra });
 const pctChange = (a, b) => (b > 0 ? ((a - b) / b) * 100 : 0);
@@ -1746,7 +1762,9 @@ const STRATEGIES = {
       }
       return hold("보유 중 (목표 수익/익일 시가 청산 대기)");
     }
-    const k = Number(params.k_value ?? 0.3); // 단일 원천: ARENA 시드 k_value=0.3 (README 0.4 / 폴백 0.35 불일치 수정)
+    const baseK = Number(params.k_value ?? 0.3);
+    if (!(baseK > 0 && baseK <= 1)) return hold("K 설정 범위 확인");
+    const k = Number(Math.min(1,Math.max(0.01,baseK + ((d.noise ?? 0.5)-0.5)*0.2)).toFixed(3));
     if (!(d.prevHigh > d.prevLow)) return hold("전일 변동폭 0 (목표가 산출 불가)");
     const target = d.todayOpen + (d.prevHigh - d.prevLow) * k;
     const volMult = Number(params.volume_multiplier ?? 1.2);
@@ -1755,6 +1773,11 @@ const STRATEGIES = {
     const trendOk = d.ma20 !== null && d.ma20 !== undefined ? price >= d.ma20 : false;
     if (price >= target && price > d.todayOpen && trendOk && volOk) {
       // 윗꼬리 및 이격도 과열 필터 검사
+      const m = ind.m15;
+      if (!m.closedBullish || !(m.closed?.trade_price >= target) || price < m.closed.opening_price)
+        return hold("15분 확정 양봉 돌파 및 지지 대기");
+      const closedFilter = checkUpperWickAndOverextension(m.closed, m.closed.trade_price, m.ema20 || d.ma20, m.vwap);
+      if (!closedFilter.ok) return hold(closedFilter.reason);
       const filter = checkUpperWickAndOverextension(ind.m15?.cur || ind.m15?.closed, price, ind.m15?.ema20 || d.ma20, ind.m15?.vwap);
       if (!filter.ok) return hold(filter.reason);
       return buy(`변동성 돌파(K=${k}) 목표가 ${ko(target)} 돌파 · 20MA 상회 · 거래량 증가`);
@@ -1768,7 +1791,7 @@ const STRATEGIES = {
     const mult = Number(params.atr_multiplier ?? 2.5);
     const volMult = Number(params.volume_multiplier ?? 1.5); // 단일 원천: ARENA 시드 volume_multiplier=1.5
     if (held.length > 0) {
-      const atr = ind.m60?.atr14;
+      const atr = ind[supertrendFrame(held[0])]?.atr14;
       const peak = Math.max(Number(options.peakPrice || 0), price);
       if (atr && peak > 0 && price <= peak - mult * atr) {
         return sell(`ATR 트레일링 스탑 (고점 ${ko(peak)} - ${mult}×ATR)`);
@@ -1779,11 +1802,11 @@ const STRATEGIES = {
     const st240 = ind.m240?.supertrend;
     const up60 = st60 && st60.isUp && st60.flipUpBarsAgo !== null && st60.flipUpBarsAgo <= 3 && price > st60.lastLine;
     const up240 = st240 && st240.isUp && st240.flipUpBarsAgo !== null && st240.flipUpBarsAgo <= 2 && price > st240.lastLine;
-    if (up60 && ind.m60.volRatio >= volMult) {
-      return buy(`1시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m60.volRatio, 1)}배`);
+    if (up60 && st60.flipTime && ind.m60.volRatio >= volMult) {
+      return buy(`1시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m60.volRatio, 1)}배 · ST60@${st60.flipTime}`, {setup: `ST60@${st60.flipTime}`});
     }
-    if (up240 && ind.m240.volRatio >= volMult) {
-      return buy(`4시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m240.volRatio, 1)}배`);
+    if (up240 && st240.flipTime && ind.m240.volRatio >= volMult) {
+      return buy(`4시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m240.volRatio, 1)}배 · ST240@${st240.flipTime}`, {setup: `ST240@${st240.flipTime}`});
     }
     return hold("SuperTrend 상승 전환 + 거래량 돌파 대기");
   },
@@ -1820,16 +1843,17 @@ const STRATEGIES = {
       if (price < m.bb.mid) return sell("볼린저 중심선 이탈 청산");
       return hold("보유 중 (중심선 이탈 감시)");
     }
-    const bw = m.bandwidthSeries.filter((v) => v !== null);
+    const bw = m.bandwidthSeries.slice(0,-2).filter((v) => v !== null);
     if (bw.length < 22) return hold("밴드폭 시계열 부족");
     // 현재 봉 밴드폭을 제외하면 스퀴즈 판정이 1봉 늦어진다. 최신값 포함으로 수정.
     const recent6Min = Math.min(...bw.slice(-7));
     const min20 = Math.min(...bw.slice(-22));
     const squeezed = recent6Min <= min20 * 1.1;
     const volMult = Number(params.volume_multiplier ?? 2.0); // 단일 원천: ARENA 시드 volume_multiplier=2.0 (폴백 1.4 불일치 수정)
-    const volRatio = Math.max(m.curVolRatio, m.closedVolRatio);
-    if (squeezed && volRatio >= volMult && price > m.bb.upper) {
-      const filter = checkUpperWickAndOverextension(m.cur || m.closed, price, m.bb.mid, m.vwap);
+    const volRatio = m.closedVolRatio;
+    if (squeezed && m.closedBullish && volRatio >= volMult && m.closedBand && m.priorBand &&
+        m.closes.at(-3) <= m.priorBand.upper && m.closed.trade_price > m.closedBand.upper && price > m.closedBand.upper) {
+      const filter = checkUpperWickAndOverextension(m.closed, price, m.closedBand.mid, m.vwap);
       if (!filter.ok) return hold(filter.reason);
       return buy(`BB 스퀴즈(밴드폭 ${fmt(recent6Min * 100)}%) 후 거래량 ${fmt(volRatio, 1)}배 상단 돌파`);
     }
@@ -1928,41 +1952,30 @@ const STRATEGIES = {
     const h = ind.m60;
     if (!m || !m.macdSeries || !h) return hold("15분/60분봉 데이터 부족");
     const { macd, signal } = m.macdSeries;
-    const n = macd.length;
-    if (n < 3) return hold("MACD 시계열 부족");
+    const j = macd.length - 2;
+    if (j < 1 || ![macd[j-1], signal[j-1], macd[j], signal[j]].every(Number.isFinite)) return hold("MACD 확정봉 부족");
     if (held.length > 0) {
-      const crossDown = macd[n - 2] >= signal[n - 2] && macd[n - 1] < signal[n - 1];
-      if (crossDown) return sell("MACD 데드크로스 청산");
-      if (Number.isFinite(m.ema20) && Number.isFinite(m.ema60) && m.ema20 < m.ema60) return sell("15분봉 EMA 정배열 붕괴 청산");
+      if (macd[j-1] >= signal[j-1] && macd[j] < signal[j]) return sell("MACD 확정 데드크로스 청산");
+      if ([m.closedEma20,m.closedEma60].every(Number.isFinite) && m.closedEma20 < m.closedEma60)
+        return sell("15분 확정봉 EMA 정배열 붕괴 청산");
       return hold("보유 중 (MACD/EMA 감시)");
     }
-    const aligned =
-      Number.isFinite(m.ema20) &&
-      Number.isFinite(m.ema60) &&
-      m.ema20 > m.ema60 &&
-      Number.isFinite(h.ema20) &&
-      Number.isFinite(h.ema60) &&
-      h.ema20 > h.ema60;
-    const aboveHtfEma20 = Number.isFinite(h.ema20) && h.ema20 > 0 && price >= h.ema20;
-    const macdStillAbove = Number.isFinite(macd[n - 1]) && Number.isFinite(signal[n - 1]) && macd[n - 1] > signal[n - 1];
-    const histExpanding =
-      Number.isFinite(macd[n - 2]) &&
-      Number.isFinite(signal[n - 2]) &&
-      macd[n - 1] - signal[n - 1] > macd[n - 2] - signal[n - 2];
-    const crossUp =
-      macdStillAbove &&
-      histExpanding &&
-      [1, 2].some((back) => macd[n - back - 1] <= signal[n - back - 1] && macd[n - back] > signal[n - back]);
-    const volOk = Math.max(Number(m.curVolRatio || 0), Number(m.closedVolRatio || 0)) >= 1.05;
+    const aligned = [m.closedEma20,m.closedEma60,h.closedEma20,h.closedEma60].every(Number.isFinite) &&
+      m.closedEma20 > m.closedEma60 && h.closedEma20 > h.closedEma60;
+    const aboveHtfEma20 = price >= h.closedEma20;
+    // 미완성 봉은 이미 무효화된 진입을 거르는 용도로만 사용한다.
+    const crossUp = macd[j-1] <= signal[j-1] && macd[j] > signal[j] && macd[j+1] > signal[j+1];
+    const volOk = m.closedVolRatio >= 1.05;
+    const rsi = m.closedRsi?.at(-1);
     const rsiMin = Number(params.rsi_min ?? 45);
     const rsiMax = Number(params.rsi_max ?? 65);
-    if (aligned && aboveHtfEma20 && crossUp && volOk && Number.isFinite(m.rsi) && m.rsi >= rsiMin && m.rsi <= rsiMax) {
-      return buy(`EMA(20>60) 정배열 · 1h지지 · MACD 골든크로스(확대) · RSI ${fmt(m.rsi, 1)}`);
+    if (aligned && aboveHtfEma20 && crossUp && volOk && Number.isFinite(rsi) && rsi >= rsiMin && rsi <= rsiMax) {
+      return buy(`EMA(20>60) 정배열 · 1h지지 · MACD 골든크로스(확대) · RSI ${fmt(rsi, 1)}`);
     }
-    return hold(`정배열 ${aligned ? "O" : "X"} / 골든크로스 ${crossUp ? "O" : "X"} / 거래량 ${volOk ? "O" : "X"} / RSI ${fmt(m.rsi, 1)}`);
+    return hold(`정배열 ${aligned ? "O" : "X"} / 골든크로스 ${crossUp ? "O" : "X"} / 거래량 ${volOk ? "O" : "X"} / RSI ${fmt(rsi, 1)}`);
   },
 
-  // [Antigravity-Doc] bot_08 (20일선 눌림목 스윙): 일봉 상승추세(20>60) 또는 4h 정배열(5>20>60) + 일봉/4h 20선 눌림목(-1.5%~+2.5%) 지지 + 거래량 진정/양봉 반등 + 직전고점 상승여력(≥1.2%) 확인 시 진입
+  // [Antigravity-Doc] bot_08 (20일선 눌림목 스윙): 동일 주기 상승 추세와 20선 지지 + 거래량 진정 및 확정 양봉 반등 + 직전고점 상승여력(≥1.2%) 확인 시 진입
   // bot_08: 정배열 20일선 눌림목
   bot_08({ price, ind, held, params }) {
     const d = ind.day;
@@ -1980,24 +1993,21 @@ const STRATEGIES = {
       }
       return hold("보유 중 (직전 고점 익절 대기)");
     }
-    const dayUpTrend = d.ma20 !== null && d.ma60 !== null && d.ma20 > d.ma60;
-    const h4Aligned = h4.ma5 !== null && h4.ma20 !== null && h4.ma60 !== null && h4.ma5 > h4.ma20 && h4.ma20 > h4.ma60;
-    const h4NotBearish = h4.ma20 !== null && h4.ma60 !== null && h4.ma20 >= h4.ma60 * 0.985;
-    const trendOk = (dayUpTrend || h4Aligned) && h4NotBearish;
-    const band = Number(params.pullback_band_pct ?? 1.5); // 단일 원천: ARENA 시드 pullback_band_pct=1.5 (이전 폴백 2.5 불일치 수정)
-    const gapDay = d.ma20 !== null && d.ma20 !== undefined && d.ma20 > 0 ? pctChange(price, d.ma20) : null; // ma20 없음 시 pctChange가 0을 반환해 눌림목으로 오인하는 것 방지
-    const gapH4 = h4.ma20 > 0 ? pctChange(price, h4.ma20) : null; // ma20 없음 시 999 위장값 사용 금지
-    const nearDayMa20 = gapDay !== null && gapDay >= -1.5 && gapDay <= band;
-    const nearH4Ma20 = gapH4 !== null && gapH4 >= -1.5 && gapH4 <= band;
-    const nearSupport = nearDayMa20 || nearH4Ma20;
-    const volOrBounceOk = h4.lastClosedVolRatio < 1.25 || Boolean(ind.m15?.curBullish);
+    const band = Number(params.pullback_band_pct ?? 1.5);
+    const rebound = (frame, requireFast) => {
+      const c = frame.closed;
+      if (!c || !(frame.ma20 > frame.ma60 && frame.ma60 > 0) || (requireFast && !(frame.ma5 > frame.ma20))) return false;
+      return c.trade_price > c.opening_price && c.trade_price >= frame.ma20 &&
+        Math.abs(pctChange(c.low_price,frame.ma20)) <= band &&
+        price >= frame.ma20 && pctChange(price,frame.ma20) <= band;
+    };
+    const dayBounce = rebound(d,false);
+    const h4Bounce = rebound(h4,true);
     const roomToTargetPct = targetHighPrice > 0 && price > 0 ? ((targetHighPrice - price) / price) * 100 : null;
     const hasUpsideRoom = targetHighPrice > 0 && price < targetHighPrice && roomToTargetPct !== null && roomToTargetPct >= minTpPct;
-    if (trendOk && nearSupport && volOrBounceOk && hasUpsideRoom) {
-      const refLabel = nearDayMa20 ? `일봉20선(${fmt(gapDay)}%)` : `4h20선(${fmt(gapH4)}%)`;
-      return buy(`상승추세 20선 눌림목 지지 (${refLabel}, 거래량 진정/반등)`);
-    }
-    return hold(`추세 ${trendOk ? "O" : "X"} / 20선 이격 일봉 ${fmt(gapDay)}% · 4h ${fmt(gapH4)}%`);
+    if ((dayBounce || h4Bounce) && h4.ma20 >= h4.ma60 * 0.985 && h4.lastClosedVolRatio < 1.25 && hasUpsideRoom)
+      return buy(`${dayBounce ? "일봉" : "4시간봉"} 상승 추세 · 20선 지지 및 확정 양봉 반등`);
+    return hold("동일 주기 상승 추세·20선 지지·확정 양봉 및 목표가 여유 대기");
   },
 
   // [Antigravity-Doc] bot_09 (거래량 폭발 스캘퍼): 15m 마감봉 거래량 ≥ 1.4배 양봉 + 추격 상한(+1.5%) & 윗꼬리 필터 통과 시 진입, 최고가 대비 -1.5% 트레일링 청산
@@ -2366,7 +2376,7 @@ export async function strategyMarkets(base, botId, params, fetchCandles) {
     const requested = {
       day: Math.max(Number(params.ma_period||0),Number(params.lookback_days||0)),
       m60: Number(params.atr_period||0)+1,
-      m15: Math.max(Number(params.bb_period||0)+22, Number(params.slow_period||0)+Number(params.signal_period||0)+2, Number(params.atr_period||0)+1),
+      m15: Math.max(Number(params.bb_period||0)+23, Number(params.slow_period||0)+Number(params.signal_period||0)+2, Number(params.atr_period||0)+1),
     };
     for (const spec of CANDLE_UNITS) {
       const alt = spec.key==="m15" && unit!==spec.unit;
@@ -2938,6 +2948,10 @@ export async function runPaperBot(db, bot, ctx) {
         }
         continue;
       }
+    }
+    if (bot.bot_id === "bot_02" && await usedTransition(db,"paper",market,sig.setup)) {
+      firstNote ||= market + " 동일 SuperTrend 전환 이미 체결";
+      continue;
     }
     const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { grid, orderbook: candidateOb, setup: sig.setup || null });
     if (filled) {

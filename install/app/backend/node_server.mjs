@@ -33,7 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
+import { usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -194,7 +194,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.42";
+let APP_VERSION = "0.0.43";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -5727,8 +5727,8 @@ const server = http.createServer(async (req, res) => {
           seenPositionIds.add(posId);
           await db.prepare(`
             INSERT OR REPLACE INTO bot_positions (
-              id, bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              id, bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at, setup, buy_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             posId,
             p.bot_id,
@@ -5741,13 +5741,13 @@ const server = http.createServer(async (req, res) => {
             Number(p.trade_id),
             p.status || "OPEN",
             p.created_at || now,
-            p.closed_at ?? null
+            p.closed_at ?? null, p.setup ?? null, p.buy_reason ?? null
           );
         } else {
           await db.prepare(`
             INSERT INTO bot_positions (
-              bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at, setup, buy_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             p.bot_id,
             p.market,
@@ -5759,7 +5759,7 @@ const server = http.createServer(async (req, res) => {
             Number(p.trade_id),
             p.status || "OPEN",
             p.created_at || now,
-            p.closed_at ?? null
+            p.closed_at ?? null, p.setup ?? null, p.buy_reason ?? null
           );
         }
       }
@@ -5863,8 +5863,8 @@ const server = http.createServer(async (req, res) => {
         for (const pp of payload.paper_bot_positions || []) {
           await db.prepare(`
             INSERT OR REPLACE INTO paper_bot_positions (
-              id, bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              id, bot_id, market, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, status, created_at, closed_at, setup, buy_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             pp.id,
             pp.bot_id,
@@ -5877,7 +5877,7 @@ const server = http.createServer(async (req, res) => {
             Number(pp.trade_id || 0) || 0,
             pp.status || "OPEN",
             pp.created_at || now,
-            pp.closed_at ?? null
+            pp.closed_at ?? null, pp.setup ?? null, pp.buy_reason ?? null
           );
         }
       }
@@ -6881,6 +6881,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
   }
 
   if (!isLive) {
+    if (bot.bot_id === "bot_02" && await usedTransition(db, "paper", market, options.setup)) return false;
     // [가상거래 모드 (Paper Trading)]
     // 분리된 전용 가상 원장(paper_trades, paper_bot_positions)에 체결 기록
     const bestBidPrice = options?.skipUpbitApi

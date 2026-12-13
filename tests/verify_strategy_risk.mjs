@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -102,6 +102,22 @@ try {
   await db.prepare("UPDATE paper_trades SET sell_date=? WHERE buy_order_uuid='cool'").run(kst(now-901000));
   await runPaperBot(db,gridBot,ctx);
   assert.equal((await opens()).n,1);
+  const flip = "ST240@2026-12-12 09:00:00";
+  const stBot = await select("bot_02");
+  await registerEntry(db,{mode:"live",bot:stBot,market:"KRW-BTC",key:"not-filled",setup:flip});
+  assert.equal(await usedTransition(db,"live","KRW-BTC",flip), false);
+  await registerEntry(db,{mode:"live",bot:stBot,market:"KRW-BTC",order:"confirmed-st",setup:flip});
+  const {default: Database} = await import("better-sqlite3");
+  const reopened = new Database(process.env.AUTOCOIN_DB_PATH,{readonly:true});
+  assert.equal(await usedTransition(reopened,"live","KRW-BTC",flip), true);
+  assert.equal(await usedTransition(reopened,"paper","KRW-BTC",flip), false);
+  assert.equal(await usedTransition(reopened,"live","KRW-ETH",flip), false);
+  assert.equal(await usedTransition(reopened,"live","KRW-BTC",flip.replace("240","60")), false);
+  assert.equal(await usedTransition(reopened,"live","KRW-BTC",flip.replace("09:","13:")), false);
+  await closed("paper_trades","old-st","bot_02","KRW-XRP",10,now,"1시간봉 SuperTrend 상승 전환");
+  assert.equal(await usedTransition(reopened,"paper","KRW-XRP","ST60@"+kst(now-3600000)),true);
+  assert.equal(await usedTransition(reopened,"paper","KRW-XRP","ST240@"+kst(now-3600000)),false);
+  reopened.close();
   console.log("PASS strategy admission, cash, markets, setups, grid, cooldown, version, indicators and exit observations");
 } finally {
   await db.close();

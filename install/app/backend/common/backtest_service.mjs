@@ -386,7 +386,7 @@ export async function fetchAndCacheHistoricalCandles(
 
 /**
  * [Antigravity-Doc] 하위 타임프레임 캔들(예: 15분봉)을 `groupSize`개씩 묶어 상위 타임프레임(예: 60분봉=4, 240분봉=16)으로 집계
- * - 시가는 첫 봉 open, 종가와 시각은 마지막 봉 close/time, 고가/저가는 구간 max/min, 거래량/거래대금은 합산한다.
+ * - 시가와 전환 식별 시각은 첫 봉 open/time, 종가는 마지막 봉 close, 고가/저가는 구간 max/min, 거래량/거래대금은 합산한다.
  * - 시점 t까지의 슬라이스만 입력받으므로 상위 타임프레임 합성 시에도 미래 참조가 발생하지 않는다.
  * @param {Array<object>} [baseCandles=[]] - 하위 타임프레임 캔들 배열
  * @param {number} [groupSize=4] - 묶을 봉 개수
@@ -412,7 +412,7 @@ function aggregateHigherTimeframeCandles(baseCandles = [], groupSize = 4) {
       priceVol += Number(c.trade_price || 0) * v;
     }
     out.push({
-      candle_date_time_kst: last.candle_date_time_kst,
+      candle_date_time_kst: first.candle_date_time_kst,
       opening_price: Number(first.opening_price),
       high_price: high,
       low_price: low,
@@ -587,6 +587,7 @@ export function simulateBarByBarBacktest({
 
   const openPositions = [];
   let cycleCount = 0;
+  const filledTransitions = new Set();
   const perPosPeak = new Map();
   const completedTrades = [];
   const equitySeries = [];
@@ -828,7 +829,7 @@ export function simulateBarByBarBacktest({
           referenceTime: barTime,
           momentumRank: momentumRankMap,
         });
-        if (sig.signal === "BUY") {
+        if (sig.signal === "BUY" && !(normId === "bot_02" && filledTransitions.has(sig.setup))) {
           const ratio = Number(sig.order_ratio || mergedParams.order_ratio || 0.3);
           const budget = Math.min(Math.floor(safeInitial * ratio), Math.floor(cash));
           const buyAmount = Math.floor(budget / (1 + feeRate));
@@ -850,6 +851,7 @@ export function simulateBarByBarBacktest({
                 buy_reason: sig.reason || "BACKTEST_ENTRY",
                 setup: sig.setup || null,
               };
+              if (normId === "bot_02") filledTransitions.add(sig.setup);
               openPositions.push(newPos);
               cycleCount++;
               perPosPeak.set(newPos.id, buyExecPrice);

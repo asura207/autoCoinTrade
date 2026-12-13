@@ -2359,7 +2359,8 @@ def run_bot_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = None
                     break
                 continue
 
-            ma_period = int(_strategy_params(bot_id, db_path).get("ma_period", 20))
+            cfg = _strategy_params(bot_id, db_path)
+            ma_period = int(cfg.get("ma_period", 20))
             loop_tickers = list(dict.fromkeys(target_tickers + open_pos_markets))
             for ticker in loop_tickers:
                 if stop_event.is_set():
@@ -2429,31 +2430,35 @@ def run_bot_vb(stop_event, bot_id: str = "bot_01", db_path: Optional[str] = None
 
                 # 3. 신규 진입 검토 (실전 선택+가동 중이고 포지션이 없을 때만 허용)
                 elif allow_new_buys and available_krw >= MIN_ORDER_KRW:
-                    # 노이즈 비율 기반 동적 K 산출
-                    noise = (1.0 - (df["open"] - df["close"]).abs() / (df["high"] - df["low"] + 1e-9)).rolling(20).mean()
-                    k = float(noise.iloc[-2]) if not pd.isna(noise.iloc[-2]) else 0.5
-                    k = max(0.3, min(0.6, k))
-
-                    prev_high = float(df["high"].iloc[-2])
-                    prev_low = float(df["low"].iloc[-2])
-                    curr_open = float(df["open"].iloc[-1])
-                    breakout_target = curr_open + ((prev_high - prev_low) * k)
-
-                    # 돌파 + 5일선 위 + 20봉 평균 거래량 1.5배 이상
-                    is_breakout = current_price >= breakout_target
-                    is_above_trend_ma = current_price > trend_ma
-                    is_vol_surge = curr_vol >= (vol_ma20 * 1.5)
-
-                    if is_breakout and is_above_trend_ma and is_vol_surge:
-                        # 윗꼬리 및 이격도 과열 필터 검사
-                        wick_ok, wick_reason = check_upper_wick_and_overextension(df, current_price, ma20=trend_ma)
+                    daily = get_cached_ohlcv(ticker, interval="day", count=max(21, ma_period))
+                    bars = get_cached_ohlcv(ticker, interval="minute15", count=30)
+                    if daily is None or len(daily) < max(21, ma_period) or bars is None or len(bars) < 7:
+                        continue
+                    history = daily.iloc[-21:-1]
+                    ranges = history["high"] - history["low"]
+                    noise = 1 - (history["open"] - history["close"]).abs() / ranges.where(ranges > 0)
+                    ratio = noise.mean() if noise.between(0, 1).all() else 0.5
+                    base_k = float(cfg.get("k_value", 0.3))
+                    if not 0 < base_k <= 1 or not ranges.iloc[-1] > 0:
+                        continue
+                    k = round(max(0.01, min(1, base_k + (ratio - 0.5) * 0.2)), 3)
+                    breakout_target = daily["open"].iloc[-1] + ranges.iloc[-1] * k
+                    trend_ma = daily["close"].iloc[-ma_period:].mean()
+                    closed = bars.iloc[-2]
+                    avg_vol = bars["volume"].iloc[-7:-2].mean()
+                    if (closed["close"] >= breakout_target and closed["close"] > closed["open"]
+                            and current_price >= max(breakout_target, trend_ma, closed["open"])
+                            and avg_vol > 0 and closed["volume"] >= avg_vol * float(cfg.get("volume_multiplier", 1.2))):
+                        wick_ok, wick_reason = check_upper_wick_and_overextension(bars.iloc[:-1], closed["close"], ma20=trend_ma)
+                        if wick_ok:
+                            wick_ok, wick_reason = check_upper_wick_and_overextension(bars, current_price, ma20=trend_ma)
                         if not wick_ok:
                             logger.info("[%s] Entry blocked on %s: %s", norm_id, ticker, wick_reason)
                             continue
 
                         logger.info(
                             f"[{norm_id}] Breakout signal on {ticker}: Price={current_price:,.0f} "
-                            f">= Target={breakout_target:,.0f}, Vol={curr_vol:.1f} >= 1.5xMA"
+                            f">= Target={breakout_target:,.0f}, K={k:.3f}, Vol={closed.volume:.1f}"
                         )
                         # 공통 매수 게이트웨이 검증
                         can_enter, invest_krw, reason = can_enter_position(
@@ -2546,7 +2551,7 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                 if current_price <= 0:
                     continue
 
-                df = get_cached_ohlcv(ticker, interval="minute240", count=max(25, period))
+                df = get_cached_ohlcv(ticker, interval="minute15", count=max(100, period + 24))
                 if df is not None and len(df) >= 20:
                     highest_price = max(float(pos_dict.get("highest_price") or 0.0), current_price)
                     if highest_price > float(pos_dict.get("highest_price") or 0.0):
@@ -2606,33 +2611,26 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                     if any((dict(p).get("ticker") or dict(p).get("market")) == t for p in open_positions):
                         continue
 
-                    df = get_cached_ohlcv(t, interval="minute240", count=max(30, period + 15))
+                    df = get_cached_ohlcv(t, interval="minute15", count=max(100, period + 24))
                     if df is None or len(df) < 22:
                         continue
 
                     # 거래대금 100억 원 체크
-                    trade_volume_krw = float((df["close"] * df["volume"]).iloc[-6:].sum())
+                    trade_volume_krw = float((df["close"] * df["volume"]).iloc[-97:-1].sum())
                     if trade_volume_krw < 10_000_000_000:
                         continue
 
                     middle, upper, lower, bandwidth = compute_bollinger_bands(df, period=period, num_std=float(params.get("bb_std", 2)))
-                    prev_bw = float(bandwidth.iloc[-2])
-                    min_bw_recent = float(bandwidth.iloc[-15:].min())
-
-                    curr_close = float(df["close"].iloc[-1])
-                    curr_open = float(df["open"].iloc[-1])
-                    upper_val = float(upper.iloc[-1])
-                    curr_vol = float(df["volume"].iloc[-1])
-                    vol_ma20 = float(df["volume"].rolling(20).mean().iloc[-1])
-
-                    # 수축(Squeeze) 후 첫 양봉 돌파 & 거래량 증가
-                    is_squeezed = prev_bw <= (min_bw_recent * 1.1) or prev_bw < 0.12  # Node bot_04 기준 1.1배와 통일 (이전 1.35배는 스퀴즈가 아닌데도 통과했다)
-                    is_bullish = curr_close > curr_open
-                    is_breakout = curr_close > upper_val
-                    is_volume_up = curr_vol > (vol_ma20 * 2.0)  # Node ARENA 시드 volume_multiplier=2.0과 통일 (이전 1.3배)
-
-                    if is_squeezed and is_bullish and is_breakout and is_volume_up:
-                        wick_ok, wick_reason = check_upper_wick_and_overextension(df, curr_close, ma20=float(middle.iloc[-1]))
+                    before = bandwidth.iloc[:-2].dropna()
+                    if len(before) < 22:
+                        continue
+                    squeezed = before.iloc[-7:].min() <= before.iloc[-22:].min() * 1.1
+                    closed = df.iloc[-2]
+                    mean_vol = df["volume"].iloc[-22:-2].mean()
+                    if (squeezed and closed["close"] > closed["open"] and df["close"].iloc[-3] <= upper.iloc[-3]
+                            and min(closed["close"], get_safe_current_price(t)) > upper.iloc[-2]
+                            and mean_vol > 0 and closed["volume"] >= mean_vol * float(params.get("volume_multiplier", 2))):
+                        wick_ok, wick_reason = check_upper_wick_and_overextension(df.iloc[:-1], closed["close"], ma20=float(middle.iloc[-2]))
                         if not wick_ok:
                             logger.info("[%s] Breakout filter rejected %s: %s", norm_id, t, wick_reason)
                             continue
@@ -2950,12 +2948,23 @@ STANDARD_14_UNIVERSE = [
 ]
 
 
-def compute_supertrend_df(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> Tuple[bool, bool, float, float]:
-    """SuperTrend 방향(is_up), 최근 3봉 이내 상승 전환 여부(flip_up), 현재 기준선, ATR(14) 반환."""
+def _wilder_atr(df: pd.DataFrame, period: int) -> pd.Series:
+    previous = df["close"].shift(1)
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - previous).abs(),
+                    (df["low"] - previous).abs()], axis=1).max(axis=1)
+    if len(tr) <= period:
+        return pd.Series(float("nan"), index=df.index)
+    tr.iloc[period] = tr.iloc[1:period + 1].mean()
+    tr.iloc[:period] = float("nan")
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
+
+
+def compute_supertrend_df(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> Tuple[bool, Optional[str], float, float]:
+    """SuperTrend 방향(is_up), 최근 상승 전환 시각(KST), 현재 기준선, ATR(14) 반환."""
     if df is None or len(df) < max(period + 2, 16):
-        return False, False, 0.0, 0.0
-    atr_s = compute_atr(df, period=period)
-    atr14_s = compute_atr(df, period=14)
+        return False, None, 0.0, 0.0
+    atr_s = _wilder_atr(df, period=period)
+    atr14_s = _wilder_atr(df, period=14)
     atr14_val = float(atr14_s.iloc[-1]) if not pd.isna(atr14_s.iloc[-1]) else 0.0
     hl2 = (df["high"] + df["low"]) / 2.0
     final_upper = None
@@ -2973,17 +2982,19 @@ def compute_supertrend_df(df: pd.DataFrame, period: int = 10, multiplier: float 
         bl = float(hl2.iloc[i]) - multiplier * float(a)
         prev_c = float(closes[i - 1]) if i > 0 else float(closes[i])
         cur_c = float(closes[i])
+        prev_upper, prev_lower = final_upper, final_lower
         final_upper = bu if (final_upper is None or bu < final_upper or prev_c > final_upper) else final_upper
         final_lower = bl if (final_lower is None or bl > final_lower or prev_c < final_lower) else final_lower
         d = dirs[-1] if dirs else 1
-        if cur_c > final_upper:
+        if prev_upper is not None and cur_c > prev_upper:
             d = 1
-        elif cur_c < final_lower:
+        elif prev_lower is not None and cur_c < prev_lower:
             d = -1
         dirs.append(d)
         lines.append(final_lower if d == 1 else final_upper)
     is_up = bool(dirs[-1] == 1)
-    flip_recent = any(dirs[-1 - b] == 1 and dirs[-2 - b] == -1 for b in range(min(3, len(dirs) - 1)))
+    flip_recent = next((df.index[-1-b].strftime("%Y-%m-%d %H:%M:%S")
+                        for b in range(min(4, len(dirs)-1)) if dirs[-1-b] == 1 and dirs[-2-b] == -1), None)
     return is_up, flip_recent, float(lines[-1]), atr14_val
 
 
@@ -3083,7 +3094,8 @@ def _run_specialized_single_pos_bot(
                         budget = max(MIN_ORDER_KRW, available_krw * order_ratio) if available_krw * order_ratio >= MIN_ORDER_KRW else available_krw
                         can_enter, invest_krw, _ = can_enter_position(bot_id, tk, budget, db_path=db_path)
                         if can_enter:
-                            buy_res = execute_buy_order(bot_id, tk, invest_krw, step_level=1, db_path=db_path, buy_reason=reason)
+                            buy_res = execute_buy_order(bot_id, tk, invest_krw, step_level=1, db_path=db_path,
+                                                        buy_reason=reason, setup=reason if norm_id == "bot_02" else None)
                             if buy_res:
                                 available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))
                                 open_by_ticker[tk] = {"market": tk}
@@ -3108,29 +3120,28 @@ def run_bot_02_supertrend(stop_event, bot_id: str = "bot_02", db_path: Optional[
     def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
         cfg = _strategy_params(bot_id, db_path)
         period = int(cfg.get("atr_period", 14))
-        df60 = get_cached_ohlcv(tk, interval="minute60", count=max(40, period + 1))
-        is_up60, flip60, line60, atr60 = compute_supertrend_df(df60, 10, 3.0)
-        if df60 is not None and len(df60) > period:
-            atr60 = float(compute_atr(df60, period).iloc[-1])
-        vol_ratio60 = 1.0
-        if df60 is not None and len(df60) >= 22:
-            v_ma = float(df60["volume"].iloc[-22:-2].mean())
-            vol_ratio60 = float(df60["volume"].iloc[-1]) / v_ma if v_ma > 0 else 1.0
-        if pos is not None:
-            peak = max(float(pos.get("highest_price") or price), price)
-            if atr60 > 0 and price <= peak - float(cfg.get("atr_multiplier", 2.5)) * atr60:
-                return "SELL", "SUPERTREND_ATR_TRAILING", atr60, vol_ratio60
-            return "HOLD", "", atr60, vol_ratio60
-        if is_up60 and flip60 and price > line60 and vol_ratio60 >= 1.5:
-            return "BUY", "SUPERTREND_1H_FLIP_UP", atr60, vol_ratio60
-        df240 = get_cached_ohlcv(tk, interval="minute240", count=40)
-        is_up240, flip240, line240, _ = compute_supertrend_df(df240, 10, 3.0)
-        if df240 is not None and len(df240) >= 22:
-            v_ma4 = float(df240["volume"].iloc[-22:-2].mean())
-            vr4 = float(df240["volume"].iloc[-1]) / v_ma4 if v_ma4 > 0 else 0.0
-            if is_up240 and flip240 and price > line240 and vr4 >= 1.5:
-                return "BUY", "SUPERTREND_4H_FLIP_UP", atr60, vr4
-        return "HOLD", "", atr60, vol_ratio60
+        for minutes in (60, 240):
+            if pos is not None:
+                use_four = str(pos.get("setup") or "").startswith("ST240@") or "SUPERTREND_4H" in str(pos.get("buy_reason"))
+                if minutes != (240 if use_four else 60):
+                    continue
+            bars = get_cached_ohlcv(tk, interval=f"minute{minutes}", count=max(80 if minutes == 60 else 65, period + 1))
+            if bars is None or len(bars) < max(30, period + 1):
+                continue
+            up, flip, line, _ = compute_supertrend_df(bars, 10, 3.0)
+            atr = float(_wilder_atr(bars, period).iloc[-1])
+            avg_vol = bars["volume"].iloc[-22:-2].mean()
+            ratio = bars["volume"].iloc[-2:].max() / avg_vol if avg_vol > 0 else 0
+            if pos is not None:
+                peak = max(float(pos.get("highest_price") or price), price)
+                if atr > 0 and price <= peak - float(cfg.get("atr_multiplier", 2.5)) * atr:
+                    return "SELL", "SUPERTREND_ATR_TRAILING", atr, ratio
+                return "HOLD", "", atr, ratio
+            if minutes == 240 and flip == bars.index[-4].strftime("%Y-%m-%d %H:%M:%S"):
+                continue
+            if up and flip and price > line and ratio >= float(cfg.get("volume_multiplier", 1.5)):
+                return "BUY", f"ST{minutes}@{flip}", atr, ratio
+        return "HOLD", "", 0.0, 1.0
 
     _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=3, order_ratio=0.30, db_path=db_path)
 
@@ -3240,22 +3251,18 @@ def run_bot_07_macd_rsi(stop_event, bot_id: str = "bot_07", db_path: Optional[st
         sig_s = macd.ewm(span=signal, adjust=False).mean()
         atr_val = float(compute_atr(df15, 14).iloc[-1])
         vm = float(df15["volume"].iloc[-22:-2].mean())
-        rvol = max(float(df15["volume"].iloc[-1]), float(df15["volume"].iloc[-2])) / vm if vm > 0 else 1.0
+        rvol = float(df15["volume"].iloc[-2]) / vm if vm > 0 else 0
+        hist = macd - sig_s
         if pos is not None:
-            if (float(macd.iloc[-2]) >= float(sig_s.iloc[-2]) and float(macd.iloc[-1]) < float(sig_s.iloc[-1])) or float(ema20_15.iloc[-1]) < float(ema60_15.iloc[-1]):
+            if (hist.iloc[-3] >= 0 > hist.iloc[-2]) or ema20_15.iloc[-2] < ema60_15.iloc[-2]:
                 return "SELL", "MACD_DEAD_CROSS_OR_EMA_BREAK", atr_val, rvol
             return "HOLD", "", atr_val, rvol
-        ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-        ema60_60 = float(df60["close"].ewm(span=60, adjust=False).mean().iloc[-1])
-        aligned = float(ema20_15.iloc[-1]) > float(ema60_15.iloc[-1]) and ema20_60 > ema60_60 and price >= ema20_60
-        hist_now = float(macd.iloc[-1] - sig_s.iloc[-1])
-        hist_prev = float(macd.iloc[-2] - sig_s.iloc[-2])
-        crossed = hist_now > 0 and hist_now > hist_prev and (
-            (float(macd.iloc[-2]) <= float(sig_s.iloc[-2]) and float(macd.iloc[-1]) > float(sig_s.iloc[-1]))
-            or (float(macd.iloc[-3]) <= float(sig_s.iloc[-3]) and float(macd.iloc[-2]) > float(sig_s.iloc[-2]))
-        )
-        rsi_val = float(compute_rsi(df15, 14).iloc[-1])
-        if aligned and crossed and rvol >= 1.05 and 45.0 <= rsi_val <= 65.0:
+        ema20_60 = df60["close"].ewm(span=20, adjust=False).mean().iloc[-2]
+        ema60_60 = df60["close"].ewm(span=60, adjust=False).mean().iloc[-2]
+        aligned = ema20_15.iloc[-2] > ema60_15.iloc[-2] and price >= ema20_60 > ema60_60
+        crossed = hist.iloc[-3] <= 0 < hist.iloc[-2] and hist.iloc[-1] > 0
+        rsi_val = compute_rsi(df15, 14).iloc[-2]
+        if aligned and crossed and rvol >= 1.05 and float(cfg.get("rsi_min",45)) <= rsi_val <= float(cfg.get("rsi_max",65)):
             return "BUY", f"MACD_GOLDEN_CROSS_RSI_{rsi_val:.1f}", atr_val, rvol
         return "HOLD", "", atr_val, rvol
 
@@ -3285,12 +3292,16 @@ def run_bot_08_ma20_pullback(stop_event, bot_id: str = "bot_08", db_path: Option
         h4_ma5 = float(df4["close"].rolling(5).mean().iloc[-1])
         h4_ma20 = float(df4["close"].rolling(20).mean().iloc[-1])
         h4_ma60 = float(df4["close"].rolling(60).mean().iloc[-1])
-        trend_ok = (d_ma20 > d_ma60 or (h4_ma5 > h4_ma20 > h4_ma60)) and h4_ma20 >= h4_ma60 * 0.985
-        gap_d = ((price - d_ma20) / d_ma20 * 100.0) if d_ma20 > 0 else None
-        gap_4 = ((price - h4_ma20) / h4_ma20 * 100.0) if h4_ma20 > 0 else None
-        near_sup = (gap_d is not None and -1.5 <= gap_d <= 2.5) or (gap_4 is not None and -1.5 <= gap_4 <= 2.5)
-        upside_ok = target_high > 0 and price < target_high and ((target_high - price) / price * 100.0) >= 1.2  # 목표고가 없음 시 통과 금지 (이전 target_high<=0이면 통과)
-        if trend_ok and near_sup and rvol4 < 1.25 and upside_ok:
+        cfg = _strategy_params(bot_id, db_path)
+        band = float(cfg.get("pullback_band_pct", 1.5))
+        def rebound(frame, support):
+            c = frame.iloc[-2]
+            return (support > 0 and c["close"] > c["open"] and c["close"] >= support
+                    and abs(c["low"] / support - 1) * 100 <= band and support <= price <= support * (1 + band / 100))
+        day_ok = d_ma20 > d_ma60 and rebound(dfd, d_ma20)
+        four_ok = h4_ma5 > h4_ma20 > h4_ma60 and rebound(df4, h4_ma20)
+        upside_ok = target_high >= price * (1 + float(cfg.get("min_tp_pct", 1.2)) / 100)
+        if (day_ok or four_ok) and h4_ma20 >= h4_ma60 * 0.985 and rvol4 < 1.25 and upside_ok:
             return "BUY", "MA20_UPTREND_PULLBACK", atr_val, rvol4
         return "HOLD", "", atr_val, rvol4
 
