@@ -1,3 +1,4 @@
+import { readPolicy, paperWeight } from "./operations_monitor.mjs";
 // 주문 선점과 로테이션에서 같은 기준을 사용한다. 원화 손익은 수수료 포함 원장 기준.
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -85,6 +86,10 @@ export const admission = {
   async check(db,bot,market,amount,setup,evaluation) {
     const b=evaluation.by_bot_id[bot.bot_id];
     if (!b || !b.live_eligible) return b?.hold_reasons.join(", ") || "성과 확인 불가";
+    const ai=await readPolicy(db);
+    if (!ai.valid) return "AI 판단 만료 또는 미수신 · 재분석 대기";
+    const policy=paperWeight(ai,bot.bot_id,market);
+    if (!(policy.weight>0)) return "AI 매수 보류 · "+policy.reason;
     if (bot.bot_id==="bot_02" && await usedTransition(db,"live",market,setup))
       return "SuperTrend 전환 정보 누락 또는 동일 신호 체결 완료";
     if (bot.bot_id==="bot_10") {

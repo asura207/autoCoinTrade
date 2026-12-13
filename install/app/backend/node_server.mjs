@@ -33,6 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
 import { usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
@@ -194,7 +195,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.43";
+let APP_VERSION = "0.0.44";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -4329,7 +4330,8 @@ const server = http.createServer(async (req, res) => {
       const evaluation = await evaluateWeeklyStrategyChampions(db);
       const bots = evaluation.bots.map(({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
         ({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live}));
-      return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db)});
+      return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db),
+        operations:await operationsReport(db)});
     }
     if (pathname === "/api/guardrail/status" && req.method === "GET") {
       const status = await getLiveGuardrailStatusPayload();
@@ -4401,7 +4403,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/ai/analyze" && req.method === "POST") {
       const result = await generateAiMarketAnalysis({ triggerType: "MANUAL" });
-      const statusCode = result.success ? 200 : result.error === "DAILY_QUOTA_EXCEEDED" ? 429 : 400;
+      const statusCode = result.success ? 200 : ["DAILY_QUOTA_EXCEEDED","MODEL_COOLDOWN"].includes(result.error) ? 429 : 400;
       return sendJson(res, statusCode, result);
     }
 
@@ -4416,7 +4418,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/ai/news-analyze" && req.method === "POST") {
       const result = await generateAiNewsAnalysis({ triggerType: "MANUAL" });
-      const statusCode = result.success ? 200 : result.error === "DAILY_QUOTA_EXCEEDED" ? 429 : 400;
+      const statusCode = result.success ? 200 : ["DAILY_QUOTA_EXCEEDED","MODEL_COOLDOWN"].includes(result.error) ? 429 : 400;
       return sendJson(res, statusCode, result);
     }
 
@@ -5563,6 +5565,7 @@ const server = http.createServer(async (req, res) => {
         exported_at: nowKSTString(),
         system_settings: safeSystemSettings,
         bots: await db.prepare("SELECT * FROM bots").all(),
+        paper_ai_weights: await db.prepare("SELECT * FROM paper_ai_weights").all(),
         strategy_entries: await db.prepare("SELECT * FROM strategy_entries WHERE order_uuid IS NOT NULL").all(),
         exit_observations: await db.prepare("SELECT * FROM exit_observations").all(),
         trades: await db.prepare("SELECT * FROM trades").all(),
@@ -5669,6 +5672,7 @@ const server = http.createServer(async (req, res) => {
         );
       }
       for (const [table, fields] of [
+        ["paper_ai_weights","order_uuid weight reason decision_at"],
         ["strategy_entries", "entry_key mode order_uuid bot_id market setup version config_snapshot cycle_id leg low_price high_price"],
         ["exit_observations", "mode trade_id sell_uuid minutes sampled_at price"]
       ]) {
@@ -8969,6 +8973,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
     const sellOpts = options?.skipUpbitApi ? { skipUpbitApi: true } : {};
 
     for (const bot of cycleBots) {
+      const liveScan = startLiveScan(db,bot.bot_id,allMarkets.length);
       const now = nowKSTString();
       const stopLossPct = -Math.abs(Number(bot.stop_loss_pct || 2.5));
       const takeProfitPct = Math.abs(Number(bot.take_profit_pct || 4.5));
@@ -9220,6 +9225,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
         regimeInfo.finalAction === "EMERGENCY_CLOSE_ALL" ||
         regimeInfo.multiplier <= 0
       ) {
+        liveScan.aiBlocked=allMarkets.length;
         const msg =
           remainingOpenCount > 0
             ? `🟡 AI 장세 필터(${regimeInfo.finalAction})로 신규 진입 보류(보유 포지션 ${remainingOpenCount}건 정상 감시)`
@@ -9235,6 +9241,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
       const botOverrides = regimeInfo.botOverrides || {};
       const isBotBlocked = botOverrides[bot.bot_id] === "BLOCK";
       if (isBotBlocked) {
+        liveScan.aiBlocked=allMarkets.length;
         const blockMsg =
           remainingOpenCount > 0
             ? `AI 장세 필터에 의해 신규 진입 보류(보유 포지션 ${remainingOpenCount}건 정상 감시)`
@@ -9258,6 +9265,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
       );
 
       // 2) 신규 매수 시그널 탐색 (블랙리스트 코인 제외, 역추세 봇은 대장주·반등강도 순 우선 탐색)
+      liveScan.aiBlocked=allMarkets.filter(m=>blacklistSet.has(m)).length;
       let candidates = allMarkets.filter((m) => {
         if (blacklistSet.has(String(m).toUpperCase())) return false;
         const tk = tickerMap.get(m);
@@ -9292,7 +9300,9 @@ export async function runLiveTradingBotsCycle(options = {}) {
           btcContext,
         });
 
+        liveScan.evaluated++;
         if (sig.signal === "BUY") {
+          liveScan.signals++;
           const isDipEntry = isDipReversionPositionOrSignal(bot.bot_id, sig);
           // 동시 역추세(Setup B / bot_05) 신규 종목 1개 집중 제한 (이미 보유 중인 종목의 2차 분할 매수는 허용)
           if (held.length === 0 && isDipEntry && openDipMarkets.size >= 1 && !openDipMarkets.has(mkt)) {
@@ -9347,6 +9357,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
             currentPrice: md.price,
           });
           if (orderKrw >= 5000) {
+            liveScan.orders++;
             const ok = await executeBotBuyOrder(refreshedBot, mkt, orderKrw, md.price, sig.reason, {
               ...sellOpts,
               setup: sig.setup || null,
@@ -9357,6 +9368,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
               atrSizingMult: atrInfo.atr_sizing_mult,
             });
             if (ok) {
+              liveScan.filled++;
               actionMsg = `${mkt} ${sig.reason} 매수 체결 (${orderKrw.toLocaleString("ko-KR")}원)`;
               break;
             }
@@ -9585,8 +9597,8 @@ function recordAiSlotFailure(track, slotKey, resultOrErr) {
   const errCode = String(resultOrErr?.error || "").toUpperCase();
   const errMsg = String(resultOrErr?.message || resultOrErr || "");
   const isQuotaOr429 =
-    errCode === "DAILY_QUOTA_EXCEEDED" ||
-    /429|quota|rate limit|cooldown/i.test(errMsg);
+    errCode === "DAILY_QUOTA_EXCEEDED" || errCode === "MODEL_COOLDOWN" ||
+    /429|quota|rate limit/i.test(errMsg);
   const skipSlot = isQuotaOr429 || failCount > AI_SLOT_MAX_RETRIES_PER_SLOT;
   const cooldownMs = isQuotaOr429 ? AI_SLOT_QUOTA_COOLDOWN_MS : AI_SLOT_RETRY_BACKOFF_MS * failCount;
   aiSlotFailureState[track] = {

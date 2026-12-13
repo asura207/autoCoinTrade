@@ -211,6 +211,13 @@ async function runHttpE2eSuite() {
     const authedCookie = (customLogin.headers.get("set-cookie") || "").split(";")[0];
 
     // 4. GET /api/bots?mode=paper returns paper_virtual_krw & paper_initial_capital (not live 0)
+    const reportUrl = baseUrl + "/api/strategy/report";
+    assert.equal((await fetch(reportUrl)).status,401);
+    const reportResp = await fetch(reportUrl, {headers:{Cookie:authedCookie}});
+    assert.equal(reportResp.status,200);
+    const {operations} = await reportResp.json();
+    assert.equal(operations.bots.length,10);
+    assert.ok(Array.isArray(operations.requests) && Array.isArray(operations.comparison));
     const paperBotsResp = await fetch(`${baseUrl}/api/bots?mode=paper`, {
       headers: { Cookie: authedCookie },
     });

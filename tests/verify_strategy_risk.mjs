@@ -43,6 +43,10 @@ try {
   assert.ok(ev.by_bot_id.bot_10.setups.A.reasons.length);
   assert.equal(ev.by_bot_id.bot_10.setups.B.reasons.length,0);
   const b=await select("bot_01");
+  assert.match(await admission.check(db,b,"KRW-XRP",10000,null,ev),/AI 판단/);
+  await db.prepare("INSERT OR REPLACE INTO system_settings (key,value,updated_at) VALUES ('dual_ai_flash_state_json',?,?)")
+    .run(JSON.stringify({bot_overrides:{}}),kst(now-60000));
+  await db.prepare("UPDATE market_regime_filter SET updated_at=? WHERE id=1").run(kst(now));
   assert.match(await admission.check(db,b,"KRW-XRP",40001,null,ev),/40%/);
   assert.equal(await buy(),true);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM strategy_entries WHERE order_uuid IS NOT NULL").get()).n,1);

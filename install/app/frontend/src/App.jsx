@@ -2338,7 +2338,9 @@ export default function App() {
           if (errData.quota) {
             setGeminiQuota(errData.quota);
           }
-          if (errData.error === "DAILY_QUOTA_EXCEEDED" || resp.status === 429) {
+          if (errData.error === "MODEL_COOLDOWN") {
+            isQuotaExceeded = false;
+          } else if (errData.error === "DAILY_QUOTA_EXCEEDED" || resp.status === 429) {
             isQuotaExceeded = true;
           } else if (errData.error === "NO_API_KEY") {
             setShowAiKeyConfig(true);
@@ -3206,7 +3208,9 @@ export default function App() {
           if (errData.quota) {
             setGeminiQuota(errData.quota);
           }
-          if (errData.error === "DAILY_QUOTA_EXCEEDED" || resp.status === 429) {
+          if (errData.error === "MODEL_COOLDOWN") {
+            isQuotaExceeded = false;
+          } else if (errData.error === "DAILY_QUOTA_EXCEEDED" || resp.status === 429) {
             isQuotaExceeded = true;
           } else if (errData.error === "NO_API_KEY") {
             setShowAiKeyConfig(true);

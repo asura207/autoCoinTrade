@@ -1,3 +1,4 @@
+import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operations_monitor.mjs";
 /**
  * [Antigravity-Doc] backend/common/algo_lab_service.mjs
  *
@@ -2448,6 +2449,7 @@ async function addColumnSafe(db, table, name, ddl) {
 /** [Antigravity-Doc] `bots`·`paper_trades`·`paper_bot_positions`·`bot_positions` 테이블의 Arena 확장 컬럼 안전 마이그레이션 */
 export async function ensureArenaSchema(db) {
   await ensureStrategyTables(db);
+  await ensureMonitor(db);
   const cols = await columnNames(db, "bots");
   const hadSelectionColumn = cols.includes("is_selected_for_live");
   await addColumnSafe(db, "bots", "is_selected_for_live", "INTEGER NOT NULL DEFAULT 0");
@@ -2869,6 +2871,8 @@ export async function runPaperBot(db, bot, ctx) {
     }
   }
 
+  const scan = ctx.scan || {};
+  Object.assign(scan,{universe:universe.length,evaluated:0,technical:0,signals:0,aiBlocked:0,orders:0,filled:0});
   let candidates = universe.filter((m) => {
     const tk = tickerMap.get(m);
     return tk && Number(tk.acc_trade_price_24h || 0) >= minVol && mdMap.get(m);
@@ -2882,6 +2886,7 @@ export async function runPaperBot(db, bot, ctx) {
     );
   }
 
+  scan.candidates = candidates.length;
   const canScaleIn = bot.bot_id === "bot_06" || bot.bot_id === "bot_10";
   const dipStopCdAt = cooldownMap.get(`${bot.bot_id}|__DIP_STOP__`) || 0;
   for (const market of candidates) {
@@ -2896,6 +2901,7 @@ export async function runPaperBot(db, bot, ctx) {
     if (grid && recent.some(t=>t.market===market && t.profit_krw<0)) continue;
 
     const md = mdMap.get(market);
+    scan.evaluated++;
     const sig = evaluateStrategy(bot.bot_id, md, md.indicators, held, {
       cycleCount:grid?.count,
       params,
@@ -2905,7 +2911,14 @@ export async function runPaperBot(db, bot, ctx) {
       btcContext,
     });
     if (!firstNote && sig.signal === "HOLD") firstNote = `${market.replace("KRW-", "")}: ${sig.reason}`;
-    if (sig.signal !== "BUY") continue;
+    if (sig.signal !== "BUY") {
+      scan.technical++;
+      continue;
+    }
+    scan.signals++;
+    const impact = paperWeight(ctx.policy,bot.bot_id,market);
+    if (impact.weight===0) scan.aiBlocked++;
+    scan.latest = market+" · "+impact.reason;
 
     // 동시 역추세(Setup B / bot_05) 신규 종목 1개 집중 제한 및 손절 직후 15분 연쇄 진입 방지 (보유 종목의 2차 분할 매수는 허용)
     if (held.length === 0 && isDipReversionPositionOrSignal(bot.bot_id, sig)) {
@@ -2953,8 +2966,16 @@ export async function runPaperBot(db, bot, ctx) {
       firstNote ||= market + " 동일 SuperTrend 전환 이미 체결";
       continue;
     }
+    scan.orders++;
     const filled = await paperBuy(db, bot, market, md.price, budget, sig.reason, { grid, orderbook: candidateOb, setup: sig.setup || null });
     if (filled) {
+      scan.filled++;
+      if (impact.weight!==null) {
+        try {
+          await db.prepare("INSERT INTO paper_ai_weights (order_uuid,weight,reason,decision_at) VALUES (?,?,?,?)")
+            .run(filled.uuid,impact.weight,impact.reason,String(ctx.policy.row.updated_at));
+        } catch { console.warn("[AI] 가상 매수 판단 기록 실패"); }
+      }
       lastAction = `[가상매수] ${market} ${sig.reason} (${ko(filled.buyAmount)}원)`;
       break;
     }
@@ -3609,9 +3630,14 @@ export async function runArenaCycle(db, deps) {
 
   const bots = await db.prepare("SELECT * FROM bots WHERE paper_is_running = 1 ORDER BY bot_id ASC").all();
   const statusMap = {};
+  const scans = {};
+  const snapshot = await readPolicy(db).catch(()=>null);
   for (const bot of bots) {
     try {
+      const policy = snapshot?.expires>Date.now() ? snapshot : null;
+      const scan = scans[bot.bot_id] = {};
       statusMap[bot.bot_id] = await runPaperBot(db, bot, {
+        policy, scan,
         mdMap,
         universe,
         rankMap,
@@ -3620,9 +3646,15 @@ export async function runArenaCycle(db, deps) {
         getOrderbook: deps?.getOrderbook,
       });
     } catch (err) {
+      scans[bot.bot_id] = {status:"평가 오류"};
       statusMap[bot.bot_id] = `사이클 오류: ${err.message}`;
     }
   }
+  for (const [id,scan] of Object.entries(scans)) {
+    scan.status ||= (scan.evaluated || scan.filled || statusMap[id]?.startsWith("[가상매도]")) ? statusMap[id]
+      : scan.candidates ? "보유 한도·보유 종목·쿨다운 확인" : "거래대금 또는 시세 조건 미충족";
+  }
+  publishScan(db,scans);
   await persistArenaStats(db, statusMap);
   lastCycleAt = nowKSTString();
   lastCycleSummary = `${bots.length}개 봇 평가 완료 (${universe.length}개 종목)`;
@@ -3636,7 +3668,8 @@ export function getArenaStatus() {
 
 /** [Antigravity-Doc] 가상거래 원장(`paper_trades`, `paper_bot_positions`) 및 봇별 가상 시드(100만 원) 초기화 — 실전 원장은 미접촉 */
 export async function resetArena(db) {
-  await db.exec("DELETE FROM paper_trades; DELETE FROM paper_bot_positions;");
+  publishScan(db,{});
+  await db.exec("DELETE FROM paper_trades; DELETE FROM paper_bot_positions; DELETE FROM paper_ai_weights;");
   await db.prepare(`
     UPDATE bots
     SET paper_initial_capital = ${DEFAULT_PAPER_CAPITAL},

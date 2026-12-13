@@ -1,3 +1,4 @@
+import { laneTTL, recordRequest, recordVerdict, retryDeadline } from "./operations_monitor.mjs";
 /**
  * [Antigravity-Doc] backend/common/dual_ai_service.mjs
  * 듀얼 AI(로컬 Ollama qwen3-news / Gemini Flash·Pro) 시황·뉴스 분석,
@@ -139,21 +140,6 @@ export function createDualAiService(deps) {
   }
 
   /**
-   * [Antigravity-Doc] Gemini 429 전 모델 소진 시 당일 수동 사용량을 상한까지 채워 불필요한 재호출을 차단한다.
-   * @returns {Promise<object>}
-   */
-  async function markGeminiManualQuotaExhausted() {
-    const db = getDb();
-    await getGeminiQuotaStatus();
-    const now = nowKSTString();
-    await db.prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('gemini_manual_used', ?, ?)").run(
-      String(GEMINI_DAILY_MANUAL_LIMIT),
-      now
-    );
-    return await getGeminiQuotaStatus();
-  }
-
-  /**
    * [Antigravity-Doc] 최신 AI 시황 브리핑(`ai_market_briefings`), 장세 필터(`market_regime_filter`), 쿼터, Ollama 상태를 통합 조회한다.
    * @returns {Promise<object>}
    */
@@ -230,6 +216,7 @@ export function createDualAiService(deps) {
     regimeReason = "",
     analysisText = "",
     decision = null,
+    routed = false,
     isFallback = false,
   }) {
     const db = getDb();
@@ -252,8 +239,8 @@ export function createDualAiService(deps) {
         label: isFallback ? "Mechanical Fallback" : "Technical Baseline",
       });
 
-      const DUAL_AI_FLASH_TTL_MS = 90 * 60 * 1000;
-      const DUAL_AI_PRO_TTL_MS = 180 * 60 * 1000;
+      const DUAL_AI_FLASH_TTL_MS = laneTTL.flash;
+      const DUAL_AI_PRO_TTL_MS = laneTTL.pro;
       const loadSideState = async (settingKey, maxAgeMs) => {
         try {
           const row = await db
@@ -261,9 +248,9 @@ export function createDualAiService(deps) {
             .get(settingKey);
           const raw = row?.value || "";
           if (raw) {
-            if (maxAgeMs > 0 && row?.updated_at) {
+            if (maxAgeMs > 0) {
               const updMs = parseKstDateTimeMsLocal(row.updated_at);
-              if (Number.isFinite(updMs) && Date.now() - updMs > maxAgeMs) {
+              if (!Number.isFinite(updMs) || updMs > Date.now() || Date.now() - updMs >= maxAgeMs) {
                 console.warn(
                   `[DualAI] Expired side state ignored (${settingKey}, updated_at=${row.updated_at}, ttlMin=${Math.round(maxAgeMs / 60000)})`
                 );
@@ -294,6 +281,7 @@ export function createDualAiService(deps) {
         }
       }
 
+      const usedBaseline = !incomingDecision;
       if (!incomingDecision) {
         const disparity = btcDaily20Ma > 0 ? ((btcPrice - btcDaily20Ma) / btcDaily20Ma) * 100 : 0;
         const derivedMult = fallbackBase.position_size_multiplier;
@@ -425,6 +413,8 @@ export function createDualAiService(deps) {
       );
 
       invalidateRegimeCache();
+      await recordVerdict(db,isPro ? "pro" : "flash",resolvedProvider,resolvedModel,
+        isFallback || routed || usedBaseline,incomingDecision,synthesized).catch(monitorError);
       const modelMeta = {
         flash_provider: flashState?.provider || (await getSetting("dual_ai_flash_provider", "")),
         flash_model: flashState?.model || (await getSetting("dual_ai_flash_model", "")),
@@ -697,6 +687,49 @@ export function createDualAiService(deps) {
   const GEMINI_429_COOLDOWN_MS = 30 * 60 * 1000;
   const GEMINI_503_COOLDOWN_MS = 10 * 60 * 1000;
   const geminiModelQuotaCooldownMap = new Map();
+  const cooldownStatus = new Map();
+  function monitorError() { console.warn("[AI] 진단 기록 저장 실패"); }
+
+  async function restoreCooldowns() {
+    try {
+      const rows=await getDb().prepare("SELECT model,status,retry_ms FROM ai_requests WHERE provider='gemini' AND retry_ms>?").all(Date.now());
+      for (const r of rows) {
+        if (Number(r.retry_ms) > (geminiModelQuotaCooldownMap.get(r.model)||0)) {
+          cooldownStatus.set(r.model,Number(r.status));
+          geminiModelQuotaCooldownMap.set(r.model,Number(r.retry_ms));
+        }
+      }
+    } catch { monitorError(); }
+  }
+
+  async function geminiFetch(model,url,init) {
+    const start=Date.now();
+    let status=0, retry=0;
+    try {
+      const resp=await fetch(url,init);
+      status=resp.status;
+      if (status===429 || status===503) {
+        retry=retryDeadline(resp,status===429 ? GEMINI_429_COOLDOWN_MS : GEMINI_503_COOLDOWN_MS);
+      }
+      return resp;
+    } catch (err) {
+      retry=Date.now()+GEMINI_503_COOLDOWN_MS;
+      throw err;
+    } finally {
+      if (retry) {
+        geminiModelQuotaCooldownMap.set(model,retry);
+        cooldownStatus.set(model,status);
+      }
+      try { await recordRequest(getDb(),"gemini",model,start,status,retry); } catch { monitorError(); }
+    }
+  }
+
+  function quotaSummary(models,excluded) {
+    const remaining=models.filter(m=>!excluded.has(m));
+    const count=remaining.filter(m=>cooldownStatus.get(m)===429 && geminiModelQuotaCooldownMap.get(m)>Date.now()).length;
+    const retryAt=remaining.length ? Math.min(...remaining.map(m=>geminiModelQuotaCooldownMap.get(m)||0)) : 0;
+    return {quota429Count:count, allQuota429:count>0 && count===remaining.length,retryAt};
+  }
 
   /**
    * [Antigravity-Doc] 현재 429/503 쿨다운 중인 Gemini 모델을 후보 목록에서 제외한다.
@@ -897,62 +930,71 @@ export function createDualAiService(deps) {
   {"sentiment_score":-1.0~1.0,"market_regime":"BULL|SIDEWAYS|BEAR|HIGH_VOLATILITY_SHOCK","risk_alert":false,"recommended_action":"NORMAL|REDUCE_SIZE|HALT_NEW_BUYS|EMERGENCY_CLOSE_ALL","position_size_multiplier":1.0,"bot_overrides":{"bot_01":"ALLOW|BLOCK","bot_02":"ALLOW|BLOCK","bot_03":"ALLOW|BLOCK","bot_04":"ALLOW|BLOCK","bot_05":"ALLOW|BLOCK","bot_06":"ALLOW|BLOCK","bot_07":"ALLOW|BLOCK","bot_08":"ALLOW|BLOCK","bot_09":"ALLOW|BLOCK","bot_10":"ALLOW|BLOCK"},"blacklist_tickers":[],"reason":"한국어 1~2문장(70자이내) 요약"}`;
 
     const startedAt = Date.now();
-    const res = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({
+    let status=0;
+    try {
+      const res = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          model: modelName,
+          stream: false,
+          think: false, // 필수: Qwen3 내부 추론 비활성화 (인텔 맥북 CPU 응답 속도 단축)
+          format: "json", // 필수: 엄격한 JSON 출력 강제
+          keep_alive: "35m", // 30분 슬롯 간 모델 메모리 상주 유지 (콜드로드 타임아웃 방지)
+          messages: [
+            { role: "system", content: "업비트 암호화폐 30분 단기 시황·뉴스 JSON 분석기. 지정 JSON 스키마만 간결히 출력." },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+      });
+
+      status=res.status;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new Error(`Ollama HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      }
+
+      const data = await res.json();
+      const rawContent = String(data?.message?.content || data?.response || "").trim();
+      if (!rawContent) {
+        throw new Error("Ollama returned empty message content");
+      }
+      let cleanedJsonStr = rawContent.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/i, "").trim();
+      const firstBrace = cleanedJsonStr.indexOf("{");
+      const lastBrace = cleanedJsonStr.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        cleanedJsonStr = cleanedJsonStr.slice(firstBrace, lastBrace + 1);
+      }
+      const parsed = JSON.parse(cleanedJsonStr);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Ollama response JSON is not an object");
+      }
+      const hasCoreField =
+        "sentiment_score" in parsed ||
+        "market_regime" in parsed ||
+        "recommended_action" in parsed ||
+        "bot_overrides" in parsed;
+      if (!hasCoreField) {
+        throw new Error("Ollama response JSON missing required decision fields");
+      }
+
+      // 스키마 정규화 및 risk_alert/REDUCE_SIZE 모순 방어 검증 (Gemini 파서와 동일 규칙 적용)
+      const normalized = normalizeLlmRegimeDecision(parsed, "로컬 Ollama(qwen3-news) 30분 암호화폐 뉴스·시황 분석 완료");
+
+      return {
+        provider: "ollama",
         model: modelName,
-        stream: false,
-        think: false, // 필수: Qwen3 내부 추론 비활성화 (인텔 맥북 CPU 응답 속도 단축)
-        format: "json", // 필수: 엄격한 JSON 출력 강제
-        keep_alive: "35m", // 30분 슬롯 간 모델 메모리 상주 유지 (콜드로드 타임아웃 방지)
-        messages: [
-          { role: "system", content: "업비트 암호화폐 30분 단기 시황·뉴스 JSON 분석기. 지정 JSON 스키마만 간결히 출력." },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Ollama HTTP ${res.status}: ${errText.slice(0, 200)}`);
+        model_tier: "OLLAMA_QWEN3_30M",
+        latencyMs: Date.now() - startedAt,
+        ...normalized,
+      };
+    } catch (err) {
+      if (status>=200 && status<300) status=-1;
+      throw err;
+    } finally {
+      try { await recordRequest(getDb(),"ollama",modelName,startedAt,status); } catch { monitorError(); }
     }
-
-    const data = await res.json();
-    const rawContent = String(data?.message?.content || data?.response || "").trim();
-    if (!rawContent) {
-      throw new Error("Ollama returned empty message content");
-    }
-    let cleanedJsonStr = rawContent.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/i, "").trim();
-    const firstBrace = cleanedJsonStr.indexOf("{");
-    const lastBrace = cleanedJsonStr.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      cleanedJsonStr = cleanedJsonStr.slice(firstBrace, lastBrace + 1);
-    }
-    const parsed = JSON.parse(cleanedJsonStr);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Ollama response JSON is not an object");
-    }
-    const hasCoreField =
-      "sentiment_score" in parsed ||
-      "market_regime" in parsed ||
-      "recommended_action" in parsed ||
-      "bot_overrides" in parsed;
-    if (!hasCoreField) {
-      throw new Error("Ollama response JSON missing required decision fields");
-    }
-
-    // 스키마 정규화 및 risk_alert/REDUCE_SIZE 모순 방어 검증 (Gemini 파서와 동일 규칙 적용)
-    const normalized = normalizeLlmRegimeDecision(parsed, "로컬 Ollama(qwen3-news) 30분 암호화폐 뉴스·시황 분석 완료");
-
-    return {
-      provider: "ollama",
-      model: modelName,
-      model_tier: "OLLAMA_QWEN3_30M",
-      latencyMs: Date.now() - startedAt,
-      ...normalized,
-    };
   }
 
   /**
@@ -1115,18 +1157,17 @@ export function createDualAiService(deps) {
     backoffDelaysMs = [1000, 2000, 4000],
     logTag = "Gemini API",
   }) {
+    await restoreCooldowns();
     const initialActiveModels = filterGeminiModelsByCooldown(candidateModels);
     const allInCooldown = candidateModels.length > 0 && initialActiveModels.length === 0;
     let chosenModel = initialActiveModels[0] || candidateModels[0];
     let analysisText = "";
-    let lastErrorMsg = allInCooldown ? "All candidate models are in 429 quota cooldown" : "";
-    let quota429Count = 0;
-    let lastAttemptModelCount = candidateModels.length;
+    let lastErrorMsg = allInCooldown ? "All candidate models are in cooldown" : "";
     const unavailable404Models = new Set();
     const attemptQuota429Models = new Set();
 
     if (allInCooldown) {
-      console.warn(`[${logTag}] All ${candidateModels.length} candidate models are in 429 cooldown; skipping API calls for immediate fallback.`);
+      console.warn(`[${logTag}] All ${candidateModels.length} candidate models are in cooldown; skipping API calls for immediate fallback.`);
     }
 
     for (let attempt = 0; attempt < backoffDelaysMs.length + 1 && !analysisText; attempt += 1) {
@@ -1135,8 +1176,6 @@ export function createDualAiService(deps) {
         (m) => !unavailable404Models.has(m) && !attemptQuota429Models.has(m)
       );
       if (cooledModels.length === 0) break;
-      lastAttemptModelCount = cooledModels.length;
-      quota429Count = 0;
       for (const model of cooledModels) {
         if (unavailable404Models.has(model) || attemptQuota429Models.has(model)) continue;
         let timeoutTimer = null;
@@ -1153,7 +1192,7 @@ export function createDualAiService(deps) {
               maxOutputTokens: 8192,
               ...(includeThinkingCfg ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
             };
-            const resp = await fetch(url, {
+            const resp = await geminiFetch(model,url, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: controller.signal,
@@ -1197,11 +1236,7 @@ export function createDualAiService(deps) {
           } else {
             const errText = await response.text();
             if (response.status === 429) {
-              quota429Count += 1;
               attemptQuota429Models.add(model);
-              geminiModelQuotaCooldownMap.set(model, Date.now() + GEMINI_429_COOLDOWN_MS);
-            } else if (response.status === 503) {
-              geminiModelQuotaCooldownMap.set(model, Date.now() + GEMINI_503_COOLDOWN_MS);
             }
             if (response.status === 404 || response.status === 400) unavailable404Models.add(model);
             console.warn(`[${logTag}] Model ${model} failed (HTTP ${response.status}, attempt ${attempt + 1}):`, errText.slice(0, 200));
@@ -1237,11 +1272,7 @@ export function createDualAiService(deps) {
       chosenModel,
       analysisText,
       lastErrorMsg,
-      quota429Count: allInCooldown ? candidateModels.length : attemptQuota429Models.size || quota429Count,
-      allQuota429:
-        allInCooldown ||
-        (attemptQuota429Models.size > 0 &&
-          attemptQuota429Models.size >= Math.max(1, lastAttemptModelCount - unavailable404Models.size)),
+      ...quotaSummary(candidateModels,unavailable404Models),
     };
   }
 
@@ -1259,17 +1290,16 @@ export function createDualAiService(deps) {
     backoffDelaysMs = [1000, 2000, 4000],
     logTag = "Gemini Stream",
   }) {
+    await restoreCooldowns();
     const initialActiveModels = filterGeminiModelsByCooldown(candidateModels);
     const allInCooldown = candidateModels.length > 0 && initialActiveModels.length === 0;
     let geminiResp = null;
     let chosenModel = initialActiveModels[0] || candidateModels[0];
-    let quota429Count = 0;
-    let lastAttemptModelCount = candidateModels.length;
     const unavailable404Models = new Set();
     const attemptQuota429Models = new Set();
 
     if (allInCooldown) {
-      console.warn(`[${logTag}] All ${candidateModels.length} candidate models are in 429 cooldown; skipping stream API calls.`);
+      console.warn(`[${logTag}] All ${candidateModels.length} candidate models are in cooldown; skipping stream API calls.`);
     }
 
     for (let attempt = 0; attempt < backoffDelaysMs.length + 1 && !geminiResp; attempt += 1) {
@@ -1277,8 +1307,6 @@ export function createDualAiService(deps) {
         (m) => !unavailable404Models.has(m) && !attemptQuota429Models.has(m)
       );
       if (cooledModels.length === 0) break;
-      lastAttemptModelCount = cooledModels.length;
-      quota429Count = 0;
       for (const model of cooledModels) {
         if (unavailable404Models.has(model) || attemptQuota429Models.has(model)) continue;
         let timeoutTimer = null;
@@ -1295,7 +1323,7 @@ export function createDualAiService(deps) {
               maxOutputTokens: 8192,
               ...(includeThinkingCfg ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
             };
-            const r = await fetch(url, {
+            const r = await geminiFetch(model,url, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: controller.signal,
@@ -1328,11 +1356,7 @@ export function createDualAiService(deps) {
           } else {
             const errTxt = await resp.text();
             if (resp.status === 429) {
-              quota429Count += 1;
               attemptQuota429Models.add(model);
-              geminiModelQuotaCooldownMap.set(model, Date.now() + GEMINI_429_COOLDOWN_MS);
-            } else if (resp.status === 503) {
-              geminiModelQuotaCooldownMap.set(model, Date.now() + GEMINI_503_COOLDOWN_MS);
             }
             if (resp.status === 404 || resp.status === 400) unavailable404Models.add(model);
             console.warn(`[${logTag}] Model ${model} failed (HTTP ${resp.status}, attempt ${attempt + 1}):`, errTxt.slice(0, 200));
@@ -1340,9 +1364,6 @@ export function createDualAiService(deps) {
         } catch (e) {
           if (timeoutTimer) clearTimeout(timeoutTimer);
           const errMsg = String(e?.message || e || "");
-          if (e?.name === "AbortError" || errMsg.toLowerCase().includes("abort") || errMsg.toLowerCase().includes("timeout")) {
-            geminiModelQuotaCooldownMap.set(model, Date.now() + GEMINI_503_COOLDOWN_MS);
-          }
           console.warn(`[${logTag}] Exception with model ${model} (attempt ${attempt + 1}):`, errMsg);
         }
       }
@@ -1357,11 +1378,7 @@ export function createDualAiService(deps) {
     return {
       geminiResp,
       chosenModel,
-      quota429Count: allInCooldown ? candidateModels.length : attemptQuota429Models.size || quota429Count,
-      allQuota429:
-        allInCooldown ||
-        (attemptQuota429Models.size > 0 &&
-          attemptQuota429Models.size >= Math.max(1, lastAttemptModelCount - unavailable404Models.size)),
+      ...quotaSummary(candidateModels,unavailable404Models),
     };
   }
 
@@ -1466,9 +1483,11 @@ export function createDualAiService(deps) {
     triggerType,
     slotKey,
     consumeQuota = false,
+    routed = false,
   }) {
     const updatedRegime = await updateMarketRegimeFilterFromAnalysis({
       isPro: isProTarget,
+      routed,
       provider,
       model,
       btcPrice,
@@ -1727,15 +1746,15 @@ export function createDualAiService(deps) {
         });
       }
 
-      if (geminiRes.allQuota429 && triggerType === "MANUAL") {
-        const exhaustedQuota = await markGeminiManualQuotaExhausted();
+      if (geminiRes.allQuota429) {
+        const waitMinutes = Math.max(1, Math.ceil((geminiRes.retryAt-Date.now())/60000));
         return {
           success: false,
-          error: "DAILY_QUOTA_EXCEEDED",
+          error: "MODEL_COOLDOWN",
           fallback_tier: "MECHANICAL_20MA",
           regime_filter: fbRegime,
-          message: "금일 무료 api 호출 한도에 도달했습니다. 내일 다시 시도해주세요",
-          quota: exhaustedQuota,
+          message: `Gemini 요청이 일시 제한되었습니다. 약 ${waitMinutes}분 후 다시 시도할 수 있습니다.`,
+          quota: await getGeminiQuotaStatus(),
         };
       }
       return {
@@ -1752,6 +1771,7 @@ export function createDualAiService(deps) {
     const briefingMarkdown = cleanText || geminiRes.analysisText;
 
     const saved = await persistMarketBriefingAndUpdateRegime({
+      routed: ollamaAttempted,
       db,
       provider: "gemini",
       model: geminiRes.chosenModel,
@@ -1980,14 +2000,14 @@ export function createDualAiService(deps) {
       }
 
       if (streamRes.allQuota429) {
-        const exhaustedQuota = await markGeminiManualQuotaExhausted();
+        const waitMinutes = Math.max(1, Math.ceil((streamRes.retryAt-Date.now())/60000));
         return sendJson(res, 429, {
           success: false,
-          error: "DAILY_QUOTA_EXCEEDED",
+          error: "MODEL_COOLDOWN",
           fallback_tier: "MECHANICAL_20MA",
           regime_filter: fbRegime,
-          message: "금일 무료 api 호출 한도에 도달했습니다. 내일 다시 시도해주세요",
-          quota: exhaustedQuota,
+          message: `Gemini 요청이 일시 제한되었습니다. 약 ${waitMinutes}분 후 다시 시도할 수 있습니다.`,
+          quota: await getGeminiQuotaStatus(),
         });
       }
       return sendJson(res, 502, {
@@ -2042,6 +2062,7 @@ export function createDualAiService(deps) {
       const briefingMarkdown = cleanText || fullText;
 
       const saved = await persistMarketBriefingAndUpdateRegime({
+        routed: ollamaAttempted,
         db,
         provider: "gemini",
         model: streamRes.chosenModel,
@@ -2402,15 +2423,15 @@ export function createDualAiService(deps) {
         });
       }
 
-      if (geminiRes.allQuota429 && triggerType === "MANUAL") {
-        const exhaustedQuota = await markGeminiManualQuotaExhausted();
+      if (geminiRes.allQuota429) {
+        const waitMinutes = Math.max(1, Math.ceil((geminiRes.retryAt-Date.now())/60000));
         return {
           success: false,
-          error: "DAILY_QUOTA_EXCEEDED",
+          error: "MODEL_COOLDOWN",
           fallback_tier: "MECHANICAL_20MA",
           regime_filter: fbRegime,
-          message: "금일 무료 api 호출 한도에 도달했습니다. 내일 다시 시도해주세요",
-          quota: exhaustedQuota,
+          message: `Gemini 요청이 일시 제한되었습니다. 약 ${waitMinutes}분 후 다시 시도할 수 있습니다.`,
+          quota: await getGeminiQuotaStatus(),
         };
       }
       return {
@@ -2655,14 +2676,14 @@ export function createDualAiService(deps) {
       }
 
       if (streamRes.allQuota429) {
-        const exhaustedQuota = await markGeminiManualQuotaExhausted();
+        const waitMinutes = Math.max(1, Math.ceil((streamRes.retryAt-Date.now())/60000));
         return sendJson(res, 429, {
           success: false,
-          error: "DAILY_QUOTA_EXCEEDED",
+          error: "MODEL_COOLDOWN",
           fallback_tier: "MECHANICAL_20MA",
           regime_filter: fbRegime,
-          message: "금일 무료 api 호출 한도에 도달했습니다. 내일 다시 시도해주세요",
-          quota: exhaustedQuota,
+          message: `Gemini 요청이 일시 제한되었습니다. 약 ${waitMinutes}분 후 다시 시도할 수 있습니다.`,
+          quota: await getGeminiQuotaStatus(),
         });
       }
       return sendJson(res, 502, {
@@ -2776,6 +2797,8 @@ export function createDualAiService(deps) {
 
 
   return {
+    callGeminiGenerateWithBackoff,
+    callGeminiStreamWithBackoff,
     getGeminiQuotaStatus,
     getLatestAiBriefing,
     getLatestAiNewsBriefing,
