@@ -6,7 +6,6 @@ import MonthlyAssetGrowthChart from "../charts/MonthlyAssetGrowthChart.jsx";
 export default function StatsTab({ ctx }) {
   const {
     bots,
-    trades,
     stats,
     statsPeriodTab,
     setStatsPeriodTab,
@@ -15,17 +14,15 @@ export default function StatsTab({ ctx }) {
     setStatsModeTab,
     statsTrades,
     statsTradePage,
+    statsTradeLimit,
     statsTradeTotal,
     statsTradeTotalPages,
     statsTradeFilterBot,
     setStatsTradeFilterBot,
     statsTradeLoading,
-    padding,
     openTradeMarkerChart,
-    mode,
     fetchStatistics,
     fetchStatsTrades,
-    form,
     chartSeries,
     periodLabel,
   } = ctx;

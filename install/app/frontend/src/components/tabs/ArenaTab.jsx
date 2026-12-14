@@ -14,17 +14,12 @@ export default function ArenaTab({ ctx }) {
     arenaGroupFilter,
     setArenaGroupFilter,
     rotationExecuting,
-    padding,
     handleExecuteRotationNow,
     fetchAlgoLabTrades,
     handleResetAlgoLab,
     handleRunAlgoLabCycle,
-    count,
-    m,
     handleOpenBacktestModal,
     handleMenuChange,
-    text,
-    isActive,
   } = ctx;
 
   return (

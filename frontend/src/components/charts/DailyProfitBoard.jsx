@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { formatKRW, formatCoinUnitPrice, formatDateTimeKST } from "../../utils/formatters.jsx";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { formatKRW, formatCoinUnitPrice, formatDateTimeKST, renderColoredProfit } from "../../utils/formatters.jsx";
+import { BOT_SHORT_LABELS_UI } from "../../utils/regimeHelpers.jsx";
 
 export default function DailyProfitBoard({ dailySeries = [], mode = "live", selectedDateSignal = null, onOpenTradeChart = null }) {
   const PAGE_SIZE = 10;

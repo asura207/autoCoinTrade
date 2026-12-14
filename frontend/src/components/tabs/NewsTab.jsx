@@ -3,9 +3,9 @@ import MarkdownViewer from "../common/MarkdownViewer.jsx";
 
 export default function NewsTab({ ctx }) {
   const {
+    API_BASE,
     geminiQuota,
     geminiQuotaNotice,
-    isStreaming,
     ollamaStatus,
     newsList,
     newsTotal,
@@ -28,10 +28,8 @@ export default function NewsTab({ ctx }) {
     newsStreamingMeta,
     newsAiBriefing,
     notificationPermission,
-    padding,
     registerAndSubscribePush,
     showWebPushNotification,
-    now,
     getShortTermAiEngineMeta,
     fetchNews,
     triggerNewsAiAnalysis,
@@ -39,9 +37,6 @@ export default function NewsTab({ ctx }) {
     handleResetNewsFilter,
     handleQuickTagClick,
     handleRefreshNews,
-    form,
-    a,
-    text,
   } = ctx;
 
   return (
