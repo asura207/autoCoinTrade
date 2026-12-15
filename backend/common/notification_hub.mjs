@@ -30,6 +30,7 @@ export const NOTIFICATION_EVENT_TYPES = {
   ZERO_BALANCE_HALT: "ZERO_BALANCE_HALT",
   WEEKLY_ROTATION: "WEEKLY_ROTATION",
   DAILY_SUMMARY: "DAILY_SUMMARY",
+  STRATEGY_REVIEW: "STRATEGY_REVIEW",
   GEMINI_QUOTA_EXCEEDED: "GEMINI_QUOTA_EXCEEDED",
   TEST: "TEST",
 };
@@ -37,7 +38,7 @@ export const NOTIFICATION_EVENT_TYPES = {
 // [Antigravity-Doc] 사용자 알림 필터 토글(매매 / 리스크 / 일일리포트)에 매핑되는 이벤트 집합
 const TRADE_EVENTS = new Set(["LIVE_BUY", "LIVE_SELL", "DRAIN_HANDOFF"]);
 const RISK_EVENTS = new Set(["CIRCUIT_BREAKER", "ZERO_BALANCE_HALT", "WEEKLY_ROTATION", "GEMINI_QUOTA_EXCEEDED"]);
-const REPORT_EVENTS = new Set(["DAILY_SUMMARY"]);
+const REPORT_EVENTS = new Set(["DAILY_SUMMARY","STRATEGY_REVIEW"]);
 
 // [Antigravity-Doc] .env 예시 등에 남아 있을 수 있는 미설정 플레이스홀더 값 목록
 const PLACEHOLDER_NOTIFICATION_VALUES = new Set([
@@ -387,6 +388,8 @@ export function formatNotificationMessage(eventType, data = {}) {
         title: `🏆 [주간 TOP 1 전략 로테이션 완료]`,
         text: `🏆 [주간 TOP 1 로테이션]\n${data.summary_text || "전략군별 챔피언 봇 선출 및 자금 재배분이 완료되었습니다."}`,
       };
+    case "STRATEGY_REVIEW":
+      return { title:"자동매매 단계 검토", text:data.text };
     case "DAILY_SUMMARY":
       return {
         title: `📊 [일일 퀀트 운용 리포트] ${data.date_str || ""}`,

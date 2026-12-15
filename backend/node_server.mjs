@@ -33,6 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { ensureReviews, reviewHistory, runReview } from "./common/strategy_review.mjs";
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
 import { admission, usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
@@ -1574,6 +1575,7 @@ export async function initializeDatabase() {
 
   await ensureBacktestTables(db);
   await ensureLiveGuardrailTables(db);
+  await ensureReviews(db);
 
   // market_regime_filter id=1 행 보장 및 레거시 3봇 키(bot_vb 등) -> 표준 10대 봇(bot_01~bot_10) 안전 마이그레이션
   try {
@@ -1756,7 +1758,7 @@ async function initVapidKeys() {
       vapidPublicKey = pubRow.value;
       vapidPrivateKey = decryptSecret(String(privRow.value));
       // 레거시 평문 VAPID 비밀키를 발견하면 볼트 암호문으로 자동 승격
-      if (vapidPrivateKey && !isEncryptedSecret(String(privRow.value))) {
+      if (vapidPrivateKey && !isEncryptedVaultValue(String(privRow.value))) {
         try {
           await db
             .prepare("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('vapid_private_key', ?, ?)")
@@ -4327,6 +4329,9 @@ const server = http.createServer(async (req, res) => {
 
     // [Antigravity-Doc] GET /api/guardrail/status & POST /api/guardrail/reset-emergency —
     // 실전 주문 가드레일(리스/Kill-Switch/주문 속도 제한) 현황 조회 및 비상 정지 상태 수동 해제
+    if (pathname === "/api/strategy/reviews" && req.method === "GET") {
+      return sendJson(res,200,await reviewHistory(db,parsedUrl.searchParams.get("day")));
+    }
     if (pathname === "/api/strategy/report" && req.method === "GET") {
       const evaluation = await evaluateWeeklyStrategyChampions(db);
       const bots = evaluation.bots.map(({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
@@ -9759,6 +9764,22 @@ async function checkAndRunScheduledAiMarketAnalysis() {
   }
 }
 
+let reviewing = false;
+async function checkStrategyReview() {
+  if (reviewing || isBackendShuttingDown) return;
+  reviewing = true;
+  try {
+    const db = getDb();
+    await runReview(db, message=>dispatchMultiChannelNotification(db,{
+      eventType:"STRATEGY_REVIEW",title:"자동매매 단계 검토",message
+    },{webPushBroadcastFn:payload=>broadcastWebPushNotification({...payload,data:{url:"/?menu=reviews"}})}));
+  } catch (err) {
+    console.warn("[StrategyReview]",err.message);
+  } finally {
+    reviewing = false;
+  }
+}
+
 /**
  * [Antigravity-Doc] 모든 백그라운드 워커 및 인터벌 스케줄러를 1회 기동한다(중복 호출 방어).
  *  - Upbit WebSocket 허브 시작 -> 1초 후 PG 동기화/뉴스/미확정 주문 대사/포지션 대사/아레나/실전/AI/로테이션 초기 실행
@@ -9793,11 +9814,13 @@ startBackgroundWorkers = async function() {
     await reconcileOpenPositionsWithUpbit().catch((err) => console.warn("[Startup] reconcileOpenPositionsWithUpbit error:", err?.message || err));
     await runAlwaysOnPaperArenaCycle().catch((err) => console.warn("[Startup] runAlwaysOnPaperArenaCycle error:", err?.message || err));
     await runLiveTradingBotsCycle().catch((err) => console.error("[Startup] runLiveTradingBotsCycle error:", err?.message || err));
+    await checkStrategyReview();
     await checkAndRunScheduledAiMarketAnalysis().catch((err) => console.warn("[Startup] checkAndRunScheduledAiMarketAnalysis error:", err?.message || err));
     await checkAndRunScheduledAutoRotation().catch((err) => console.warn("[Startup] checkAndRunScheduledAutoRotation error:", err?.message || err));
     await checkAndRunScheduledLlmWeeklyBotSelection().catch((err) => console.warn("[Startup] checkAndRunScheduledLlmWeeklyBotSelection error:", err?.message || err));
   }, 1000);
 
+  workerTimers.push(setInterval(checkStrategyReview, 30000));
   workerTimers.push(setInterval(runAlwaysOnPaperArenaCycle, 9000));
   workerTimers.push(setInterval(runLiveTradingBotsCycle, 10000));
   workerTimers.push(setInterval(checkAndRunScheduledAiMarketAnalysis, 10000));

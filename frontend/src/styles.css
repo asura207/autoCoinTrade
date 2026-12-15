@@ -1028,11 +1028,10 @@ body {
     font-size: 11px;
   }
 
-  /* [Antigravity-Doc] 모바일 환경에서 5개 메인 메뉴 탭을 1행 5열 균등 그리드로 재배치 */
-  /* 모바일 5단 메뉴 버튼 그리드 */
+  /* 모바일 메뉴 2행 3열 */
   .menu-list {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(3, minmax(0,1fr));
     gap: 4px;
     width: 100%;
     flex: none;

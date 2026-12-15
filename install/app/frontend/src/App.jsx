@@ -1,3 +1,4 @@
+import ReviewsTab from "./components/tabs/ReviewsTab.jsx";
 import StrategyReport from "./components/StrategyReport.jsx";
 /**
  * [Antigravity-Doc] autoCoinTrade 프론트엔드 메인 React 애플리케이션 (App.jsx)
@@ -551,6 +552,7 @@ export default function App() {
 
   // [Antigravity-Doc] 2) 좌측 네비게이션 메뉴 상태 (trades: 실제거래 | arena: 가상경쟁 | stats: 통계 | news: 뉴스·AI | settings: 설정)
   const [activeMenu, setActiveMenu] = useState(() => {
+    if (new URLSearchParams(window.location.search).get("menu")==="reviews") return "reviews";
     const saved =
       sessionStorage.getItem("autoCoinTrade_menu") ||
       localStorage.getItem("autoCoinTrade_menu") ||
@@ -4790,7 +4792,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* 메뉴 구성 (거래현황, 통계, 알고리즘 검증소, 뉴스, 설정) */}
+        {/* 메뉴 구성 (거래현황, 통계, 알고리즘 검증소, 뉴스, 일별 점검, 설정) */}
         <nav className="menu-list">
           <button
             className={`menu-btn ${activeMenu === "trades" ? "active" : ""}`}
@@ -4821,6 +4823,10 @@ export default function App() {
           >
             <span>📰</span>
             <span>뉴스</span>
+          </button>
+          <button className={`menu-btn ${activeMenu === "reviews" ? "active" : ""}`}
+            onClick={() => handleMenuChange("reviews")}>
+            <span>📋</span><span>일별 점검</span>
           </button>
           <button
             className={`menu-btn ${activeMenu === "settings" ? "active" : ""}`}
@@ -4864,6 +4870,7 @@ export default function App() {
 
       {/* 우측 상세 화면 영역 (80%) */}
       <main className="right-content">
+        {activeMenu === "reviews" && <ReviewsTab />}
         {/* ============================================================
             [메뉴 1] 거래현황 (요구사항 9, 20, 21)
            ============================================================ */}

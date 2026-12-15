@@ -43,7 +43,7 @@ self.addEventListener("notificationclick", (event) => {
       for (const client of clientList) {
         if ("focus" in client) {
           try {
-            client.postMessage({ type: "NAVIGATE_MENU", menu: "news" });
+            client.postMessage({ type: "NAVIGATE_MENU", menu: targetUrl === "/?menu=reviews" ? "reviews" : "news" });
           } catch (e) {}
           return client.focus();
         }
