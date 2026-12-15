@@ -93,20 +93,30 @@ export function assess({date,now,periods,blocked,ops,previous,phase4At,history})
 export async function runReview(db,notify,now=Date.now()) {
   const date = reviewDay(now);
   if (date<"2026-12-15") return;
-  const last = await db.prepare("SELECT * FROM strategy_reviews ORDER BY review_day DESC LIMIT 1").get();
-  if (last?.review_day>=date) return;
+  const [latest,prior] = await db.prepare("SELECT * FROM strategy_reviews ORDER BY review_day DESC LIMIT 2").all();
+  if (latest?.review_day>date) return;
+  // 기동 시 첫 시세 수집이 늦어지면 10분간 정상 스캔을 기다린다. 완료된 정상 점검은 덮어쓰지 않는다.
+  const retry = latest?.review_day===date;
+  if (retry && (JSON.parse(latest.report).healthy ||
+      now-Date.parse(latest.checked_at.replace(" ","T")+"+09:00")>600000)) return;
+  const last=retry ? prior : latest;
   const periods = {};
   for (const evaluationDays of [7,14,28]) {
     periods[evaluationDays]=strategies((await evaluateWeeklyStrategyChampions(db,{evaluationDays})).bots);
   }
   const phase4 = await db.prepare("SELECT value FROM system_settings WHERE key='phase4_deployed_at_ms'").get();
-  const history=(await db.prepare("SELECT report FROM strategy_reviews WHERE review_day>=? ORDER BY review_day DESC")
-    .all(reviewDay(now-28*day))).map(r=>JSON.parse(r.report));
+  const history=(await db.prepare("SELECT report FROM strategy_reviews WHERE review_day>=? AND review_day<? ORDER BY review_day DESC")
+    .all(reviewDay(now-28*day),date)).map(r=>JSON.parse(r.report));
   const report = assess({date,now,periods,history,blocked:await blockedReport(db,now),ops:await operationsReport(db,now),
     previous:last && {...JSON.parse(last.report),review_day:last.review_day,delivery:last.delivery},phase4At:Number(phase4?.value)||0});
+  if (retry && !report.healthy) return;
   report.daily=await dailyCounts(db,date);
-  const saved = await db.prepare(`INSERT INTO strategy_reviews(review_day,checked_at,report,delivery)
-    VALUES(?,?,?,?) ON CONFLICT DO NOTHING`).run(date,kst(now),JSON.stringify(report),report.alert?"전송 중":"신규 충족 없음");
+  const params=[kst(now),JSON.stringify(report),report.alert?"전송 중":"신규 충족 없음",date];
+  const saved=retry
+    ? await db.prepare("UPDATE strategy_reviews SET checked_at=?,report=?,delivery=? WHERE review_day=? AND report=?")
+        .run(...params,latest.report)
+    : await db.prepare(`INSERT INTO strategy_reviews(checked_at,report,delivery,review_day)
+        VALUES(?,?,?,?) ON CONFLICT DO NOTHING`).run(...params);
   if (!saved.changes || !report.alert) return;
   let delivery="전송 실패";
   try {

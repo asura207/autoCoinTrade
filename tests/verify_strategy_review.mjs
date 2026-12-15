@@ -72,6 +72,15 @@ try {
   assert.deepEqual(final.checks,["28일 종합 평가"]);
   assert.equal(final.healthy,false);
   assert.equal(messages.length,2);
+  now+=30000;
+  publishScan(db,{});
+  startLiveScan(db,bot.bot_id,1);
+  await runReview(db,notify);
+  const retry=await reviewHistory(db);
+  assert.equal(retry.record.healthy,true);
+  assert.deepEqual(retry.record.checks,final.checks);
+  assert.equal(retry.dates.length,16);
+  assert.equal(messages.length,2);
   console.log("PASS daily KST cutoff, milestone reviews, version samples, delivery, history and no orders");
 } finally {
   Date.now=realNow;
