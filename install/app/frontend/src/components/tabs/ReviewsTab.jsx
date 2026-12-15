@@ -95,17 +95,19 @@ function Detail({record}) {
 export default function ReviewsTab() {
   const [day,setDay]=useState("");
   const [data,setData]=useState(null);
+  const [loading,setLoading]=useState(true);
   const [error,setError]=useState(false);
   const [retry,setRetry]=useState(0);
   useEffect(()=>{
     const controller=new AbortController();
+    setLoading(true);
     async function load() {
       try {
         const resp=await fetch("/api/strategy/reviews?day="+encodeURIComponent(day),{signal:controller.signal});
         if (!resp.ok) throw Error();
         const next=await resp.json();
-        if (!controller.signal.aborted) { setData(next); setError(false); }
-      } catch { if (!controller.signal.aborted) setError(true); }
+        if (!controller.signal.aborted) { setData(next); setError(false); setLoading(false); }
+      } catch { if (!controller.signal.aborted) { setError(true); setLoading(false); } }
     }
     load();
     const timer=setInterval(load,60000);
@@ -114,14 +116,14 @@ export default function ReviewsTab() {
   return <div className="reviews">
     <div className="review-line">
       <h2>일별 점검</h2>
-      <select aria-label="점검일" value={day} onChange={e=>{setDay(e.target.value);setData(null);}}>
+      <select aria-label="점검일" value={day} onChange={e=>setDay(e.target.value)}>
         <option value="">최근 점검</option>
         {data?.dates.map(d=><option key={d}>{d}</option>)}
       </select>
     </div>
     <p>매일 오전 9시 KST · 신규 조건 충족 시 알림 · 단계 변경은 별도 승인</p>
     {error ? <p role="alert">점검 내역을 불러오지 못했습니다. <button onClick={()=>setRetry(n=>n+1)}>다시 시도</button></p>
-      : !data ? <p>불러오는 중…</p> : data.record ? <Detail record={data.record}/> : <p>아직 저장된 점검 결과가 없습니다.</p>}
+      : loading && !data ? <p>불러오는 중…</p> : data?.record ? <Detail record={data.record}/> : <p>아직 저장된 점검 결과가 없습니다.</p>}
     {data && <section className="card"><h3>점검 일정과 검토 기준</h3>
       {data.milestones.map(([date,name])=><p key={date}>{date}　{name}</p>)}
       <p>4단계는 이전 정상 점검 7일 이상, 전략별 28일 모의 청산 20건 이상, 성과 심사 통과와 차단 후 4시간 관측 기록을 확인합니다. 5단계는 이전 정상 점검 14일 이상, 승인된 4단계 적용 후 최소 7일 경과와 7일·14일·28일 손익을 추가로 확인합니다.</p>

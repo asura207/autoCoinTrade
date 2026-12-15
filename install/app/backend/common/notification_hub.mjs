@@ -459,7 +459,7 @@ export async function dispatchMultiChannelNotification(db, eventTypeOrPayload, d
     remaining_positions_count:
       rawData?.remaining_positions_count ?? extra.remainingPositionsCount ?? 0,
     summary_text: rawData?.summary_text ?? rawData?.reason ?? "",
-    text: rawData?.text ?? rawData?.reason ?? "",
+    text: rawData?.text ?? rawData?.message ?? rawData?.reason ?? "",
   };
 
   const cfg = options.settingsOverride || (await loadNotificationSettings(db, { maskSecrets: false }));

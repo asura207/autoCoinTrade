@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {reviewDay,reviewHistory,runReview} from "../backend/common/strategy_review.mjs";
-import {kst,registerEntry,strategyVersion} from "../backend/common/strategy_risk.mjs";
+import {currentEntry,kst,registerEntry,strategyVersion} from "../backend/common/strategy_risk.mjs";
 import {recordBlocked} from "../backend/common/blocked_signals.mjs";
 import {publishScan,startLiveScan} from "../backend/common/operations_monitor.mjs";
 import {dispatchMultiChannelNotification} from "../backend/common/notification_hub.mjs";
@@ -66,6 +66,16 @@ try {
   const muted=await dispatchMultiChannelNotification(db,{eventType:"STRATEGY_REVIEW",message:"test"},
     {settingsOverride:{notify_daily_report:false}});
   assert.equal(muted.skipped,true);
+  const pushed=[];
+  const delivered=await dispatchMultiChannelNotification(db,{eventType:"STRATEGY_REVIEW",message:"review-body"},
+    {settingsOverride:{notify_daily_report:true,telegram_enabled:false,discord_enabled:false,webpush_enabled:true},
+     webPushBroadcastFn:async p=>{pushed.push(p);return {success:true,count:1};}});
+  assert.equal(delivered.webpush.sent,true);
+  assert.equal(pushed[0].body,"review-body");
+  // Non-bot_10 key-order invariance
+  const reordered={...bot,config_json:JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(bot.config_json)).reverse()))};
+  assert.equal(strategyVersion(reordered),version);
+  assert.equal(currentEntry(reordered,{version,config_snapshot:JSON.stringify([bot.config_json,bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw])}),true);
   now=start+28*day;
   await runReview(db,notify);
   const final=(await reviewHistory(db)).record;

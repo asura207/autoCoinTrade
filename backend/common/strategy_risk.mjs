@@ -17,9 +17,12 @@ export function strategyVersion(bot,setup) {
   const revision=revisions[bot.bot_id];
   if (!revision || (bot.bot_id==="bot_10" && !["A","B"].includes(setup))) return "unclassified";
   const config=snapshot(bot);
-  if (bot.bot_id!=="bot_10") return revision+"-"+digest(config);
   const [raw,...common]=JSON.parse(config);
   const params=JSON.parse(raw);
+  if (bot.bot_id!=="bot_10") {
+    const values=Object.keys(params).sort().map(k=>[k,params[k]]);
+    return revision+"-"+digest(JSON.stringify([values,...common]));
+  }
   // 상대 전략 전용 파라미터 변경으로 검증 이력이 초기화되지 않도록 분리한다.
   const other=setup==="A" ? /^(setup_b_|rvol_dip$|vwap_gap)/ : /^(setup_a_|rvol_breakout|max_vwap_breakout_gap_pct$)/;
   const values=Object.keys(params).sort().filter(k=>!other.test(k)).map(k=>[k,params[k]]);
@@ -30,9 +33,9 @@ export function currentEntry(bot,t) {
   const setup=setupOf(t);
   if (!t.version || (bot.bot_id==="bot_10" && !["A","B"].includes(setup))) return false;
   if (t.version===strategyVersion(bot,setup)) return true;
-  // 분리 전의 0.0.44 기록은 당시 전체 설정 해시와 해당 Setup 설정을 모두 검증한다.
-  if (bot.bot_id!=="bot_10" || !t.config_snapshot || t.version!=="0.0.44-"+digest(t.config_snapshot)
-      || revisions.bot_10[setup]!=="0.0.44") return false;
+  // 분리·정규화 전의 0.0.44 기록은 당시 전체 설정 해시와 현행 정규화 설정을 모두 검증한다.
+  const revision=bot.bot_id==="bot_10" ? revisions.bot_10[setup] : revisions[bot.bot_id];
+  if (!revision || !t.config_snapshot || t.version!==revision+"-"+digest(t.config_snapshot)) return false;
   try {
     const [config_json,stop_loss_pct,take_profit_pct,min_volume_krw]=JSON.parse(t.config_snapshot);
     return strategyVersion({bot_id:bot.bot_id,config_json,stop_loss_pct,take_profit_pct,min_volume_krw},setup)===strategyVersion(bot,setup);
@@ -230,8 +233,10 @@ export async function sampleTrades(db,tickers,now=Date.now()) {
       WHERE (t.status='HOLDING' AND e.entry_key IS NOT NULL)
          OR (t.status='COMPLETED' AND t.sell_date>=?)`).all(mode,kst(now-242*60000));
     for (const t of rows) {
-      const price=Number(tickers.get(t.market)?.trade_price);
-      if (!(price>0)) continue;
+      const ticker=tickers.get(t.market);
+      const price=Number(ticker?.trade_price);
+      const ts=Number(ticker?.timestamp || ticker?.updated_at_ms || 0);
+      if (!(price>0) || !Number.isFinite(price) || (ts>0 && ts<now-120000)) continue;
       if (!t.sell_date) {
         if (!t.low_price || price<t.low_price || price>t.high_price)
           await db.prepare(`UPDATE strategy_entries SET low_price=?,high_price=? WHERE mode=? AND order_uuid=?`)

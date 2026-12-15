@@ -74,7 +74,7 @@ export function assess({date,now,periods,blocked,ops,previous,phase4At,history})
       stage:stable ? 5 : ready && !phase4At ? 4 : null};
   });
   const candidates = rows.filter(r=>r.stage).map(r=>r.bot+(r.setup==="-"?"":"/"+r.setup)+" "+r.stage+"단계");
-  const retry = previous?.delivery==="전송 실패" || previous?.delivery?.startsWith("미전송");
+  const retry = previous?.delivery==="전송 실패" || previous?.delivery==="전송 중" || previous?.delivery?.startsWith("미전송");
   const newCandidates = rows.filter(r=>r.stage && (retry || !previous?.rows.some(p=>p.bot===r.bot &&
     p.setup===r.setup && p.version===r.version && p.stage===r.stage)));
   const total = rows.reduce((n,r)=>n+r.count,0);

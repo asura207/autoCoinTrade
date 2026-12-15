@@ -6311,7 +6311,8 @@ async function fetchUpbitTickersMap(markets) {
   for (const m of markets) {
     if (wsFresh) {
       const wsTk = upbitWsHub.getLatestTicker(m);
-      if (wsTk && Number(wsTk.trade_price) > 0 && Number(wsTk.acc_trade_price_24h) > 0) {
+      const wsUpdatedAt = Number(wsTk?.updated_at_ms || wsTk?.timestamp || 0);
+      if (wsTk && Number(wsTk.trade_price) > 0 && Number(wsTk.acc_trade_price_24h) > 0 && wsUpdatedAt > 0 && now - wsUpdatedAt < 60000) {
         upbitTickersCache.set(m, { ts: now, data: wsTk });
         map.set(m, wsTk);
         continue;
@@ -8984,6 +8985,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
     const btcContext = computeBtcWaterfallContext(mdMap.get("KRW-BTC"));
 
     const sellOpts = options?.skipUpbitApi ? { skipUpbitApi: true } : {};
+    let cachedWeeklyEval = null;
 
     for (const bot of cycleBots) {
       const liveScan = startLiveScan(db,bot.bot_id,allMarkets.length);
@@ -9166,7 +9168,8 @@ export async function runLiveTradingBotsCycle(options = {}) {
         continue;
       }
 
-      const evaluated=(await evaluateWeeklyStrategyChampions(db)).by_bot_id[bot.bot_id];
+      if (!cachedWeeklyEval) cachedWeeklyEval = await evaluateWeeklyStrategyChampions(db);
+      const evaluated = cachedWeeklyEval.by_bot_id[bot.bot_id];
       // 실전 심사 보류 중에도 동일한 실전 지표로 신호를 관측한다.
       const holds=[];
       if (!evaluated?.live_eligible) {
@@ -9300,11 +9303,12 @@ export async function runLiveTradingBotsCycle(options = {}) {
         if (sig.signal === "BUY") {
           liveScan.signals++;
           const setup=evaluated?.setups?.[sig.setup];
+          const normalizedSetup = bot.bot_id==="bot_02" ? sig.setup?.split("@")[0] : sig.setup;
           const block=async reason=>{
             liveScan.blocked++;
             await recordBlocked(db,{
-              bot_id:bot.bot_id,market:mkt,version:setup?.version||evaluated?.version,
-              setup:sig.setup,price:Number(md.price),reason,signal_reason:sig.reason
+              bot_id:bot.bot_id,market:mkt,version:setup?.version||evaluated?.version||"unclassified",
+              setup:normalizedSetup,price:Number(md.price),reason,signal_reason:sig.reason
             }).catch(e=>console.warn("[Blocked signal]",e.message));
           };
           const reasons=[...holds];
@@ -9771,7 +9775,7 @@ async function checkStrategyReview() {
   try {
     const db = getDb();
     await runReview(db, message=>dispatchMultiChannelNotification(db,{
-      eventType:"STRATEGY_REVIEW",title:"자동매매 단계 검토",message
+      eventType:"STRATEGY_REVIEW",title:"자동매매 단계 검토",text:message
     },{webPushBroadcastFn:payload=>broadcastWebPushNotification({...payload,data:{url:"/?menu=reviews"}})}));
   } catch (err) {
     console.warn("[StrategyReview]",err.message);
