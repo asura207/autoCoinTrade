@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {blockedReport,sampleBlocked,recordBlocked} from "../backend/common/blocked_signals.mjs";
+import {strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -11,7 +12,7 @@ Object.assign(process.env,{AUTOCOIN_LIBRARY_MODE:"1",AUTOCOIN_FORCE_LIVE_MODE:"1
   AUTOCOIN_DB_PATH:path.join(dir,"qa.db"),DB_MODE:"sqlite",PG_SYNC_ENABLED:"false"});
 fs.writeFileSync(process.env.AUTOCOIN_CONFIG_PATH, JSON.stringify({trade_mode:"live",access_key:"mock",secret_key:"mock"}));
 globalThis.fetch=async()=>{throw Error("network disabled in strategy tests");};
-const {initializeDatabase,getDb,executeWeeklyBotRotation,executeBotBuyOrder}=await import("../backend/node_server.mjs");
+const {runLiveTradingBotsCycle,initializeDatabase,getDb,executeWeeklyBotRotation,executeBotBuyOrder}=await import("../backend/node_server.mjs");
 await initializeDatabase();
 const db=getDb();
 const now=Date.now();
@@ -21,6 +22,7 @@ const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
     sell_price,sell_volume,sell_amount,sell_date,profit_krw,profit_pct,status,buy_reason)
     VALUES(?,?,?,?,1000,'10',10000,?,1000,'10',10000,?,?,0,'COMPLETED',?)`)
     .run(bot,market,id,"sell-"+id,kst(when-60000),kst(when),pnl,reason);
+  if (table==="paper_trades") await registerEntry(db,{mode:"paper",bot:await select(bot),market,order:id,setup:/Setup ([AB])/.exec(reason)?.[1]});
 };
 try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
@@ -36,12 +38,28 @@ try {
     await closed("paper_trades","a"+i,"bot_01","KRW-BTC",500);
     await closed("paper_trades","b"+i,"bot_10","KRW-BTC",300,now-86400000,"[Setup B 반등]");
   }
+  await closed("paper_trades","badA","bot_10","KRW-BTC",-10000,now,"[Setup A 돌파]");
+  await closed("paper_trades","old","bot_01","KRW-BTC",-150000);
+  await db.exec("UPDATE strategy_entries SET version='obsolete' WHERE order_uuid='old'");
+  await closed("paper_trades","legacy","bot_01","KRW-BTC",-150000);
+  await db.exec("DELETE FROM strategy_entries WHERE order_uuid='legacy'");
   const ev=await evaluateWeeklyStrategyChampions(db);
+  assert.equal(ev.by_bot_id.bot_01.sample.count,20);
+  assert.ok(ev.by_bot_id.bot_10.sample.pnl<0);
+  assert.deepEqual(admission.reasons({...ev.by_bot_id.bot_10,period_mdd_pct:9}),["봇 전체 MDD 8% 초과"]);
+  const jack=await select("bot_10");
+  const changed={...jack,config_json:JSON.stringify({...JSON.parse(jack.config_json),rvol_dip:9})};
+  assert.equal(strategyVersion(changed,"A"),strategyVersion(jack,"A"));
+  assert.notEqual(strategyVersion(changed,"B"),strategyVersion(jack,"B"));
   assert.equal(ev.evaluation_days,28);
   assert.equal(ev.by_bot_id.bot_01.live_eligible,true);
   assert.equal(ev.by_bot_id.bot_10.live_eligible,true);
   assert.ok(ev.by_bot_id.bot_10.setups.A.reasons.length);
   assert.equal(ev.by_bot_id.bot_10.setups.B.reasons.length,0);
+  assert.ok(admission.reasons(ev.by_bot_id.bot_10,"A").length);
+  assert.deepEqual(admission.reasons(ev.by_bot_id.bot_10,"B"),[]);
+  assert.ok(admission.reasons(ev.by_bot_id.bot_10,null).length);
+  assert.ok(ev.by_bot_id.bot_10.rotation_score>0);
   const b=await select("bot_01");
   assert.match(await admission.check(db,b,"KRW-XRP",10000,null,ev),/AI 판단/);
   await db.prepare("INSERT OR REPLACE INTO system_settings (key,value,updated_at) VALUES ('dual_ai_flash_state_json',?,?)")
@@ -49,7 +67,7 @@ try {
   await db.prepare("UPDATE market_regime_filter SET updated_at=? WHERE id=1").run(kst(now));
   assert.match(await admission.check(db,b,"KRW-XRP",40001,null,ev),/40%/);
   assert.equal(await buy(),true);
-  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM strategy_entries WHERE order_uuid IS NOT NULL").get()).n,1);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM strategy_entries WHERE mode='live' AND order_uuid IS NOT NULL").get()).n,1);
   await closed("trades","x1","bot_01","KRW-SOL",-100,now-120000);
   await closed("trades","x2","bot_01","KRW-SOL",-200,now-60000);
   assert.match(await admission.check(db,b,"KRW-SOL",5000,null,ev),/2연속/);
@@ -122,6 +140,25 @@ try {
   assert.equal(await usedTransition(reopened,"paper","KRW-XRP","ST60@"+kst(now-3600000)),true);
   assert.equal(await usedTransition(reopened,"paper","KRW-XRP","ST240@"+kst(now-3600000)),false);
   reopened.close();
+  await db.exec("UPDATE bots SET is_running=0,is_selected_for_live=0; UPDATE bots SET is_running=1,is_selected_for_live=1,allocated_capital=100000,virtual_krw=100000 WHERE bot_id='bot_03'");
+  const market="KRW-BTC";
+  const opts={skipUpbitApi:true,skipDelay:true,rankMapOverride:{[market]:{rank:1,momPct:10}},
+    mdMapOverride:new Map([[market,{price:100,indicators:{}}]]),
+    tickerMapOverride:new Map([[market,{trade_price:100,acc_trade_price_24h:1e15}]])};
+  await runLiveTradingBotsCycle(opts);
+  const signal=(await blockedReport(db)).recent.find(t=>t.bot_id==="bot_03");
+  assert.match(signal.reason,/청산 20건/);
+  assert.equal((await select("bot_03")).virtual_krw,100000);
+  assert.equal((await db.prepare("SELECT count(*) n FROM live_order_intents WHERE bot_id='bot_03'").get()).n,0);
+  await recordBlocked(db,signal,signal.at_ms);
+  const prices=new Map([[market,{trade_price:110}]]);
+  await sampleBlocked(db,prices,signal.at_ms+33*60000);
+  for (const min of [60,240]) await sampleBlocked(db,prices,signal.at_ms+min*60000);
+  const saved=(await blockedReport(db)).recent.filter(t=>t.bot_id==="bot_03");
+  assert.equal(saved.length,1);
+  assert.equal(saved[0].pct30,null);
+  assert.equal(Math.round(saved[0].pct60),10);
+  assert.equal(Math.round(saved[0].pct240),10);
   console.log("PASS strategy admission, cash, markets, setups, grid, cooldown, version, indicators and exit observations");
 } finally {
   await db.close();

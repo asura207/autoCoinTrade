@@ -34,11 +34,11 @@ function Operations({ops,bots}){
       rows={ops.bots.map(b=>[b.bot_id,b.universe,b.candidates,b.evaluated,b.technical,b.signals,
         fresh?b.aiBlocked:"—",b.orders,b.filled,b.latest,b.paper_is_running?b.status||"평가 대기":"중지"])}/>
     <p>보유 한도와 쿨다운을 확인한 뒤 신호를 평가합니다. 가상 주문에는 AI 차단을 적용하지 않습니다.</p>
-    <Rows title="실전 거래 · 봇별 마지막 평가" fields={["봇","시각 KST","감시","AI 제외 종목","평가","기술 보류","매수 신호","주문 시도","체결","상태"]}
+    <Rows title="실전 거래 · 봇별 마지막 평가" fields={["봇","시각 KST","감시","AI 제한 종목","평가","기술 보류","매수 신호","차단","주문 시도","체결","상태"]}
       rows={live.map(b=>{
         const r=b.live;
         const eligible=bots.find(x=>x.bot_id===b.bot_id)?.live_eligible;
-        return [b.bot_id,stamp(r?.at),r?.universe,r?.aiBlocked,r?.evaluated,r?r.evaluated-r.signals:null,r?.signals,r?.orders,r?.filled,
+        return [b.bot_id,stamp(r?.at),r?.universe,r?.aiBlocked,r?.evaluated,r?r.evaluated-r.signals:null,r?.signals,r?.blocked,r?.orders,r?.filled,
           !b.is_selected_for_live?"선출 해제":!b.is_running?"중지":!eligible?"성과 기준 미달":!fresh?"판단 갱신 대기":b.last_status_msg];
       })}/>
     <Rows title="AI 판단 유효기간" fields={["구분","공급자","모델","갱신 KST","만료 KST","상태"]}
@@ -80,15 +80,23 @@ export default function StrategyReport(){
   const locked=data.markets.filter(m=>m.until).length;
   return <>
     <Operations ops={data.operations} bots={data.bots}/>
+    {data.blocked && <details style={{margin:"12px 0",padding:14,background:"#101b2c",border:"1px solid #334155",borderRadius:10}}>
+      <summary style={{cursor:"pointer"}}>실전 매수 차단 기록 · 최근 28일 {data.blocked.totals.reduce((n,r)=>n+Number(r.signals),0)}건</summary>
+      <p>봇·버전·종목·전략별 15분 구간의 첫 차단만 집계합니다. 수익률은 신호 가격 대비 시세 변화로 수수료·슬리피지·중간 청산은 제외합니다. 관측 대기 또는 누락은 — 로 표시합니다.</p>
+      <Rows title="차단 후 평균 가상 수익률" fields={["봇","버전","전략","차단","4시간 관측","30분 %","1시간 %","4시간 %"]}
+        rows={data.blocked.totals.map(r=>[r.bot_id,r.version,r.setup,r.signals,r.observed,num(r.pct30),num(r.pct60),num(r.pct240)])}/>
+      <Rows title="최근 차단 100건" fields={["시각 KST","봇","종목","전략","신호가","30분 %","1시간 %","4시간 %","차단 사유","매수 신호","버전"]}
+        rows={data.blocked.recent.map(r=>[stamp(r.at_ms),r.bot_id,r.market,r.setup,num(r.price),num(r.pct30),num(r.pct60),num(r.pct240),r.reason,r.signal_reason,r.version])}/>
+    </details>}
     <details style={{margin:"12px 0",padding:14,background:"#101b2c",border:"1px solid #334155",borderRadius:10}}>
     <summary style={{cursor:"pointer",color:count?"#99f6e4":"#fde68a"}}>
       {count?"실전 성과 기준 통과 "+count+"개":"실전 신규 매수 보류 · 적격 봇 없음"} · 종목 제한 {locked}개 · 28일 성과 보기
     </summary>
-    <p>가상 거래 20건 이상 · 수익률과 점수 양수 · PF 1.1 이상 · 최대 낙폭 8% 이하. 보유분 청산과 가상 거래는 계속합니다.</p>
-    <Rows title="실전 선출 심사" fields={["봇","청산","수익률 %","PF","MDD %","점수","판정"]}
-      rows={data.bots.map(b=>[b.bot_id,b.sample.count,num(b.weekly_return_pct),pf(b.sample),num(b.period_mdd_pct),num(b.rotation_score),b.hold_reasons.join(" · ")||"성과 통과"])}/>
-    <Rows title="bot_10 가상 전략별 진입 심사" fields={["Setup","청산","승률 %","손익 원","PF","판정"]}
-      rows={Object.entries(data.bots.find(b=>b.bot_id==="bot_10")?.setups||{}).map(([key,s])=>[key,s.count,num(s.win_pct),num(s.pnl),pf(s),s.reasons.join(" · ")||"성과 통과"])}/>
+    <p>현행 버전 가상 청산 20건 이상 · 수익률과 점수 양수 · PF 1.1 이상 · 최대 낙폭 8% 이하. bot_10은 A/B 중 통과한 전략만 허용하며 봇 전체 낙폭 한도도 적용합니다. 보유분 청산과 가상 거래는 계속합니다.</p>
+    <Rows title="실전 선출 심사" fields={["봇","심사 버전","청산","수익률 %","PF","MDD %","점수","판정"]}
+      rows={data.bots.map(b=>[b.bot_id,b.version||"A/B 별도",b.sample.count,num(b.weekly_return_pct),pf(b.sample),num(b.period_mdd_pct),num(b.rotation_score),b.hold_reasons.join(" · ")||"성과 통과"])}/>
+    <Rows title="bot_10 가상 전략별 진입 심사" fields={["Setup","버전","청산","승률 %","손익 원","PF","MDD %","기대손익 원","판정"]}
+      rows={Object.entries(data.bots.find(b=>b.bot_id==="bot_10")?.setups||{}).map(([key,s])=>[key,s.version,s.count,num(s.win_pct),num(s.pnl),pf(s),num(s.mdd),num(s.expectancy),s.reasons.join(" · ")||"성과 통과"])}/>
     <Rows title="실전 종목별 손실 제한 · 동일 종목 합산 매수 한도 40%" fields={["종목","청산","손익 원","PF","연속 손실","제한 종료 KST"]}
       rows={data.markets.map(m=>[m.market,m.count,num(m.pnl),pf(m),m.streak,m.until||"—"])}/>
     <Rows title="버전별 청산 성과 · 기존 기록은 버전 미상" fields={["구분","봇","버전·설정","Setup","거래","승률 %","손익 원","PF","기대손익 원","MDD % (100만원 기준)","평균 보유 분","MAE %","MFE %"]}

@@ -1,4 +1,4 @@
-import { admission } from "../backend/common/strategy_risk.mjs";
+import { admission, registerEntry } from "../backend/common/strategy_risk.mjs";
 // 성과 적격성은 verify_strategy_risk.mjs에서 검증하고 여기서는 주문·배분 시나리오를 격리한다.
 admission.reasons = () => [];
 import assert from "node:assert/strict";
@@ -61,6 +61,7 @@ async function resetLiveLedgers(db) {
     DELETE FROM bot_positions;
     DELETE FROM trades;
     DELETE FROM paper_bot_positions;
+    DELETE FROM strategy_entries WHERE mode='paper';
     DELETE FROM paper_trades;
     DELETE FROM auto_rotation_history;
     DELETE FROM drain_handoff_logs;
@@ -88,6 +89,9 @@ async function resetLiveLedgers(db) {
 }
 
 async function seedCompletedPaperTrade(db, botId, profitPct, mddPct = 1.0, offsetDays = -1, seq = 1) {
+  const order=`paper-buy-${botId}-${seq}-${Math.random()}`;
+  const bot=await db.prepare("SELECT * FROM bots WHERE bot_id=?").get(botId);
+  await registerEntry(db,{mode:"paper",bot,market:"KRW-BTC",order,setup:botId==="bot_10"?"B":null});
   const buyAmount = 100000;
   const profitKrw = Math.round(buyAmount * (profitPct / 100));
   const sellAmount = buyAmount + profitKrw;
@@ -103,7 +107,7 @@ async function seedCompletedPaperTrade(db, botId, profitPct, mddPct = 1.0, offse
   `).run(
     botId,
     "KRW-BTC",
-    `paper-buy-${botId}-${seq}`,
+    order,
     `paper-sell-${botId}-${seq}`,
     100000000,
     "0.00100000",
@@ -652,6 +656,9 @@ async function runTests() {
       ["bot_05", -9000],
       ["bot_05", -9500],
     ]) {
+      const order=`sc8-buy-${bid}-${Math.random()}`;
+      const bot=await db.prepare("SELECT * FROM bots WHERE bot_id=?").get(bid);
+      await registerEntry(db,{mode:"paper",bot,market:"KRW-BTC",order,setup:bid==="bot_10"?"B":null});
       await db
         .prepare(
           `INSERT INTO paper_trades (bot_id, market, buy_order_uuid, sell_order_uuid, buy_price, buy_volume, buy_amount, buy_date, sell_price, sell_volume, sell_amount, sell_date, profit_krw, profit_pct, status)
@@ -659,7 +666,7 @@ async function runTests() {
         )
         .run(
           bid,
-          `sc8-buy-${bid}-${Math.random()}`,
+          order,
           `sc8-sell-${bid}-${Math.random()}`,
           bearRecentTs,
           100000 + pnl,

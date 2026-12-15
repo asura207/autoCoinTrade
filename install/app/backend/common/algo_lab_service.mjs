@@ -23,7 +23,8 @@ import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operation
  *   이중 적용(0.9 × 0.9 = 81%)이나 Draining 봇의 `virtual_krw > 0` 유출이 발생하지 않도록 유지할 것.
  */
 
-import { usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
+import { sampleBlocked } from "./blocked_signals.mjs";
+import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
 // [Antigravity-Doc] 가상거래(Arena) 및 백테스트 공통 기준 상수 (업비트 원화마켓 수수료 0.05%, 최소주문 5,000원, 봇당 초기 시드 100만 원)
@@ -3252,7 +3253,11 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
 
   const bots = await db.prepare("SELECT * FROM bots ORDER BY bot_id ASC").all();
   const allPaperTrades = await db
-    .prepare("SELECT bot_id, status, buy_date, sell_date, profit_krw, buy_reason FROM paper_trades ORDER BY sell_date,id")
+    .prepare(`SELECT t.bot_id,t.status,t.buy_date,t.sell_date,t.profit_krw,t.buy_reason,e.version,e.setup,e.config_snapshot,
+       p.market,p.volume,p.avg_buy_price,p.buy_amount,p.buy_fee
+       FROM paper_trades t JOIN strategy_entries e ON e.mode='paper' AND e.order_uuid=t.buy_order_uuid AND e.bot_id=t.bot_id
+       LEFT JOIN paper_bot_positions p ON p.order_uuid=t.buy_order_uuid AND p.status='OPEN' AND p.bot_id=t.bot_id
+       ORDER BY t.sell_date,t.id`)
     .all();
 
   const tradesByBot = new Map();
@@ -3268,10 +3273,10 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const meta = getBotStrategyMeta(bot.bot_id);
     const rawMdd = Number(bot.paper_mdd_pct);
     const mddPct = Number((Number.isFinite(rawMdd) ? rawMdd : 0).toFixed(2));
-    const botTrades = tradesByBot.get(bot.bot_id) || [];
+    const botTrades = (tradesByBot.get(bot.bot_id) || []).filter(t=>currentEntry(bot,t));
+    const floating = {A:0,B:0,other:0};
 
     let realizedBeforeWindow = 0;
-    let tradesBeforeWindowCount = 0;
     let weeklyRealized = 0;
     let weeklyWins = 0;
     let weeklyLosses = 0;
@@ -3279,6 +3284,11 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const windowCompletedTrades = [];
 
     for (const tr of botTrades) {
+      if (tr.market) {
+        const price=Number(lastPriceMap.get(tr.market)?.trade_price)||Number(tr.avg_buy_price);
+        const key=bot.bot_id==="bot_10" ? setupOf(tr) : "other";
+        floating[key]+=Math.floor(price*Number(tr.volume))-Number(tr.buy_amount)-Number(tr.buy_fee||0);
+      }
       const buyTs = normalizeTimestampForCompare(tr.buy_date);
       const sellTs = normalizeTimestampForCompare(tr.sell_date);
       const closeTs = sellTs || buyTs;
@@ -3299,7 +3309,6 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
           else if (pnl < 0) weeklyLosses++;
         } else {
           realizedBeforeWindow += pnl;
-          tradesBeforeWindowCount++;
         }
       }
     }
@@ -3307,7 +3316,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const safeInitialCap = Math.max(1, Number(s.initial_capital || DEFAULT_PAPER_CAPITAL));
     // 과거 누적 손실로 자본이 0 이하로 내려가도 분모가 1원으로 폭축해 수익률이 +100,000% 폭발하는 이상치 방어
     const baselineEquity = Math.max(Math.floor(safeInitialCap * 0.1), safeInitialCap + realizedBeforeWindow);
-    const unrealizedPnl = Number.isFinite(Number(s.unrealized_profit_krw)) ? Number(s.unrealized_profit_krw) : 0;
+    const unrealizedPnl = floating.A+floating.B+floating.other;
     const weeklyTotalPnl = weeklyRealized + unrealizedPnl;
     const rawWeeklyRet = baselineEquity > 0 ? (weeklyTotalPnl / baselineEquity) * 100 : 0;
     const weeklyReturnPct = Number.isFinite(rawWeeklyRet) ? Number(rawWeeklyRet.toFixed(2)) : 0.0;
@@ -3330,9 +3339,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const curDd = windowPeakEq > 0 ? ((windowPeakEq - endEqWithUnrealized) / windowPeakEq) * 100 : 0;
     if (curDd > periodMddPct) periodMddPct = curDd;
     periodMddPct = Number(periodMddPct.toFixed(2));
-    // 이전 기간 거래가 존재하면 해당 평가 기간 MDD만 사용하고, 전체 거래가 현재 창 내부에 있으면 장중 고점 기반 MDD도 함께 반영
-    const effectiveWindowMddPct = tradesBeforeWindowCount > 0 ? periodMddPct : Math.max(periodMddPct, mddPct);
-
+    // 누적 Arena MDD는 이전 로직도 포함하므로 실전 심사는 현행 버전의 곡선만 사용한다.
     enrichedBots.push({
       ...s,
       name: bot.name,
@@ -3345,9 +3352,10 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       is_running: Number(bot.is_running || 0),
       paper_is_running: Number(bot.paper_is_running ?? 1),
       mdd_pct: mddPct,
-      period_mdd_pct: effectiveWindowMddPct,
+      period_mdd_pct: periodMddPct,
+      version: bot.bot_id==="bot_10" ? null : strategyVersion(bot),
       sample: metrics(windowCompletedTrades,baselineEquity),
-      setups: bot.bot_id==="bot_10" ? setupStats(windowCompletedTrades,safeInitialCap,parseCfg(bot)) : null,
+      setups: bot.bot_id==="bot_10" ? setupStats(windowCompletedTrades,safeInitialCap,parseCfg(bot),floating,bot) : null,
       evaluation_window_days: evaluationDays,
       last_signal_text: bot.paper_status_msg || "시그널 대기 중",
       weekly_realized_krw: Math.floor(weeklyRealized),
@@ -3390,6 +3398,16 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       b.min_trade_bonus = tradeBonus;
       b.rotation_score = Number.isFinite(rawScore) ? Number(rawScore.toFixed(3)) : 0;
       b.evaluation_basis = basis;
+      // 미달 Setup 손실이 통과 Setup의 선출 순위까지 낮추지 않도록 분리한다.
+      if (b.setups) {
+        const best=Object.values(b.setups).filter(v=>!v.reasons.length).sort((x,y)=>y.score-x.score)[0];
+        if (best) {
+          b.rotation_score=Number(best.score.toFixed(3));
+          b.eval_return_pct=best.ret;
+          b.eval_win_rate_pct=best.win_pct;
+          b.eval_mdd_pct=best.mdd;
+        }
+      }
       b.hold_reasons = admission.reasons(b);
       b.live_eligible = b.hold_reasons.length === 0;
     }
@@ -3609,7 +3627,8 @@ export async function runArenaCycle(db, deps) {
     .all();
   const heldMarkets = heldRows.map((r) => r.market);
   const tracking = await db.prepare(`SELECT market FROM trades WHERE status='HOLDING' OR sell_date>=?
-    UNION SELECT market FROM paper_trades WHERE sell_date>=?`).all(kst(Date.now()-242*60000),kst(Date.now()-242*60000));
+    UNION SELECT market FROM paper_trades WHERE sell_date>=?
+    UNION SELECT market FROM blocked_signals WHERE at_ms>=?`).all(kst(Date.now()-242*60000),kst(Date.now()-242*60000),Date.now()-242*60000);
   const markets = [...new Set([...universe,...heldMarkets])];
   const sampleMarkets=[...new Set([...markets,...tracking.map(t=>t.market)])];
   const tickerMap = await deps.fetchTickersMap(sampleMarkets);
@@ -3618,6 +3637,7 @@ export async function runArenaCycle(db, deps) {
     return { ok: false, message: lastCycleSummary };
   }
   lastPriceMap = tickerMap;
+  await sampleBlocked(db,tickerMap).catch(e=>console.warn("[Blocked samples]",e.message));
   await sampleTrades(db,tickerMap).catch(e=>console.warn("[Strategy samples]",e.message));
 
   const mdMap = new Map();

@@ -1,9 +1,43 @@
 import { readPolicy, paperWeight } from "./operations_monitor.mjs";
 // 주문 선점과 로테이션에서 같은 기준을 사용한다. 원화 손익은 수수료 포함 원장 기준.
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { ensureBlockedSignals } from "./blocked_signals.mjs";
 
-const release = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url))).version;
+// 주문 로직을 변경할 때 해당 봇 또는 Setup의 기준 버전만 갱신한다.
+// 0.0.44는 현행 로직의 기존 원장과 연결하기 위한 기준이며 앱 릴리스와 독립적이다.
+const revisions = {
+  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.44", bot_04:"0.0.44", bot_05:"0.0.44",
+  bot_06:"0.0.44", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.44",
+  bot_10:{ A:"0.0.44", B:"0.0.44" }
+};
+const snapshot = bot => JSON.stringify([bot.config_json ?? JSON.stringify(bot.config||{}),bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);
+const digest = value => createHash("sha256").update(value).digest("hex").slice(0,10);
+
+export function strategyVersion(bot,setup) {
+  const revision=revisions[bot.bot_id];
+  if (!revision || (bot.bot_id==="bot_10" && !["A","B"].includes(setup))) return "unclassified";
+  const config=snapshot(bot);
+  if (bot.bot_id!=="bot_10") return revision+"-"+digest(config);
+  const [raw,...common]=JSON.parse(config);
+  const params=JSON.parse(raw);
+  // 상대 전략 전용 파라미터 변경으로 검증 이력이 초기화되지 않도록 분리한다.
+  const other=setup==="A" ? /^(setup_b_|rvol_dip$|vwap_gap)/ : /^(setup_a_|rvol_breakout|max_vwap_breakout_gap_pct$)/;
+  const values=Object.keys(params).sort().filter(k=>!other.test(k)).map(k=>[k,params[k]]);
+  return revision[setup]+"-"+setup+"-"+digest(JSON.stringify([values,...common]));
+}
+
+export function currentEntry(bot,t) {
+  const setup=setupOf(t);
+  if (!t.version || (bot.bot_id==="bot_10" && !["A","B"].includes(setup))) return false;
+  if (t.version===strategyVersion(bot,setup)) return true;
+  // 분리 전의 0.0.44 기록은 당시 전체 설정 해시와 해당 Setup 설정을 모두 검증한다.
+  if (bot.bot_id!=="bot_10" || !t.config_snapshot || t.version!=="0.0.44-"+digest(t.config_snapshot)
+      || revisions.bot_10[setup]!=="0.0.44") return false;
+  try {
+    const [config_json,stop_loss_pct,take_profit_pct,min_volume_krw]=JSON.parse(t.config_snapshot);
+    return strategyVersion({bot_id:bot.bot_id,config_json,stop_loss_pct,take_profit_pct,min_volume_krw},setup)===strategyVersion(bot,setup);
+  } catch { return false; }
+}
 export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6 });
 export const kst = (ms = Date.now()) => new Date(ms + 9*3600000).toISOString().slice(0,19).replace("T"," ");
 const timestamp = s => Date.parse(String(s).replace(" ","T") + "+09:00");
@@ -11,6 +45,7 @@ const round = x => Math.round(x*10000)/10000;
 export const setupOf = t => t.setup || /Setup ([AB])/.exec(t.buy_reason || "")?.[1] || null;
 
 export async function ensureStrategyTables(db) {
+  await ensureBlockedSignals(db);
   await db.exec(`
     CREATE TABLE IF NOT EXISTS strategy_entries (
       entry_key TEXT PRIMARY KEY, mode TEXT NOT NULL, order_uuid TEXT, bot_id TEXT NOT NULL,
@@ -51,13 +86,16 @@ export function admissionReasons(s, ret, mdd, score) {
   return reasons;
 }
 
-export function setupStats(rows, initial, cfg) {
+export function setupStats(rows, initial, cfg, open={}, bot=null) {
   return Object.fromEntries(["A","B"].map(key=>{
     const s=metrics(rows.filter(t=>setupOf(t)===key),initial);
-    const ret=100*s.pnl/initial;
-    const reasons=admissionReasons(s,ret,s.mdd,ret-s.mdd*0.5+s.win_pct*0.05+(s.count>=5?1:0));
+    const floating=open[key]||0;
+    const ret=100*(s.pnl+floating)/initial;
+    if (floating<0) s.mdd=Math.max(s.mdd,metrics([...rows.filter(t=>setupOf(t)===key),{profit_krw:floating}],initial).mdd);
+    const score=ret-s.mdd*0.5+s.win_pct*0.05+(s.count>=5?1:0);
+    const reasons=admissionReasons(s,ret,s.mdd,score);
     if (cfg["setup_"+key.toLowerCase()+"_enabled"]===false) reasons.push("설정에서 비활성");
-    return [key,{ ...s,reasons }];
+    return [key,{ ...s,ret,score,reasons,version:bot ? strategyVersion(bot,key) : null }];
   }));
 }
 
@@ -78,9 +116,16 @@ export async function usedTransition(db, mode, market, setup) {
 
 export const admission = {
   // 테스트에서는 기존 자산 분배·주문 경합 검증을 위해 이 경계만 모킹한다.
-  reasons(bot) {
-    const reasons=admissionReasons(bot.sample,bot.weekly_return_pct,bot.period_mdd_pct,bot.rotation_score);
-    if (bot.setups && Object.values(bot.setups).every(v=>v.reasons.length)) reasons.push("Setup A/B 모두 보류");
+  reasons(bot, setup) {
+    if (!bot.setups) return admissionReasons(bot.sample,bot.weekly_return_pct,bot.period_mdd_pct,bot.rotation_score);
+    if (setup!==undefined) {
+      const item=["A","B"].includes(setup) ? bot.setups[setup] : null;
+      if (!item) return ["Setup 판별 불가"];
+      return item.reasons.map(reason=>"Setup "+setup+" "+reason);
+    }
+    const reasons=[];
+    if (!(bot.period_mdd_pct<=limits.maxMdd)) reasons.push("봇 전체 MDD 8% 초과");
+    if (Object.values(bot.setups).every(v=>v.reasons.length)) reasons.push("Setup A/B 모두 보류");
     return reasons;
   },
   async check(db,bot,market,amount,setup,evaluation) {
@@ -93,8 +138,9 @@ export const admission = {
     if (bot.bot_id==="bot_02" && await usedTransition(db,"live",market,setup))
       return "SuperTrend 전환 정보 누락 또는 동일 신호 체결 완료";
     if (bot.bot_id==="bot_10") {
-      const item=b.setups?.[setup];
-      if (!item || item.reasons.length) return "Setup "+(setup||"?")+" "+(item?.reasons.join(", ") || "판별 불가");
+      if (!b.setups) return "Setup 성과 확인 불가";
+      const reasons=admission.reasons(b,setup??null);
+      if (reasons.length) return reasons.join(", ");
       const regime=await db.prepare("SELECT market_regime FROM market_regime_filter WHERE id=1").get();
       if (["CRASH","HIGH_VOLATILITY_SHOCK"].includes(regime?.market_regime) ||
           (setup==="A" && regime?.market_regime==="BEAR")) return "시장 국면과 Setup 불일치";
@@ -158,8 +204,8 @@ export async function gridState(db,mode,market,held) {
 }
 
 export async function registerEntry(db,{mode,bot,market,order=null,key=order,setup=null,grid=null}) {
-  const config=JSON.stringify([bot.config_json,bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);
-  const version=release+"-"+createHash("sha256").update(config).digest("hex").slice(0,10);
+  const config=snapshot(bot);
+  const version=strategyVersion(bot,setup);
   await db.prepare(`INSERT INTO strategy_entries (entry_key,mode,order_uuid,bot_id,market,setup,version,config_snapshot,cycle_id,leg)
     VALUES (?,?,?,?,?,?,?,?,?,?)`).run(key,mode,order,bot.bot_id,market,setup,version,config,grid?.cycle??null,grid?grid.count+1:null);
 }

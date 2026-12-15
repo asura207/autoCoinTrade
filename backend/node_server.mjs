@@ -33,8 +33,9 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
-import { usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
+import { admission, usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -4328,10 +4329,10 @@ const server = http.createServer(async (req, res) => {
     // 실전 주문 가드레일(리스/Kill-Switch/주문 속도 제한) 현황 조회 및 비상 정지 상태 수동 해제
     if (pathname === "/api/strategy/report" && req.method === "GET") {
       const evaluation = await evaluateWeeklyStrategyChampions(db);
-      const bots = evaluation.bots.map(({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
-        ({bot_id,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live}));
+      const bots = evaluation.bots.map(({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
+        ({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live}));
       return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db),
-        operations:await operationsReport(db)});
+        blocked:await blockedReport(db),operations:await operationsReport(db)});
     }
     if (pathname === "/api/guardrail/status" && req.method === "GET") {
       const status = await getLiveGuardrailStatusPayload();
@@ -6777,6 +6778,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       nowKSTString(),
       bot.bot_id
     );
+    await options?.onBuyBlocked?.("AI 전역 매수 차단");
     return false;
   }
   if (!hasNegativeLiveBalance && isBotBlocked) {
@@ -6788,6 +6790,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       nowKSTString(),
       bot.bot_id
     );
+    await options?.onBuyBlocked?.("AI 봇 차단");
     return false;
   }
   if (!hasNegativeLiveBalance && isBlacklisted) {
@@ -6800,6 +6803,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       bot.bot_id
     );
     markBotDiagnosticStatus(bot.bot_id);
+    await options?.onBuyBlocked?.("AI 블랙리스트");
     return false;
   }
 
@@ -6858,6 +6862,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       bot.bot_id
     );
     markBotDiagnosticStatus(bot.bot_id);
+    await options?.onBuyBlocked?.("호가 데이터 없음");
     return false;
   }
   if (!hasNegativeLiveBalance && candidateOrderbook) {
@@ -6880,6 +6885,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
         bot.bot_id
       );
       markBotDiagnosticStatus(bot.bot_id);
+      await options?.onBuyBlocked?.(obQuality.reason);
       return false;
     }
   }
@@ -6974,6 +6980,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
     : await fetchUpbitBestBidPrice(market, currentPrice);
   if (!bestBidPrice || bestBidPrice <= 0) {
     console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] 유효한 매수 1호가 조회 실패 (bestBidPrice=${bestBidPrice})`);
+    await options?.onBuyBlocked?.("매수 호가 조회 실패");
     return false;
   }
 
@@ -7019,6 +7026,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
     console.warn(
       `[LiveBuySkip][${bot.bot_id}][${normMkt}] 가드레일 선점 차단 (${claim?.code || "UNKNOWN"}): ${claim?.reason || ""}`
     );
+    await options?.onBuyBlocked?.(claim?.reason||claim?.code||"주문 선점 실패");
     return false;
   }
 
@@ -9154,10 +9162,10 @@ export async function runLiveTradingBotsCycle(options = {}) {
       }
 
       const evaluated=(await evaluateWeeklyStrategyChampions(db)).by_bot_id[bot.bot_id];
+      // 실전 심사 보류 중에도 동일한 실전 지표로 신호를 관측한다.
+      const holds=[];
       if (!evaluated?.live_eligible) {
-        await db.prepare("UPDATE bots SET last_status_msg=?, updated_at=? WHERE bot_id=?")
-          .run("[진입 보류] "+(evaluated?.hold_reasons.join(", ")||"성과 확인 불가"),now,bot.bot_id);
-        continue;
+        holds.push("[진입 보류] "+(evaluated?.hold_reasons.join(", ")||"성과 확인 불가"));
       }
       // [최소 주문금액(5,050원) 미달 자금 복원 대기 상태] 주문 거절 반복 없이 대기 후 복원 즉시 자동 매수 재개
       const availForNewBuy = Number(refreshedBot.virtual_krw || 0);
@@ -9166,12 +9174,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           remainingOpenCount > 0
             ? `실시간 감시 중 (${remainingOpenCount}건 보유 · 추가 매수 가용 ${Math.floor(availForNewBuy).toLocaleString("ko-KR")}원 < 5,050원)`
             : `[⏳ 자금 복원 대기 중] 가용 ${Math.floor(availForNewBuy).toLocaleString("ko-KR")}원 (< 5,050원) · 기존 탈락 봇 청산 시 자동 매수 개시`;
-        await db.prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-          waitMsg,
-          now,
-          bot.bot_id
-        );
-        continue;
+        holds.push(waitMsg);
       }
 
       const heldSet = new Set((refreshedBot.open_positions || []).map((p) => p.market));
@@ -9193,11 +9196,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
       const lossLimit = allocatedCap > 0 ? -Math.floor(allocatedCap * 0.04) : -40000;
       if (allocatedCap > 0 && dailyProfit <= lossLimit) {
         const cbMsg = `[서킷 브레이커 발동] 당일 실현 손실(${dailyProfit.toLocaleString("ko-KR")}원 / -4.0% 한도 도달)로 자정까지 신규 매수 일시 차단`;
-        await db.prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-          cbMsg,
-          now,
-          bot.bot_id
-        );
+        holds.push(cbMsg);
         const todayKey = `${bot.bot_id}|${todayDateString()}`;
         if (!circuitBreakerNotifiedDateMap.has(todayKey)) {
           circuitBreakerNotifiedDateMap.set(todayKey, true);
@@ -9213,7 +9212,6 @@ export async function runLiveTradingBotsCycle(options = {}) {
             { webPushBroadcastFn: broadcastWebPushNotification }
           ).catch(() => {});
         }
-        continue;
       }
 
       // [듀얼 AI 동적 매수 게이트웨이] final_risk_alert / HALT_NEW_BUYS / bot_overrides[bot_id] === 'BLOCK' 확인
@@ -9230,12 +9228,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           remainingOpenCount > 0
             ? `🟡 AI 장세 필터(${regimeInfo.finalAction})로 신규 진입 보류(보유 포지션 ${remainingOpenCount}건 정상 감시)`
             : `🟡 AI 장세 필터(${regimeInfo.finalAction})로 신규 진입 보류: ${regimeInfo.reason}`;
-        await db.prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-          msg,
-          now,
-          bot.bot_id
-        );
-        continue;
+        holds.push(msg);
       }
 
       const botOverrides = regimeInfo.botOverrides || {};
@@ -9246,12 +9239,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           remainingOpenCount > 0
             ? `AI 장세 필터에 의해 신규 진입 보류(보유 포지션 ${remainingOpenCount}건 정상 감시)`
             : "AI 장세 필터에 의해 신규 진입 보류(보유 포지션은 정상 감시)";
-        await db.prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?").run(
-          blockMsg,
-          now,
-          bot.bot_id
-        );
-        continue;
+        holds.push(blockMsg);
       }
 
       const blacklistSet = new Set(
@@ -9264,10 +9252,14 @@ export async function runLiveTradingBotsCycle(options = {}) {
           .map((p) => p.market)
       );
 
-      // 2) 신규 매수 시그널 탐색 (블랙리스트 코인 제외, 역추세 봇은 대장주·반등강도 순 우선 탐색)
-      liveScan.aiBlocked=allMarkets.filter(m=>blacklistSet.has(m)).length;
+      // 2) 신규 매수 시그널 탐색 (블랙리스트는 관측만 수행, 역추세 봇은 대장주·반등강도 순 우선 탐색)
+      if (!liveScan.aiBlocked) liveScan.aiBlocked=allMarkets.filter(m=>blacklistSet.has(m)).length;
+      if (holds.length) {
+        await db.prepare("UPDATE bots SET last_status_msg=?, updated_at=? WHERE bot_id=?")
+          .run(holds.join(" · "),now,bot.bot_id);
+      }
+      liveScan.blocked=0;
       let candidates = allMarkets.filter((m) => {
-        if (blacklistSet.has(String(m).toUpperCase())) return false;
         const tk = tickerMap.get(m);
         return tk && Number(tk.acc_trade_price_24h || 0) >= minVol && mdMap.get(m);
       });
@@ -9282,7 +9274,6 @@ export async function runLiveTradingBotsCycle(options = {}) {
       let actionMsg = "";
       for (const mkt of candidates) {
         if (heldSet.has(mkt) && bot.bot_id !== "bot_06" && bot.bot_id !== "bot_10") continue;
-        if (!heldSet.has(mkt) && heldSet.size >= maxPositions) continue;
 
         const md = mdMap.get(mkt);
         const held = (refreshedBot.open_positions || []).filter((p) => p.market === mkt);
@@ -9303,10 +9294,27 @@ export async function runLiveTradingBotsCycle(options = {}) {
         liveScan.evaluated++;
         if (sig.signal === "BUY") {
           liveScan.signals++;
+          const setup=evaluated?.setups?.[sig.setup];
+          const block=async reason=>{
+            liveScan.blocked++;
+            await recordBlocked(db,{
+              bot_id:bot.bot_id,market:mkt,version:setup?.version||evaluated?.version,
+              setup:sig.setup,price:Number(md.price),reason,signal_reason:sig.reason
+            }).catch(e=>console.warn("[Blocked signal]",e.message));
+          };
+          const reasons=[...holds];
+          if (blacklistSet.has(String(mkt).toUpperCase())) reasons.push("AI 블랙리스트");
+          if (!heldSet.has(mkt) && heldSet.size>=maxPositions) reasons.push("보유 종목 한도");
+          if (evaluated?.setups) reasons.push(...admission.reasons(evaluated,sig.setup??null));
+          if (reasons.length) {
+            await block(reasons.join(" · "));
+            continue;
+          }
           const isDipEntry = isDipReversionPositionOrSignal(bot.bot_id, sig);
           // 동시 역추세(Setup B / bot_05) 신규 종목 1개 집중 제한 (이미 보유 중인 종목의 2차 분할 매수는 허용)
           if (held.length === 0 && isDipEntry && openDipMarkets.size >= 1 && !openDipMarkets.has(mkt)) {
             const activeDipMkt = Array.from(openDipMarkets)[0];
+            await block("동시 역추세 진입 제한 "+activeDipMkt);
             await db
               .prepare("UPDATE bots SET last_status_msg = ?, updated_at = ? WHERE bot_id = ?")
               .run(
@@ -9332,6 +9340,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
               isDipEntry,
             });
             if (!paceCheck.ok) {
+              await block("속도제어 "+paceCheck.code+" "+paceCheck.reason);
               const throttleKey = `${bot.bot_id}|${mkt}|${paceCheck.code}`;
               const lastLogMs = livePaceSkipLogMap.get(throttleKey) || 0;
               if (Date.now() - lastLogMs >= 60 * 1000) {
@@ -9360,6 +9369,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
             liveScan.orders++;
             const ok = await executeBotBuyOrder(refreshedBot, mkt, orderKrw, md.price, sig.reason, {
               ...sellOpts,
+              onBuyBlocked:block,
               setup: sig.setup || null,
               stepIndex: held.length + 1,
               gridSafe: Boolean(grid && !btcContext.isWaterfallDump),
@@ -9373,6 +9383,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
               break;
             }
           } else {
+            await block("최소주문 미달");
             const minOrderMsg = `[최소주문 미달] ${mkt} 가용 원화 부족으로 최소안전주문(5,250원) 미달 (가용 ${Number(refreshedBot.virtual_krw || 0).toLocaleString("ko-KR")}원)`;
             console.warn(
               `[LiveBuySkip][${bot.bot_id}][${mkt}] 가용 원화 부족으로 최소안전주문(5,250원) 미달 (virtual_krw=${refreshedBot.virtual_krw}, mult=${regimeInfo.multiplier})`
@@ -9387,7 +9398,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
         }
       }
 
-      if (!actionMsg) {
+      if (!actionMsg && !holds.length) {
         const postBotRow = await db.prepare("SELECT is_running, last_status_msg, updated_at FROM bots WHERE bot_id = ?").get(bot.bot_id);
         const postMsg = String(postBotRow?.last_status_msg || "");
         const isHardPreservedMsg = postMsg.includes("가드레일") || postMsg.includes("타임아웃 정산");

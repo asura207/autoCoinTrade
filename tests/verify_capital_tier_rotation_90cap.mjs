@@ -1,4 +1,4 @@
-import { admission } from "../backend/common/strategy_risk.mjs";
+import { admission, registerEntry } from "../backend/common/strategy_risk.mjs";
 // 성과 적격성은 verify_strategy_risk.mjs에서 검증하고 여기서는 주문·배분 시나리오를 격리한다.
 admission.reasons = () => [];
 import assert from "node:assert/strict";
@@ -67,6 +67,7 @@ async function resetTestDb(db, totalEquityKrw = 1000000) {
     DELETE FROM bot_positions;
     DELETE FROM trades;
     DELETE FROM paper_bot_positions;
+    DELETE FROM strategy_entries WHERE mode='paper';
     DELETE FROM paper_trades;
     DELETE FROM auto_rotation_history;
     DELETE FROM drain_handoff_logs;
@@ -114,6 +115,9 @@ async function resetTestDb(db, totalEquityKrw = 1000000) {
 }
 
 async function seedCompletedPaperTrade(db, botId, profitPct, seq = 1) {
+  const order=`paper-buy-${botId}-${seq}-${Math.random()}`;
+  const bot=await db.prepare("SELECT * FROM bots WHERE bot_id=?").get(botId);
+  await registerEntry(db,{mode:"paper",bot,market:"KRW-BTC",order,setup:botId==="bot_10"?"B":null});
   const buyAmount = 100000;
   const profitKrw = Math.round(buyAmount * (profitPct / 100));
   const sellAmount = buyAmount + profitKrw;
@@ -130,7 +134,7 @@ async function seedCompletedPaperTrade(db, botId, profitPct, seq = 1) {
     )
     .run(
       botId,
-      `paper-buy-${botId}-${seq}-${Date.now()}`,
+      order,
       `paper-sell-${botId}-${seq}-${Date.now()}`,
       buyAmount,
       buyDate,
