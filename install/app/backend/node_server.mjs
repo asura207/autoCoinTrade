@@ -198,7 +198,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.51";
+let APP_VERSION = "0.0.52";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -3551,8 +3551,8 @@ function serveStatic(req, res, pathname) {
 }
 
 const codexReports=createCodexReports({
-  notify: date=>dispatchMultiChannelNotification(getDb(),{
-    eventType:"CODEX_REPORT",text:date+" 분석이 완료되었습니다. 일별 점검 메뉴에서 확인하세요."
+  notify: (date,provider)=>dispatchMultiChannelNotification(getDb(),{
+    eventType:"CODEX_REPORT",provider,text:date+" "+provider+" 분석이 완료되었습니다. 일별 점검 메뉴에서 확인하세요."
   },{webPushBroadcastFn:payload=>broadcastWebPushNotification({...payload,data:{url:"/?menu=reviews"}})})
 });
 
@@ -4337,18 +4337,22 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/strategy/codex") {
       res.setHeader("Cache-Control","no-store");
-      if(req.method==="GET") return sendJson(res,200,await codexReports.list(db,parsedUrl.searchParams.get("day")||""));
+      if(req.method==="GET") {
+        const provider=parsedUrl.searchParams.get("provider")??"codex";
+        if(!["codex","antigravity"].includes(provider)) return sendJson(res,400,{error:"지원하지 않는 분석 도구입니다."});
+        return sendJson(res,200,await codexReports.list(db,parsedUrl.searchParams.get("day")||"",provider));
+      }
       if(req.method!=="POST") return sendJson(res,405,{error:"지원하지 않는 요청입니다."});
       if(req.headers["x-review-action"]!=="codex" || !/^application\/json\b/i.test(req.headers["content-type"]||"") ||
          req.headers["sec-fetch-site"]==="cross-site") return sendJson(res,403,{error:"웹 메뉴에서 요청하세요."});
       try {
         const body=await readJsonBody(req,8192);
         if(body?.action==="schedule") {
-          await codexReports.settings(db,body.enabled);
+          await codexReports.settings(db,body.enabled,body.provider);
           return sendJson(res,200,{ok:true});
         }
         if(body?.action!=="analyze") return sendJson(res,400,{error:"요청 형식을 확인해 주세요."});
-        const {id}=await codexReports.start(db,body.day,body.question,false,body.parentId);
+        const {id}=await codexReports.start(db,body.day,body.question,false,body.parentId,body.provider);
         return sendJson(res,202,{id});
       } catch(err) {
         return sendJson(res,err.publicStatus||err.statusCode||500,{error:err.publicStatus?err.message:"분석 요청 처리 실패"});

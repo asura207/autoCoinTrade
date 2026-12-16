@@ -30,20 +30,55 @@ export async function analysisInput(record, previous, question) {
   ].join("\n");
 }
 
-export async function runCodex(input,signal) {
-  const cwd=await mkdtemp(join(tmpdir(),"coin-report-"));
-  try {
-    await writeFile(join(cwd,"schema.json"),JSON.stringify(schema),{mode:0o600});
-    const args=["exec","--ignore-user-config","--ignore-rules","--ephemeral","--skip-git-repo-check",
+export function runCodex(input,signal) {
+  return runCli("codex",input,signal);
+}
+
+export function runAntigravity(input,signal) {
+  return runCli("agy",input,signal);
+}
+
+function codexArgs() {
+  return ["exec","--ignore-user-config","--ignore-rules","--ephemeral","--skip-git-repo-check",
       "--sandbox","read-only","-c",'approval_policy="never"',"-c",'web_search="disabled"',
       ...["shell_tool","unified_exec","apps","plugins","hooks","browser_use","computer_use","multi_agent"]
         .flatMap(name=>["--disable",name]),
       "--output-schema","schema.json","--json","-"];
+}
+
+function antigravityArgs() {
+  const settings={
+    agentMode:"plan", toolPermission:"strict",
+    permissions:{deny:["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}
+  };
+  return ["--sandbox","--settings",JSON.stringify(settings),"--disable-slash-commands",
+    "--input-format","stream-json","--output-format","stream-json",
+    "--json-schema",JSON.stringify(schema),"--print-timeout","295s","-p",""];
+}
+
+function parseAnswer(events,agy) {
+  if(agy) {
+    const result=events.findLast(e=>e.event==="result")?.result;
+    if(result?.status!=="SUCCESS" || !result.structured_output) throw Error("response");
+    return result.structured_output;
+  }
+  const message=events.findLast(e=>e.type==="item.completed" && e.item?.type==="agent_message" &&
+      (!e.item.phase || e.item.phase==="final_answer"));
+  if (!message || !events.some(e=>e.type==="turn.completed")) throw Error("response");
+  return JSON.parse(message.item.text);
+}
+
+async function runCli(command,input,signal) {
+  const agy=command==="agy";
+  const cwd=await mkdtemp(join(tmpdir(),"coin-report-"));
+  try {
+    if(!agy) await writeFile(join(cwd,"schema.json"),JSON.stringify(schema),{mode:0o600});
+    const args=agy?antigravityArgs():codexArgs();
     // 로그인은 CLI가 처리한다. 서버 환경변수나 인증 파일 내용을 프롬프트로 넘기지 않는다.
     const env={HOME:homedir(),PATH:process.env.PATH,LANG:"C.UTF-8"};
-    if (process.env.CODEX_HOME) env.CODEX_HOME=process.env.CODEX_HOME;
+    if (!agy && process.env.CODEX_HOME) env.CODEX_HOME=process.env.CODEX_HOME;
     const output=await new Promise((resolve,reject)=>{
-      const child=spawn("codex",args,{cwd,env,signal,timeout:300000,killSignal:"SIGKILL",
+      const child=spawn(command,args,{cwd,env,signal,timeout:300000,killSignal:"SIGKILL",
         windowsHide:true,stdio:["pipe","pipe","ignore"]});
       let raw="";
       child.stdout.setEncoding("utf8");
@@ -58,13 +93,11 @@ export async function runCodex(input,signal) {
         resolve(raw);
       });
       child.stdin.on("error",()=>{});
-      child.stdin.end(input);
+      // 단일 JSON 이벤트만 보내 질문 안의 줄바꿈도 같은 요청에 포함한다.
+      child.stdin.end(agy ? JSON.stringify({event:"user",message:{content:input}})+"\n" : input);
     });
-    const events=output.trim().split("\n").map(line=>JSON.parse(line));
-    const message=events.findLast(e=>e.type==="item.completed" && e.item?.type==="agent_message" &&
-      (!e.item.phase || e.item.phase==="final_answer"));
-    if (!message || !events.some(e=>e.type==="turn.completed")) throw Error("response");
-    const answer=JSON.parse(message.item.text);
+    const events=output.trim().split("\n").filter(Boolean).map(line=>JSON.parse(line));
+    const answer=parseAnswer(events,agy);
     for(const key of schema.required) {
       if(typeof answer[key]!=="string" || !answer[key].trim() || answer[key].length>12000) throw Error("response");
     }

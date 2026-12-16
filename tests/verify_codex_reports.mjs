@@ -7,6 +7,14 @@ import {dispatchMultiChannelNotification} from "../backend/common/notification_h
 let now=Date.parse("2026-12-16T11:20:00+09:00");
 const db=new Database(":memory:");
 await ensureReviews(db);
+// 기존 배포본과 같은 스키마에서 시작해 저장된 예약과 리포트를 보존하는지 확인한다.
+db.exec(`CREATE TABLE codex_reports(id TEXT PRIMARY KEY, review_day TEXT NOT NULL,kind TEXT NOT NULL,
+  question TEXT NOT NULL,started_ms BIGINT NOT NULL,finished_ms BIGINT,status TEXT NOT NULL,
+  report TEXT,prompt TEXT,error TEXT,delivery TEXT,slot INTEGER UNIQUE,auto_day TEXT UNIQUE);
+  INSERT INTO codex_reports(id,review_day,kind,question,started_ms,status,report)
+    VALUES('old','2026-12-15','manual','',1,'done','legacy-codex-only');
+  CREATE TABLE codex_schedule(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL,first_day TEXT NOT NULL);
+  INSERT INTO codex_schedule VALUES(1,1,'2026-12-17');`);
 await ensureCodexReports(db,now);
 for(const day of ["2026-12-16","2026-12-17","2026-12-18"]) {
   db.prepare("INSERT INTO strategy_reviews VALUES(?,?,?,?)").run(day,day+" 09:00:00",
@@ -76,5 +84,39 @@ assert.equal((await reports.list(db,day)).items[0].status,"failed");
 const muted=await dispatchMultiChannelNotification(db,{eventType:"CODEX_REPORT",text:"완료"},
   {settingsOverride:{notify_daily_report:false}});
 assert.equal(muted.skipped,true);
+const cliCalls=[],deliveries=[];
+const split=createCodexReports({
+  clock:()=>now,
+  run:async input=>{cliCalls.push(input);return {report:"codex-only",prompt:"C"};},
+  agy:async input=>{cliCalls.push(input);return {report:"agy-only",prompt:"A"};},
+  notify:async(date,name)=>{deliveries.push(name);return {channels:{}};}
+});
+assert.equal((await split.list(db,"2026-12-15")).items[0].provider,"codex");
+assert.equal((await split.list(db,"2026-12-15","antigravity")).items.length,0);
+assert.equal((await split.list(db,day)).scheduledProvider,"codex");
+await assert.rejects(split.start(db,day,"",false,null,"unknown"),/분석 도구/);
+await assert.rejects(split.settings(db,true,"unknown"),/분석 도구/);
+now+=20000;
+await (await split.start(db,day,"",false,null,"antigravity")).task;
+assert.doesNotMatch(cliCalls[0],/legacy-codex-only|답변 1/);
+const a=(await split.list(db,day,"antigravity")).items[0];
+assert.equal(a.report,"agy-only");
+await assert.rejects(split.start(db,day,"test",false,item.id,"antigravity"),/먼저/);
+await (await split.start(db,day,"이유",false,a.id,"antigravity")).task;
+assert.match(cliCalls[1],/agy-only/);
+await (await split.start(db,day)).task;
+assert.doesNotMatch(cliCalls[2],/agy-only/);
+assert.deepEqual(deliveries,["Antigravity","Antigravity","Codex"]);
+await split.settings(db,true,"antigravity");
+now+=86400000;
+const nextDay="2026-12-19";
+db.prepare("INSERT INTO strategy_reviews VALUES(?,?,?,?)").run(nextDay,nextDay+" 09:00:00",JSON.stringify({healthy:true,rows:[],daily:{}}),"");
+await (await split.start(db,nextDay)).task;
+await split.scheduled(db);
+for(let i=0;i<100 && (await split.list(db,nextDay)).busy;i++) await new Promise(r=>setTimeout(r,5));
+await split.scheduled(db);
+assert.equal((await split.list(db,nextDay,"antigravity")).items.length,1);
+assert.equal((await split.list(db,nextDay,"antigravity")).items[0].kind,"auto");
+assert.equal(deliveries.at(-1),"Antigravity");
 db.close();
 console.log("PASS Codex daily, followup, notifications, lock, privacy and recovery");

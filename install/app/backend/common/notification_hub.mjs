@@ -390,7 +390,7 @@ export function formatNotificationMessage(eventType, data = {}) {
         text: `🏆 [주간 TOP 1 로테이션]\n${data.summary_text || "전략군별 챔피언 봇 선출 및 자금 재배분이 완료되었습니다."}`,
       };
     case "CODEX_REPORT":
-      return { title:"Codex 분석 완료", text:data.text };
+      return { title:(data.provider||"Codex")+" 분석 완료", text:data.text };
     case "STRATEGY_REVIEW":
       return { title:"자동매매 단계 검토", text:data.text };
     case "DAILY_SUMMARY":

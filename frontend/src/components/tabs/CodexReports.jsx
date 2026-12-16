@@ -27,7 +27,24 @@ function CopyText({text,label}) {
   </div>;
 }
 
+const tools={codex:"Codex",antigravity:"Antigravity CLI"};
+
 export default function CodexReports({day}) {
+  const [provider,setProvider]=useState(()=>sessionStorage.getItem("reviewProvider")==="antigravity"?"antigravity":"codex");
+  return <section className="card codex-panel">
+    <div className="review-line">
+      <h3>AI 분석 리포트</h3>
+      <div className="review-providers" role="group" aria-label="분석 도구">
+        {Object.entries(tools).map(([id,name])=><button key={id} type="button" aria-pressed={id===provider}
+          onClick={()=>{sessionStorage.setItem("reviewProvider",id);setProvider(id);}}>{name}</button>)}
+      </div>
+    </div>
+    <ProviderReport key={provider} day={day} provider={provider}/>
+  </section>;
+}
+
+function ProviderReport({day,provider}) {
+  const name=tools[provider];
   const [data,setData]=useState(null);
   const [selected,setSelected]=useState("");
   const [question,setQuestion]=useState("");
@@ -41,7 +58,7 @@ export default function CodexReports({day}) {
     async function load() {
       let wait=30000;
       try {
-        const res=await fetch(endpoint+"?day="+encodeURIComponent(day),{signal:controller.signal,cache:"no-store"});
+        const res=await fetch(endpoint+"?day="+encodeURIComponent(day)+"&provider="+provider,{signal:controller.signal,cache:"no-store"});
         if(!res.ok) throw Error();
         const next=await res.json();
         if(controller.signal.aborted) return;
@@ -53,46 +70,50 @@ export default function CodexReports({day}) {
     }
     load();
     return ()=>{controller.abort();clearTimeout(timer);};
-  },[day,refresh]);
+  },[day,provider,refresh]);
 
   async function submit(body) {
     setPending(true);
     setError("");
     try {
       const res=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Review-Action":"codex"},
-        body:JSON.stringify({...body,day})});
+        body:JSON.stringify({provider,...body,day})});
       const next=await res.json();
       if(!res.ok) { setError(next.error||"요청 실패");return; }
       if(next.id) {
         setSelected("");
         setQuestion("");
-        setData(old=>({...old,busy:day}));
+        setData(old=>({...old,busy:day,busyProvider:provider}));
       }
     } catch { setError("서버 응답을 확인할 수 없습니다. 처리 내역을 확인하세요."); }
     finally {setPending(false);setRefresh(n=>n+1);}
   }
   const current=data?.items.find(item=>item.id===selected)||data?.items[0];
   const locked=pending||!data||!!data.busy||offline||!data.remaining;
-  return <section className="card codex-panel">
+  return <>
+    <p>선택일 및 직전 점검 수치, {name}의 이전 답변, fix.md와 심사 코드 일부를 {name}에 전송합니다. 읽기 전용 분석이며 해당 계정의 사용량을 소모합니다.</p>
     <div className="review-line">
-      <h3>Codex 분석 리포트</h3>
       <button className="review-copy" disabled={locked} onClick={()=>submit({action:"analyze"})}>
-        {data?.busy===day?"분석 중…":current?"Codex 재분석":"Codex 분석 요청"}
+        {data?.busy===day && data.busyProvider===provider?"분석 중…":name+(current?" 재분석":" 분석 요청")}
       </button>
+      {data && <small>오늘 수동 요청 {data.remaining} / {data.limit}건 남음 · 두 도구 합산</small>}
     </div>
-    <p>선택일 점검 수치, 이전 점검과 답변, fix.md 및 심사 코드 일부를 Codex에 보냅니다. 분석은 읽기 전용이며 계정 사용량을 소모합니다.</p>
     {offline && <p role="alert">리포트를 불러오지 못했습니다. <button onClick={()=>setRefresh(n=>n+1)}>다시 시도</button></p>}
     {error && <p role="alert">{error}</p>}
     {data && <>
       <div className="review-line codex-settings">
-        <label><input type="checkbox" checked={data.enabled} disabled={pending||offline}
-          onChange={e=>submit({action:"schedule",enabled:e.target.checked})}/> 매일 09시 점검 후 자동 분석</label>
-        <small>오늘 수동 요청 {data.remaining} / {data.limit}건 남음</small>
+        <label>매일 09시 자동 분석　<select aria-label="자동 분석 도구" value={data.enabled?data.scheduledProvider:"off"}
+          disabled={pending||offline} onChange={e=>submit({action:"schedule",enabled:e.target.value!=="off",
+            provider:e.target.value==="off"?data.scheduledProvider:e.target.value})}>
+          <option value="off">사용 안 함</option>
+          {Object.entries(tools).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+        </select></label>
+        {data.enabled && <small>{data.firstDay}부터 하루 한 번 · 같은 도구로 당일 분석을 완료하면 생략</small>}
       </div>
-      {data.enabled && <small>{data.firstDay}부터 하루 한 번 · 당일 분석이 완료되면 건너뜁니다.</small>}
-      {data.busy && <p role="status">{data.busy} 분석 진행 중 · 다른 메뉴로 이동해도 계속됩니다.</p>}
+      {data.busy && <p role="status">{data.busy} {tools[data.busyProvider]} 분석 진행 중 · 다른 메뉴로 이동해도 계속됩니다.</p>}
+      {!current && !data.busy && <p>이 날짜에 저장된 {name} 리포트가 없습니다.</p>}
       {data.items.length>0 && <div className="codex-result">
-        <label>분석 이력　<select aria-label="분석 이력" value={current.id} onChange={e=>setSelected(e.target.value)}>
+        <label>{name} 분석 이력　<select aria-label="분석 이력" value={current.id} onChange={e=>setSelected(e.target.value)}>
           {data.items.map(item=><option key={item.id} value={item.id}>{time(item.started_ms)} · {kind[item.kind]} · {states[item.status]}</option>)}
         </select></label>
         {current.question && <p>질문　{current.question}</p>}
@@ -112,12 +133,12 @@ export default function CodexReports({day}) {
         e.preventDefault();
         if(question.trim()&&!locked) submit({action:"analyze",question:question.trim(),parentId:current?.id});
       }}>
-        <label>추가 질문
+        <label>{name} 추가 질문
           <textarea value={question} onChange={e=>setQuestion(e.target.value)} maxLength={1000} rows={3}
             placeholder="선택한 답변을 참고합니다. 인증정보나 개인정보를 입력하지 마세요."/>
         </label>
         <button disabled={locked||!question.trim()}>추가 질문 보내기</button>
       </form>}
     </>}
-  </section>;
+  </>;
 }

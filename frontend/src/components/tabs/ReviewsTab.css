@@ -29,3 +29,7 @@
 .codex-copy .codex-hidden { position:fixed; left:-10000px; width:1px; height:1px; }
 .codex-panel [role=alert] { color:#fda4af; }
 .codex-panel form textarea { display:block; margin:10px 0; }
+.review-providers { display:flex; flex-wrap:wrap; gap:5px; padding:4px; border-radius:10px; background:var(--bg-primary); }
+.review-providers button { padding:8px 12px; background:transparent; border-color:transparent; color:#bac6da; }
+.review-providers button[aria-pressed=true] { background:#313769; color:white; border-color:#818cf8; }
+.codex-settings { margin-top:16px; padding-top:14px; border-top:1px solid var(--border-color); }
