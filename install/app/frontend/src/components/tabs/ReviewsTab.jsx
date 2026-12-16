@@ -1,3 +1,4 @@
+import CodexReports from "./CodexReports.jsx";
 import React, {useEffect, useRef, useState} from "react";
 import "./ReviewsTab.css";
 
@@ -72,6 +73,7 @@ function Detail({record}) {
       <small>전일 09시부터 당일 09시까지 · 차단은 15분 구간별 첫 신호를 집계합니다.</small>
       {record.review_day<="2026-12-16" && <p>차단 기록은 12월 15일 오전 기능 배포 이후부터 수집했습니다. 그 이전 구간은 집계에 포함되지 않습니다.</p>}
     </section>
+    <CodexReports key={"codex-"+record.review_day} day={record.review_day}/>
     <Prompt key={record.review_day} record={record}/>
     <section className="card">
       <h3>전략별 성과</h3>
@@ -123,7 +125,7 @@ export default function ReviewsTab() {
     </div>
     <p>매일 오전 9시 KST · 신규 조건 충족 시 알림 · 단계 변경은 별도 승인</p>
     {error ? <p role="alert">점검 내역을 불러오지 못했습니다. <button onClick={()=>setRetry(n=>n+1)}>다시 시도</button></p>
-      : loading && !data ? <p>불러오는 중…</p> : data?.record ? <Detail record={data.record}/> : <p>아직 저장된 점검 결과가 없습니다.</p>}
+      : loading ? <p>불러오는 중…</p> : data?.record ? <Detail record={data.record}/> : <p>아직 저장된 점검 결과가 없습니다.</p>}
     {data && <section className="card"><h3>점검 일정과 검토 기준</h3>
       {data.milestones.map(([date,name])=><p key={date}>{date}　{name}</p>)}
       <p>4단계는 이전 정상 점검 7일 이상, 전략별 28일 모의 청산 20건 이상, 성과 심사 통과와 차단 후 4시간 관측 기록을 확인합니다. 5단계는 이전 정상 점검 14일 이상, 승인된 4단계 적용 후 최소 7일 경과와 7일·14일·28일 손익을 추가로 확인합니다.</p>

@@ -65,7 +65,7 @@ COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 COPY app/config/upbit_config.example.json ./config/upbit_config.example.json
 COPY app/agentBot/ ./agentBot/
 COPY app/init_db.py app/bots.py app/market_hub.py app/llm_filter_worker.py app/main_orchestrator.py ./
-COPY app/history.md ./history.md
+COPY app/history.md app/fix.md ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Writable runtime directories (owned by built-in UID/GID 1000 'node' user)

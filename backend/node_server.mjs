@@ -33,6 +33,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { createCodexReports, ensureCodexReports } from "./common/codex_reports.mjs";
 import { ensureReviews, reviewHistory, runReview } from "./common/strategy_review.mjs";
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
@@ -197,7 +198,7 @@ loadEnvFileIntoProcess(RUNTIME_ENV_PATH, true);
 const HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 8001);
 
-let APP_VERSION = "0.0.44";
+let APP_VERSION = "0.0.51";
 try {
   const pkgJsonPath = path.join(BASE_DIR, "package.json");
   if (fs.existsSync(pkgJsonPath)) {
@@ -1576,6 +1577,7 @@ export async function initializeDatabase() {
   await ensureBacktestTables(db);
   await ensureLiveGuardrailTables(db);
   await ensureReviews(db);
+  await ensureCodexReports(db);
 
   // market_regime_filter id=1 행 보장 및 레거시 3봇 키(bot_vb 등) -> 표준 10대 봇(bot_01~bot_10) 안전 마이그레이션
   try {
@@ -3548,6 +3550,12 @@ function serveStatic(req, res, pathname) {
   return false;
 }
 
+const codexReports=createCodexReports({
+  notify: date=>dispatchMultiChannelNotification(getDb(),{
+    eventType:"CODEX_REPORT",text:date+" 분석이 완료되었습니다. 일별 점검 메뉴에서 확인하세요."
+  },{webPushBroadcastFn:payload=>broadcastWebPushNotification({...payload,data:{url:"/?menu=reviews"}})})
+});
+
 /**
  * [Antigravity-Doc] 메인 HTTP 서버 및 전체 REST/SSE API 라우터.
  * 라우팅 순서:
@@ -4327,8 +4335,25 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // [Antigravity-Doc] GET /api/guardrail/status & POST /api/guardrail/reset-emergency —
-    // 실전 주문 가드레일(리스/Kill-Switch/주문 속도 제한) 현황 조회 및 비상 정지 상태 수동 해제
+    if (pathname === "/api/strategy/codex") {
+      res.setHeader("Cache-Control","no-store");
+      if(req.method==="GET") return sendJson(res,200,await codexReports.list(db,parsedUrl.searchParams.get("day")||""));
+      if(req.method!=="POST") return sendJson(res,405,{error:"지원하지 않는 요청입니다."});
+      if(req.headers["x-review-action"]!=="codex" || !/^application\/json\b/i.test(req.headers["content-type"]||"") ||
+         req.headers["sec-fetch-site"]==="cross-site") return sendJson(res,403,{error:"웹 메뉴에서 요청하세요."});
+      try {
+        const body=await readJsonBody(req,8192);
+        if(body?.action==="schedule") {
+          await codexReports.settings(db,body.enabled);
+          return sendJson(res,200,{ok:true});
+        }
+        if(body?.action!=="analyze") return sendJson(res,400,{error:"요청 형식을 확인해 주세요."});
+        const {id}=await codexReports.start(db,body.day,body.question,false,body.parentId);
+        return sendJson(res,202,{id});
+      } catch(err) {
+        return sendJson(res,err.publicStatus||err.statusCode||500,{error:err.publicStatus?err.message:"분석 요청 처리 실패"});
+      }
+    }
     if (pathname === "/api/strategy/reviews" && req.method === "GET") {
       return sendJson(res,200,await reviewHistory(db,parsedUrl.searchParams.get("day")));
     }
@@ -4339,6 +4364,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db),
         blocked:await blockedReport(db),operations:await operationsReport(db)});
     }
+    // 실전 주문 가드레일 현황 조회와 비상 정지 해제
     if (pathname === "/api/guardrail/status" && req.method === "GET") {
       const status = await getLiveGuardrailStatusPayload();
       return sendJson(res, 200, status);
@@ -6226,6 +6252,7 @@ if (process.env.AUTOCOIN_LIBRARY_MODE !== "1") {
   const handleGracefulBackendShutdown = async (sig) => {
     if (isBackendShuttingDown) return;
     isBackendShuttingDown = true;
+    codexReports.stop();
     console.log(`[Backend] Received ${sig}, stopping workers, releasing live executor lease & shutting down...`);
     const forceExitTimer = setTimeout(() => process.exit(0), 2500);
     if (typeof forceExitTimer.unref === "function") forceExitTimer.unref();
@@ -9777,6 +9804,7 @@ async function checkStrategyReview() {
     await runReview(db, message=>dispatchMultiChannelNotification(db,{
       eventType:"STRATEGY_REVIEW",title:"자동매매 단계 검토",text:message
     },{webPushBroadcastFn:payload=>broadcastWebPushNotification({...payload,data:{url:"/?menu=reviews"}})}));
+    await codexReports.scheduled(db);
   } catch (err) {
     console.warn("[StrategyReview]",err.message);
   } finally {

@@ -46,7 +46,7 @@ COPY backend/ ./backend/
 COPY config/upbit_config.example.json ./config/upbit_config.example.json
 COPY agentBot/ ./agentBot/
 COPY *.py ./
-COPY history.md README.md ./
+COPY history.md README.md fix.md ./
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 # Non-root user & persistent writable directories

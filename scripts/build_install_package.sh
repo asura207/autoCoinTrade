@@ -58,6 +58,7 @@ if [ -f "$PROJECT_ROOT/package-lock.json" ]; then
     cp "$PROJECT_ROOT/package-lock.json" "$APP_DIR/"
 fi
 cp "$PROJECT_ROOT/requirements.txt" "$APP_DIR/"
+cp "$PROJECT_ROOT/fix.md" "$APP_DIR/"
 if [ -f "$PROJECT_ROOT/history.md" ]; then
     cp "$PROJECT_ROOT/history.md" "$APP_DIR/"
     cp "$PROJECT_ROOT/history.md" "$INSTALL_DIR/"

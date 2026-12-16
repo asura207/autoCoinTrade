@@ -16,3 +16,16 @@
 .review-table :is(td,th) { white-space:nowrap; text-align:right; padding:10px; border-bottom:1px solid var(--border-color); }
 .review-table th:first-child { position:sticky; left:0; text-align:left; background:var(--bg-secondary); }
 @media(max-width:540px) { .review-metrics div { padding:9px; font-size:12px; } }
+.codex-panel { border-color:#3c4971; overflow-wrap:anywhere; }
+.codex-panel :is(select,button) { max-width:100%; font-size:14px; }
+.codex-panel button:disabled { opacity:.55; cursor:default; }
+.codex-settings { font-size:14px; color:#cbd5e1; }
+.codex-settings input { width:auto; accent-color:#818cf8; }
+.codex-result,.codex-panel form { border-top:1px solid var(--border-color); margin-top:16px; padding-top:16px; }
+.codex-panel details { margin-top:14px; }
+.codex-panel summary { cursor:pointer; color:#a5b4fc; }
+.codex-answer { padding:16px; border-radius:10px; white-space:pre-wrap; line-height:1.8; background:var(--bg-primary); font-size:14px; margin:12px 0; }
+.codex-copy { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.codex-copy .codex-hidden { position:fixed; left:-10000px; width:1px; height:1px; }
+.codex-panel [role=alert] { color:#fda4af; }
+.codex-panel form textarea { display:block; margin:10px 0; }
