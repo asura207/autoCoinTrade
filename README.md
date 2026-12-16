@@ -1,6 +1,6 @@
 # Upbit AutoCoinTrade (업비트 다중 전략 자동매매 & 실시간 AI 퀀트 시스템)
 
-[![Version](https://img.shields.io/badge/version-v0.0.52-green.svg)](history.md)
+[![Version](https://img.shields.io/badge/version-v0.0.53-green.svg)](history.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 > 업비트(Upbit) Open API를 기반으로 선택형(1~3개) 퀀트 실전 봇을 동시에 운용하고, 10대 알고리즘 상시 가상 경쟁(Always-On Arena)과 실시간 뉴스 인텔리전스, 그리고 듀얼 AI 스트리밍 시황 분석(30분 로컬 Ollama `qwen3-news` 1순위 ➔ Gemini Flash 백업 ➔ BTC 20MA 기계적 안전 모드 / 1시간 Gemini Pro 심층 교차 검증)을 결합한 통합 가상자산 퀀트 트레이딩 플랫폼입니다.
@@ -15,7 +15,7 @@
 
 ## 일별 점검과 Codex·Antigravity CLI 리포트
 
-일별 점검에서 날짜와 **Codex** 또는 **Antigravity CLI** 탭을 고르고 분석 요청을 누른다. 탭마다 최근 답변과 추가 질문이 분리된다. 분석 이력에서 답변을 선택해 추가 질문을 보내거나 수정 프롬프트를 복사할 수 있다. 날짜와 도구별로 최근 30건을 표시한다. 질문과 답변은 인증된 대시보드 사용자끼리 공유된다. 인증정보와 개인정보는 입력하지 않는다.
+일별 점검에서 날짜를 고르고 **AI 수동 분석**의 **Codex 분석 요청** 또는 **Antigravity CLI 분석 요청**을 누른다. 기존 리포트가 있어도 새 분석을 요청할 수 있다. 탭마다 최근 답변과 추가 질문이 분리된다. 분석 이력에서 답변을 선택해 추가 질문을 보내거나 수정 프롬프트를 복사할 수 있다. 날짜와 도구별로 최근 30건을 표시한다. 질문과 답변은 인증된 대시보드 사용자끼리 공유된다. 인증정보와 개인정보는 입력하지 않는다.
 
 - 첫 기동 후 다음 09시 KST부터 자동 분석이 켜진다. 자동 분석 도구는 탭과 별도로 Codex, Antigravity CLI, 사용 안 함 중 선택한다. 기존 예약과 이력은 Codex로 유지한다. 재활성화도 다음 회차부터 적용한다. 예약한 도구에서 당일 수동 분석이 완료되면 자동 분석은 생략한다.
 - 서버 계정의 해당 도구 사용량을 소모한다. 수동 분석·추가 질문은 두 도구 합산으로 한국 날짜별 10회, 동시 실행 1건, 실행 제한은 5분이다. 오류가 발생하면 이력에서 확인하고 재분석한다.

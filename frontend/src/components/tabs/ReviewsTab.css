@@ -33,3 +33,7 @@
 .review-providers button { padding:8px 12px; background:transparent; border-color:transparent; color:#bac6da; }
 .review-providers button[aria-pressed=true] { background:#313769; color:white; border-color:#818cf8; }
 .codex-settings { margin-top:16px; padding-top:14px; border-top:1px solid var(--border-color); }
+.review-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:14px; }
+.review-actions button { flex:1 1 190px; min-height:44px; }
+.review-actions .review-copy:last-child { background:#10685f; }
+.review-actions .review-copy:last-child:hover { background:#0d574f; }

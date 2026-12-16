@@ -31,19 +31,14 @@ const tools={codex:"Codex",antigravity:"Antigravity CLI"};
 
 export default function CodexReports({day}) {
   const [provider,setProvider]=useState(()=>sessionStorage.getItem("reviewProvider")==="antigravity"?"antigravity":"codex");
-  return <section className="card codex-panel">
-    <div className="review-line">
-      <h3>AI 분석 리포트</h3>
-      <div className="review-providers" role="group" aria-label="분석 도구">
-        {Object.entries(tools).map(([id,name])=><button key={id} type="button" aria-pressed={id===provider}
-          onClick={()=>{sessionStorage.setItem("reviewProvider",id);setProvider(id);}}>{name}</button>)}
-      </div>
-    </div>
-    <ProviderReport key={provider} day={day} provider={provider}/>
-  </section>;
+  function choose(id) {
+    sessionStorage.setItem("reviewProvider",id);
+    setProvider(id);
+  }
+  return <ProviderReport key={provider} day={day} provider={provider} choose={choose}/>;
 }
 
-function ProviderReport({day,provider}) {
+function ProviderReport({day,provider,choose}) {
   const name=tools[provider];
   const [data,setData]=useState(null);
   const [selected,setSelected]=useState("");
@@ -83,21 +78,27 @@ function ProviderReport({day,provider}) {
       if(next.id) {
         setSelected("");
         setQuestion("");
-        setData(old=>({...old,busy:day,busyProvider:provider}));
+        const requested=body.provider||provider;
+        setData(old=>({...old,busy:day,busyProvider:requested}));
+        if(requested!==provider) choose(requested);
       }
     } catch { setError("서버 응답을 확인할 수 없습니다. 처리 내역을 확인하세요."); }
     finally {setPending(false);setRefresh(n=>n+1);}
   }
   const current=data?.items.find(item=>item.id===selected)||data?.items[0];
   const locked=pending||!data||!!data.busy||offline||!data.remaining;
-  return <>
-    <p>선택일 및 직전 점검 수치, {name}의 이전 답변, fix.md와 심사 코드 일부를 {name}에 전송합니다. 읽기 전용 분석이며 해당 계정의 사용량을 소모합니다.</p>
+  return <section className="card codex-panel">
     <div className="review-line">
-      <button className="review-copy" disabled={locked} onClick={()=>submit({action:"analyze"})}>
-        {data?.busy===day && data.busyProvider===provider?"분석 중…":name+(current?" 재분석":" 분석 요청")}
-      </button>
-      {data && <small>오늘 수동 요청 {data.remaining} / {data.limit}건 남음 · 두 도구 합산</small>}
+      <h3>AI 수동 분석</h3>
+      {data && <small>오늘 {data.remaining} / {data.limit}건 남음 · 두 도구 합산</small>}
     </div>
+    <div className="review-actions">
+      {Object.entries(tools).map(([id,title])=>
+        <button key={id} type="button" className="review-copy" disabled={locked}
+          onClick={()=>submit({action:"analyze",provider:id})}>{title} 분석 요청</button>)}
+    </div>
+    <p>{day} 점검 결과를 새로 분석합니다. 기존 리포트는 유지되며 자동 예약은 바뀌지 않습니다.</p>
+    <small>선택일과 직전 점검 수치, 같은 도구의 이전 답변, fix.md와 심사 코드 일부를 요청한 도구에 보냅니다. 읽기 전용이며 계정 사용량을 소모합니다.</small>
     {offline && <p role="alert">리포트를 불러오지 못했습니다. <button onClick={()=>setRefresh(n=>n+1)}>다시 시도</button></p>}
     {error && <p role="alert">{error}</p>}
     {data && <>
@@ -111,6 +112,13 @@ function ProviderReport({day,provider}) {
         {data.enabled && <small>{data.firstDay}부터 하루 한 번 · 같은 도구로 당일 분석을 완료하면 생략</small>}
       </div>
       {data.busy && <p role="status">{data.busy} {tools[data.busyProvider]} 분석 진행 중 · 다른 메뉴로 이동해도 계속됩니다.</p>}
+      <div className="review-line codex-settings">
+        <h3>분석 리포트</h3>
+        <div className="review-providers" role="group" aria-label="도구별 리포트 보기">
+          {Object.entries(tools).map(([id,title])=><button key={id} type="button" aria-pressed={id===provider}
+            disabled={pending} onClick={()=>choose(id)}>{title}</button>)}
+        </div>
+      </div>
       {!current && !data.busy && <p>이 날짜에 저장된 {name} 리포트가 없습니다.</p>}
       {data.items.length>0 && <div className="codex-result">
         <label>{name} 분석 이력　<select aria-label="분석 이력" value={current.id} onChange={e=>setSelected(e.target.value)}>
@@ -140,5 +148,5 @@ function ProviderReport({day,provider}) {
         <button disabled={locked||!question.trim()}>추가 질문 보내기</button>
       </form>}
     </>}
-  </>;
+  </section>;
 }
