@@ -106,6 +106,13 @@ await (await split.start(db,day,"이유",false,a.id,"antigravity")).task;
 assert.match(cliCalls[1],/agy-only/);
 await (await split.start(db,day)).task;
 assert.doesNotMatch(cliCalls[2],/agy-only/);
+for(const input of [inputs[1], ...cliCalls]) {
+  const guide=input.slice(0,input.lastIndexOf("\n"));
+  assert.match(guide,/친절한 해요체/);
+  assert.match(guide,/전문 용어와 약어.*쉬운 말/);
+  assert.match(guide,/매수 0건만으로 원인을 단정하지 않는다/);
+  assert.match(guide,/prompt에는.*별도 승인/);
+}
 assert.deepEqual(deliveries,["Antigravity","Antigravity","Codex"]);
 await split.settings(db,true,"antigravity");
 now+=86400000;
