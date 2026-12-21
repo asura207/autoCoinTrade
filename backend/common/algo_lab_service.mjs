@@ -3276,8 +3276,9 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
   const isSingleMarketFitMode = allocationMode === "SINGLE_MARKET_FIT_100";
   const isCapitalTierMode = isEquityTierAllocationMode(allocationMode);
   const weights = ALLOCATION_MODE_WEIGHTS[allocationMode];
-  const cutoffWindow = formatKstDateTime(new Date(Date.now() - evaluationDays * 24 * 3600 * 1000));
-  const evaluatedAt = nowKSTString();
+  const evaluationTime = Date.now();
+  const cutoffWindow = kst(evaluationTime - evaluationDays * 86400000);
+  const evaluatedAt = kst(evaluationTime);
 
   const tier1Max = Number(options.tier1Max || DEFAULT_CAPITAL_TIER_1_MAX);
   const tier2Max = Number(options.tier2Max || DEFAULT_CAPITAL_TIER_2_MAX);
@@ -3306,8 +3307,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
   const allPaperTrades = await db
     .prepare(`SELECT t.bot_id,t.status,t.buy_date,t.sell_date,t.profit_krw,t.buy_reason,e.version,e.setup,e.config_snapshot,
        p.market,p.volume,p.avg_buy_price,p.buy_amount,p.buy_fee
-       FROM paper_trades t JOIN strategy_entries e ON e.mode='paper' AND e.order_uuid=t.buy_order_uuid AND e.bot_id=t.bot_id
-       LEFT JOIN paper_bot_positions p ON p.order_uuid=t.buy_order_uuid AND p.status='OPEN' AND p.bot_id=t.bot_id
+       FROM paper_trades t JOIN strategy_entries e ON e.mode='paper' AND e.order_uuid=t.buy_order_uuid AND e.bot_id=t.bot_id AND e.market=t.market
+       LEFT JOIN paper_bot_positions p ON p.order_uuid=t.buy_order_uuid AND p.status='OPEN' AND p.bot_id=t.bot_id AND p.market=t.market AND t.status='HOLDING'
        ORDER BY t.sell_date,t.id`)
     .all();
 
@@ -3326,6 +3327,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const mddPct = Number((Number.isFinite(rawMdd) ? rawMdd : 0).toFixed(2));
     const botTrades = (tradesByBot.get(bot.bot_id) || []).filter(t=>currentEntry(bot,t));
     const floating = {A:0,B:0,other:0};
+    const jack = bot.bot_id==="bot_10";
+    const missingMarks = new Set();
 
     let realizedBeforeWindow = 0;
     let weeklyRealized = 0;
@@ -3335,32 +3338,39 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     const windowCompletedTrades = [];
 
     for (const tr of botTrades) {
-      if (tr.market) {
+      if (jack && tr.status==="HOLDING") {
+        const key=setupOf(tr);
+        const ticker=lastPriceMap.get(tr.market);
+        const price=Number(ticker?.trade_price);
+        const markTime=Number(ticker?.updated_at_ms || ticker?.timestamp);
+        if (!(price>0 && tr.volume>0 && tr.buy_amount>0) || !Number.isFinite(price) ||
+            (markTime>0 && evaluationTime-markTime>120000)) {
+          missingMarks.add(key);
+        } else {
+          // 호가 없는 가상 청산과 동일하게 매도 슬리피지 5bp 및 양방향 수수료를 반영한다.
+          const gross=Math.floor(Number((price*0.9995).toFixed(8))*Number(tr.volume));
+          floating[key]+=gross-Math.floor(gross*PAPER_FEE_RATE)-Number(tr.buy_amount)-Number(tr.buy_fee||0);
+        }
+      } else if (tr.market) {
         const price=Number(lastPriceMap.get(tr.market)?.trade_price)||Number(tr.avg_buy_price);
-        const key=bot.bot_id==="bot_10" ? setupOf(tr) : "other";
-        floating[key]+=Math.floor(price*Number(tr.volume))-Number(tr.buy_amount)-Number(tr.buy_fee||0);
+        floating.other+=Math.floor(price*Number(tr.volume))-Number(tr.buy_amount)-Number(tr.buy_fee||0);
       }
+      if (tr.status!=="COMPLETED" && tr.status!=="CLOSED") continue;
       const buyTs = normalizeTimestampForCompare(tr.buy_date);
       const sellTs = normalizeTimestampForCompare(tr.sell_date);
+      // 청산 시각이나 손익이 없는 기록은 Setup 실적으로 인정하지 않는다.
+      if (jack && (!sellTs || sellTs>evaluatedAt || sellTs<buyTs || tr.profit_krw==null ||
+          !Number.isFinite(Number(tr.profit_krw)) || !Number.isFinite(Date.parse(sellTs.replace(" ","T")+"+09:00")))) continue;
       const closeTs = sellTs || buyTs;
-      const isCompleted = tr.status === "COMPLETED" || tr.status === "CLOSED";
-      // 주간 거래 횟수는 '청산 완료' 건만 센다. 이전에는 미청산 매수(HOLDING)도
-      // 횟수에 들어가 실현손익(청산 건만 집계)과 비대칭이었다.
-      const touchedWindow = isCompleted && closeTs && closeTs >= cutoffWindow;
-      if (touchedWindow) {
+      const pnl = Number.isFinite(Number(tr.profit_krw)) ? Number(tr.profit_krw) : 0;
+      if (closeTs && closeTs >= cutoffWindow) {
         weeklyTradeCount++;
-      }
-      if (isCompleted) {
-        const rawPnl = Number(tr.profit_krw);
-        const pnl = Number.isFinite(rawPnl) ? rawPnl : 0;
-        if (closeTs && closeTs >= cutoffWindow) {
-          weeklyRealized += pnl;
-          windowCompletedTrades.push({ ...tr, closeTs, pnl });
-          if (pnl > 0) weeklyWins++;
-          else if (pnl < 0) weeklyLosses++;
-        } else {
-          realizedBeforeWindow += pnl;
-        }
+        weeklyRealized += pnl;
+        windowCompletedTrades.push({ ...tr, closeTs, pnl });
+        if (pnl > 0) weeklyWins++;
+        else if (pnl < 0) weeklyLosses++;
+      } else {
+        realizedBeforeWindow += pnl;
       }
     }
 
@@ -3389,7 +3399,7 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
     if (endEqWithUnrealized > windowPeakEq) windowPeakEq = endEqWithUnrealized;
     const curDd = windowPeakEq > 0 ? ((windowPeakEq - endEqWithUnrealized) / windowPeakEq) * 100 : 0;
     if (curDd > periodMddPct) periodMddPct = curDd;
-    periodMddPct = Number(periodMddPct.toFixed(2));
+    if (!jack) periodMddPct = Number(periodMddPct.toFixed(2));
     // 누적 Arena MDD는 이전 로직도 포함하므로 실전 심사는 현행 버전의 곡선만 사용한다.
     enrichedBots.push({
       ...s,
@@ -3406,7 +3416,8 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       period_mdd_pct: periodMddPct,
       version: bot.bot_id==="bot_10" ? null : strategyVersion(bot),
       sample: metrics(windowCompletedTrades,baselineEquity),
-      setups: bot.bot_id==="bot_10" ? setupStats(windowCompletedTrades,safeInitialCap,parseCfg(bot),floating,bot) : null,
+      setups: jack ? setupStats(windowCompletedTrades,safeInitialCap,parseCfg(bot),floating,bot,missingMarks) : null,
+      missing_marks: [...missingMarks],
       evaluation_window_days: evaluationDays,
       last_signal_text: bot.paper_status_msg || "시그널 대기 중",
       weekly_realized_krw: Math.floor(weeklyRealized),
@@ -3451,7 +3462,9 @@ export async function evaluateWeeklyStrategyChampions(db, options = {}) {
       b.evaluation_basis = basis;
       // 미달 Setup 손실이 통과 Setup의 선출 순위까지 낮추지 않도록 분리한다.
       if (b.setups) {
-        const best=Object.values(b.setups).filter(v=>!v.reasons.length).sort((x,y)=>y.score-x.score)[0];
+        const winner=Object.entries(b.setups).filter(([,v])=>v.passed).sort(([,x],[,y])=>y.score-x.score)[0];
+        b.ranked_setup=winner?.[0]??null;
+        const best=winner?.[1];
         if (best) {
           b.rotation_score=Number(best.score.toFixed(3));
           b.eval_return_pct=best.ret;

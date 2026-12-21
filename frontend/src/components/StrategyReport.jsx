@@ -2,6 +2,36 @@ import React, {useEffect, useState} from "react";
 
 const num = v => v==null ? "—" : Number(v).toLocaleString("ko-KR",{maximumFractionDigits:2});
 const pf = s => s.pf==null && s.gain ? "∞" : num(s.pf);
+function SetupReview({bot,limits,start,end}) {
+  if (!bot?.setups) return null;
+  return <section style={{marginTop:20}}>
+    <strong>잭 켈로그 · 돌파와 반등 실전 심사</strong>
+    <p style={{fontSize:13}}>한국 시간 {start} ~ {end} · 현행 전략과 설정이 일치하는 모의거래만 집계합니다.
+      분할 매수분은 각각 청산 시 1건으로 셉니다. 실전 허용 여부를 바꿔도 표본은 유지됩니다.</p>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,300px),1fr))",gap:12}}>
+      {Object.entries(bot.setups).map(([key,s])=>{
+        const pass=s.passed && bot.live_eligible;
+        const color=pass?"#99f6e4":"#fde68a";
+        return <article key={key} style={{border:"1px solid #334155",borderRadius:10,padding:14}}>
+          <strong>Setup {key} · {key==="A"?"추세 돌파":"과매도 반등"}</strong>
+          <span style={{marginLeft:12,color}}>{pass?"성과 통과":"보류"}</span>
+          <p>청산 {s.count} / {limits.minTrades}건 · {s.remaining?s.remaining+"건 더 필요":"표본 충족"}</p>
+          <div style={{fontSize:13,lineHeight:1.8}}>
+            <div>수익률 {num(s.ret)}% · PF {pf(s)} · 최대 낙폭 {num(s.mdd)}%</div>
+            <div>점수 {num(s.score)} · 승률 {num(s.win_pct)}% · 건당 {num(s.expectancy)}원</div>
+            <div>실현 {num(s.pnl)}원 · 평가 {num(s.unrealized_krw)}원</div>
+            <div style={{color}}>{s.reasons.join(" · ") || (pass?"전략 성과 기준 충족":bot.hold_reasons.join(" · "))}</div>
+            <div>최근 청산 {s.last_exit||"없음"}<br/>{s.version}</div>
+          </div>
+        </article>;
+      })}
+    </div>
+    <p style={{fontSize:13}}>수익률은 실현손익과 보유분 예상 청산손익을 합산합니다. PF와 건당 손익은 비용을 반영한 청산 내역 기준입니다.
+      {bot.ranked_setup && " 선출 점수는 Setup "+bot.ranked_setup+" 기준입니다."}
+      {" "}성과 통과 후에도 시장 상황과 주문 제한을 별도로 확인합니다.</p>
+  </section>;
+}
+
 function Rows({title,fields,rows}) {
   return <section style={{overflowX:"auto",marginTop:18}}>
     <strong>{title}</strong>
@@ -95,8 +125,8 @@ export default function StrategyReport(){
     <p>현행 버전 가상 청산 20건 이상 · 수익률과 점수 양수 · PF 1.1 이상 · 최대 낙폭 8% 이하. bot_10은 A/B 중 통과한 전략만 허용하며 봇 전체 낙폭 한도도 적용합니다. 보유분 청산과 가상 거래는 계속합니다.</p>
     <Rows title="실전 선출 심사" fields={["봇","심사 버전","청산","수익률 %","PF","MDD %","점수","판정"]}
       rows={data.bots.map(b=>[b.bot_id,b.version||"A/B 별도",b.sample.count,num(b.weekly_return_pct),pf(b.sample),num(b.period_mdd_pct),num(b.rotation_score),b.hold_reasons.join(" · ")||"성과 통과"])}/>
-    <Rows title="bot_10 가상 전략별 진입 심사" fields={["Setup","버전","청산","승률 %","손익 원","PF","MDD %","기대손익 원","판정"]}
-      rows={Object.entries(data.bots.find(b=>b.bot_id==="bot_10")?.setups||{}).map(([key,s])=>[key,s.version,s.count,num(s.win_pct),num(s.pnl),pf(s),num(s.mdd),num(s.expectancy),s.reasons.join(" · ")||"성과 통과"])}/>
+    <SetupReview bot={data.bots.find(b=>b.bot_id==="bot_10")} limits={data.limits}
+      start={data.cutoff_window} end={data.evaluated_at}/>
     <Rows title="실전 종목별 손실 제한 · 동일 종목 합산 매수 한도 40%" fields={["종목","청산","손익 원","PF","연속 손실","제한 종료 KST"]}
       rows={data.markets.map(m=>[m.market,m.count,num(m.pnl),pf(m),m.streak,m.until||"—"])}/>
     <Rows title="버전별 청산 성과 · 기존 기록은 버전 미상" fields={["구분","봇","버전·설정","Setup","거래","승률 %","손익 원","PF","기대손익 원","MDD % (100만원 기준)","평균 보유 분","MAE %","MFE %"]}

@@ -15,6 +15,10 @@ const snapshot = bot => JSON.stringify([bot.config_json ?? JSON.stringify(bot.co
 const digest = value => createHash("sha256").update(value).digest("hex").slice(0,10);
 
 export function strategyVersion(bot,setup) {
+  return versionFor(bot,setup,false);
+}
+
+function versionFor(bot,setup,includePermission) {
   const revision=revisions[bot.bot_id];
   if (!revision || (bot.bot_id==="bot_10" && !["A","B"].includes(setup))) return "unclassified";
   const config=snapshot(bot);
@@ -26,7 +30,9 @@ export function strategyVersion(bot,setup) {
   }
   // 상대 전략 전용 파라미터 변경으로 검증 이력이 초기화되지 않도록 분리한다.
   const other=setup==="A" ? /^(setup_b_|rvol_dip$|vwap_gap)/ : /^(setup_a_|rvol_breakout|max_vwap_breakout_gap_pct$)/;
-  const values=Object.keys(params).sort().filter(k=>!other.test(k)).map(k=>[k,params[k]]);
+  // 실전 허용 여부는 가상 신호나 체결 조건을 바꾸지 않는다.
+  const values=Object.keys(params).sort().filter(k=>!other.test(k) &&
+    (includePermission || !/^setup_[ab]_enabled$/.test(k))).map(k=>[k,params[k]]);
   return revision[setup]+"-"+setup+"-"+digest(JSON.stringify([values,...common]));
 }
 
@@ -36,10 +42,13 @@ export function currentEntry(bot,t) {
   if (t.version===strategyVersion(bot,setup)) return true;
   // 분리·정규화 전의 0.0.44 기록은 당시 전체 설정 해시와 현행 정규화 설정을 모두 검증한다.
   const revision=bot.bot_id==="bot_10" ? revisions.bot_10[setup] : revisions[bot.bot_id];
-  if (!revision || !t.config_snapshot || t.version!==revision+"-"+digest(t.config_snapshot)) return false;
+  if (!revision || !t.config_snapshot) return false;
   try {
     const [config_json,stop_loss_pct,take_profit_pct,min_volume_krw]=JSON.parse(t.config_snapshot);
-    return strategyVersion({bot_id:bot.bot_id,config_json,stop_loss_pct,take_profit_pct,min_volume_krw},setup)===strategyVersion(bot,setup);
+    const saved={bot_id:bot.bot_id,config_json,stop_loss_pct,take_profit_pct,min_volume_krw};
+    const oldFull=t.version===revision+"-"+digest(t.config_snapshot);
+    const oldSetup=bot.bot_id==="bot_10" && t.version===versionFor(saved,setup,true);
+    return (oldFull || oldSetup) && strategyVersion(saved,setup)===strategyVersion(bot,setup);
   } catch { return false; }
 }
 export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6, gridMultiLossPct:4 });
@@ -95,17 +104,28 @@ export function admissionReasons(s, ret, mdd, score) {
   return reasons;
 }
 
-export function setupStats(rows, initial, cfg, open={}, bot=null) {
+export function setupStats(rows, initial, cfg, open={}, bot=null, missingMarks=new Set()) {
   return Object.fromEntries(["A","B"].map(key=>{
-    const s=metrics(rows.filter(t=>setupOf(t)===key),initial);
+    const trades=rows.filter(t=>setupOf(t)===key);
+    const s=metrics(trades,initial);
     const floating=open[key]||0;
     const ret=100*(s.pnl+floating)/initial;
-    if (floating<0) s.mdd=Math.max(s.mdd,metrics([...rows.filter(t=>setupOf(t)===key),{profit_krw:floating}],initial).mdd);
+    if (floating<0) s.mdd=Math.max(s.mdd,metrics([...trades,{profit_krw:floating}],initial).mdd);
     const score=ret-s.mdd*0.5+s.win_pct*0.05+(s.count>=5?1:0);
     const reasons=admissionReasons(s,ret,s.mdd,score);
+    if (missingMarks.has(key)) reasons.push("보유분 평가 대기");
     if (cfg["setup_"+key.toLowerCase()+"_enabled"]===false) reasons.push("설정에서 비활성");
-    return [key,{ ...s,ret,score,reasons,version:bot ? strategyVersion(bot,key) : null }];
+    return [key,{ ...s,ret,score,reasons,unrealized_krw:missingMarks.has(key)?null:floating,
+      remaining:Math.max(0,limits.minTrades-s.count),passed:reasons.length===0,
+      last_exit:trades.at(-1)?.closeTs??null,version:bot ? strategyVersion(bot,key) : null }];
   }));
+}
+
+// 차단 시점의 심사 수치를 기록한다. 나중에 늘어난 표본으로 과거 사유를 해석하지 않는다.
+export function setupSummary(key,item) {
+  if (!item) return "Setup 판별 불가";
+  const pf=item.pf==null ? (item.gain>0 ? "∞" : "—") : item.pf.toFixed(3);
+  return `Setup ${key} 청산 ${item.count}/${limits.minTrades}건 · 수익률 ${item.ret.toFixed(3)}% · PF ${pf} · MDD ${item.mdd.toFixed(3)}% · 점수 ${item.score.toFixed(3)}`;
 }
 
 // 체결된 전환만 소진한다. 취소된 예약은 재시도할 수 있다.
@@ -130,16 +150,24 @@ export const admission = {
     if (setup!==undefined) {
       const item=["A","B"].includes(setup) ? bot.setups[setup] : null;
       if (!item) return ["Setup 판별 불가"];
-      return item.reasons.map(reason=>"Setup "+setup+" "+reason);
+      if (!item.reasons.length) return [];
+      return [setupSummary(setup,item)+" · "+item.reasons.join(", ")];
     }
     const reasons=[];
+    if (bot.missing_marks?.length) reasons.push("봇 전체 낙폭 확인 대기 · Setup "+bot.missing_marks.join("/")+" 평가 누락");
     if (!(bot.period_mdd_pct<=limits.maxMdd)) reasons.push("봇 전체 MDD 8% 초과");
     if (Object.values(bot.setups).every(v=>v.reasons.length)) reasons.push("Setup A/B 모두 보류");
     return reasons;
   },
   async check(db,bot,market,amount,setup,evaluation) {
     const b=evaluation.by_bot_id[bot.bot_id];
-    if (!b || !b.live_eligible) return b?.hold_reasons.join(", ") || "성과 확인 불가";
+    if (!b) return "성과 확인 불가";
+    if (bot.bot_id==="bot_10") {
+      if (!b.setups) return "Setup 성과 확인 불가";
+      const reasons=[...admission.reasons(b),...admission.reasons(b,setup??null)];
+      if (reasons.length) return reasons.join(" · ");
+    }
+    if (!b.live_eligible) return b.hold_reasons.join(", ") || "성과 확인 불가";
     const ai=await readPolicy(db);
     if (!ai.valid) return "AI 판단 만료 또는 미수신 · 재분석 대기";
     const policy=paperWeight(ai,bot.bot_id,market);
@@ -147,9 +175,6 @@ export const admission = {
     if (bot.bot_id==="bot_02" && await usedTransition(db,"live",market,setup))
       return "SuperTrend 전환 정보 누락 또는 동일 신호 체결 완료";
     if (bot.bot_id==="bot_10") {
-      if (!b.setups) return "Setup 성과 확인 불가";
-      const reasons=admission.reasons(b,setup??null);
-      if (reasons.length) return reasons.join(", ");
       const regime=await db.prepare("SELECT market_regime FROM market_regime_filter WHERE id=1").get();
       if (["CRASH","HIGH_VOLATILITY_SHOCK"].includes(regime?.market_regime) ||
           (setup==="A" && regime?.market_regime==="BEAR")) return "시장 국면과 Setup 불일치";

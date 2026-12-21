@@ -38,7 +38,7 @@ import { ensureReviews, reviewHistory, runReview } from "./common/strategy_revie
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
 import { costHold, lossHold } from "./common/loss_guard.mjs";
-import { admission, usedTransition, gridState, gridStop, exitQuote, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
+import { admission, usedTransition, gridState, gridStop, exitQuote, setupSummary, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { validateLiveLedger, recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -4364,9 +4364,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === "/api/strategy/report" && req.method === "GET") {
       const evaluation = await evaluateWeeklyStrategyChampions(db);
-      const bots = evaluation.bots.map(({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live})=>
-        ({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,is_selected_for_live}));
-      return sendJson(res,200,{bots,limits,markets:await marketStats(db),...await performanceReport(db),
+      const bots = evaluation.bots.map(({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,ranked_setup,is_selected_for_live})=>
+        ({bot_id,version,live_eligible,hold_reasons,weekly_return_pct,period_mdd_pct,rotation_score,sample,setups,ranked_setup,is_selected_for_live}));
+      return sendJson(res,200,{bots,limits,cutoff_window:evaluation.cutoff_window,evaluated_at:evaluation.evaluated_at,markets:await marketStats(db),...await performanceReport(db),
         blocked:await blockedReport(db),operations:await operationsReport(db)});
     }
     // 실전 주문 가드레일 현황 조회와 비상 정지 해제
@@ -9307,7 +9307,8 @@ export async function runLiveTradingBotsCycle(options = {}) {
       if (!liveScan.aiBlocked) liveScan.aiBlocked=allMarkets.filter(m=>blacklistSet.has(m)).length;
       if (holds.length) {
         await db.prepare("UPDATE bots SET last_status_msg=?, updated_at=? WHERE bot_id=?")
-          .run(holds.join(" · "),now,bot.bot_id);
+          .run([...holds,...Object.entries(evaluated?.setups||{}).map(([key,item])=>
+            setupSummary(key,item)+" · "+(item.reasons.join(", ")||"성과 통과"))].join(" | "),now,bot.bot_id);
       }
       liveScan.blocked=0;
       let candidates = allMarkets.filter((m) => {
@@ -9349,6 +9350,8 @@ export async function runLiveTradingBotsCycle(options = {}) {
           const normalizedSetup = bot.bot_id==="bot_02" ? sig.setup?.split("@")[0] : sig.setup;
           const block=async reason=>{
             liveScan.blocked++;
+            if (setup && !reason.includes("Setup "+sig.setup+" 청산"))
+              reason+=" · "+setupSummary(sig.setup,setup);
             await recordBlocked(db,{
               bot_id:bot.bot_id,market:mkt,version:setup?.version||evaluated?.version||"unclassified",
               setup:normalizedSetup,price:Number(md.price),reason,signal_reason:sig.reason

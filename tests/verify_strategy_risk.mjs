@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {blockedReport,sampleBlocked,recordBlocked} from "../backend/common/blocked_signals.mjs";
-import {currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,gridAddSafe,exitQuote,estimatedLossPct,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {createHash} from "node:crypto";
+import {setupStats,currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,gridAddSafe,exitQuote,estimatedLossPct,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -70,6 +71,52 @@ try {
   assert.deepEqual(admission.reasons(ev.by_bot_id.bot_10,"B"),[]);
   assert.ok(admission.reasons(ev.by_bot_id.bot_10,null).length);
   assert.ok(ev.by_bot_id.bot_10.rotation_score>0);
+  assert.equal(ev.by_bot_id.bot_10.ranked_setup,"B");
+  assert.equal(ev.by_bot_id.bot_10.setups.A.remaining,19);
+  assert.equal(ev.by_bot_id.bot_10.setups.B.remaining,0);
+  assert.match(await admission.check(db,jack,"KRW-XRP",10000,"A",ev),/Setup A 청산 1\/20건/);
+  assert.match(await admission.check(db,jack,"KRW-XRP",10000,null,ev),/판별 불가/);
+  const flags={...JSON.parse(jack.config_json),setup_a_enabled:true,setup_b_enabled:false};
+  const disabled={...jack,config_json:JSON.stringify(flags)};
+  for (const key of ["A","B"]) assert.equal(strategyVersion(disabled,key),strategyVersion(jack,key));
+  // 기존 체크박스 값을 포함한 버전은 저장된 설정이 그 버전과 일치할 때만 연결한다.
+  const common=[jack.stop_loss_pct,jack.take_profit_pct,jack.min_volume_krw];
+  const values=Object.keys(flags).sort().filter(k=>!/^(setup_a_|rvol_breakout|max_vwap_breakout_gap_pct$)/.test(k)).map(k=>[k,flags[k]]);
+  const legacyB={setup:"B",config_snapshot:JSON.stringify([disabled.config_json,...common]),
+    version:"0.0.44-B-"+createHash("sha256").update(JSON.stringify([values,...common])).digest("hex").slice(0,10)};
+  assert.equal(currentEntry(jack,legacyB),true);
+  assert.equal(currentEntry(changed,legacyB),false);
+  assert.equal(currentEntry(jack,{...legacyB,config_snapshot:"[]"}),false);
+  await db.prepare("UPDATE bots SET config_json=? WHERE bot_id='bot_10'").run(disabled.config_json);
+  const blocked=await evaluateWeeklyStrategyChampions(db);
+  assert.equal(blocked.by_bot_id.bot_10.setups.B.count,20);
+  assert.equal(blocked.by_bot_id.bot_10.live_eligible,false);
+  assert.match(await admission.check(db,disabled,"KRW-XRP",10000,"B",blocked),/Setup B 청산 20\/20건.*비활성/);
+  await db.prepare("UPDATE bots SET config_json=? WHERE bot_id='bot_10'").run(jack.config_json);
+  const sample=Array.from({length:20},()=>({setup:"A",profit_krw:100}));
+  const loss=setupStats(sample,100000,{}, {A:-3000}).A;
+  assert.equal(loss.ret,-1);
+  assert.equal(loss.expectancy,100);
+  assert.equal(loss.passed,false);
+  assert.equal(setupStats(sample,100000,{}, {},jack,new Set(["A"])).A.passed,false);
+  for (const name of ["future","undated","nullPnl","tooOld"]) {
+    await closed("paper_trades",name,"bot_10","KRW-BTC",500,
+      name==="future"?now+86400000:name==="tooOld"?now-29*86400000:now,"[Setup A 돌파]");
+  }
+  await db.exec("UPDATE paper_trades SET sell_date=NULL WHERE buy_order_uuid='undated'; UPDATE paper_trades SET profit_krw=NULL WHERE buy_order_uuid='nullPnl'");
+  const clean=(await evaluateWeeklyStrategyChampions(db)).by_bot_id.bot_10;
+  assert.equal(clean.setups.A.count,1);
+  assert.equal(clean.setups.B.passed,true);
+  await db.exec("DELETE FROM paper_trades WHERE buy_order_uuid IN ('future','undated','nullPnl','tooOld')");
+  // 평가 시세를 확인할 수 없는 보유분은 표본에 넣지 않고 봇 전체 MDD 판정을 보류한다.
+  await db.prepare("UPDATE paper_trades SET status='HOLDING',sell_date=NULL,profit_krw=NULL WHERE buy_order_uuid='badA'").run();
+  const pending=(await evaluateWeeklyStrategyChampions(db)).by_bot_id.bot_10;
+  assert.equal(pending.setups.A.count,0);
+  assert.equal(pending.setups.A.unrealized_krw,null);
+  assert.equal(pending.setups.B.passed,true);
+  assert.equal(pending.live_eligible,false);
+  assert.match(pending.hold_reasons.join(" "),/낙폭 확인 대기/);
+  await db.prepare("UPDATE paper_trades SET status='COMPLETED',sell_date=?,profit_krw=-10000 WHERE buy_order_uuid='badA'").run(kst(now));
   const b=await select("bot_01");
   assert.match(await admission.check(db,b,"KRW-XRP",10000,null,ev),/AI 판단/);
   await db.prepare("INSERT OR REPLACE INTO system_settings (key,value,updated_at) VALUES ('dual_ai_flash_state_json',?,?)")
