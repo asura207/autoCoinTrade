@@ -3112,6 +3112,8 @@ def _run_specialized_single_pos_bot(
                         continue
                     sig, reason, _, _ = eval_fn(tk, cur_price, None, scan_tickers)
                     if sig == "BUY":
+                        if norm_id == "bot_03" and available_krw * order_ratio < MIN_ORDER_KRW:
+                            continue
                         budget = max(MIN_ORDER_KRW, available_krw * order_ratio) if available_krw * order_ratio >= MIN_ORDER_KRW else available_krw
                         can_enter, invest_krw, _ = can_enter_position(bot_id, tk, budget, db_path=db_path)
                         if can_enter:
@@ -3196,6 +3198,8 @@ def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Option
             return "HOLD", "", swing_atr, rvol
         rank = 1 + sum(1 for v in moms.values() if v > my_mom)
         if rank <= int(cfg.get("top_n", 2)) and my_mom >= float(cfg.get("abs_momentum_threshold_pct", 1.5)):
+            if df4 is None or len(df4) < 20 or not (0 < df4["close"].iloc[-3] < df4["close"].iloc[-2] <= price):
+                return "HOLD", "", swing_atr, rvol
             if df15 is not None and len(df15) >= 20:
                 ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
                 ok_w, _ = check_upper_wick_and_overextension(df15, price, ma20=ma20)
@@ -3204,7 +3208,7 @@ def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Option
             return "BUY", f"DUAL_MOMENTUM_RANK_{rank}(+{my_mom:.2f}%)", swing_atr, rvol
         return "HOLD", "", swing_atr, rvol
 
-    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=2, order_ratio=0.35, interval_sec=15, db_path=db_path)
+    _run_specialized_single_pos_bot(stop_event, bot_id, _eval, max_positions=2, order_ratio=0.20, interval_sec=15, db_path=db_path)
 
 
 def run_bot_04_bb_squeeze(stop_event, bot_id: str = "bot_04", db_path: Optional[str] = None) -> None:

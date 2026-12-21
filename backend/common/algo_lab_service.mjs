@@ -24,7 +24,7 @@ import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operation
  */
 
 import { sampleBlocked } from "./blocked_signals.mjs";
-import { costHold, lossHold, sampleEquity } from "./loss_guard.mjs";
+import { costHold, lossHold, momentumMaxRatio, sampleEquity } from "./loss_guard.mjs";
 import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, gridAddSafe, estimatedLossPct, exitQuote, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
@@ -1579,7 +1579,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "듀얼 모멘텀",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "상대 모멘텀(상위 2종목) + 절대 모멘텀(+1.5% 이상) 스윙 전략",
+    description: "상대 모멘텀(상위 2종목) + 절대 모멘텀(+1.5% 이상), 4시간 상승 확인, 주문 최대 20%, 손실 후 동일 종목 24시간 대기 및 7일 손실 누계 2% 제한",
     min_volume_krw: 15000000000,
     stop_loss_pct: 3.5,
     take_profit_pct: 7.0,
@@ -1849,7 +1849,12 @@ const STRATEGIES = {
         const filter = checkUpperWickAndOverextension(m15.cur || m15.closed, curPrice, m15.ema20, m15.vwap);
         if (!filter.ok) return hold(filter.reason);
       }
-      return buy(`듀얼 모멘텀 ${info.rank}위 (${Number(params.lookback_days || 8)-1}일 +${fmt(info.momPct)}% ≥ +${absTh}%)`);
+      const closes = ind?.m240?.closes;
+      const last = closes?.at(-2), prev = closes?.at(-3);
+      if (!(prev > 0 && last > prev && curPrice >= last))
+        return hold("4시간 확정봉 상승 및 종가 유지 대기");
+      const ratio = Math.min(momentumMaxRatio, normalizedOrderRatio(params));
+      return buy(`듀얼 모멘텀 ${info.rank}위 (${Number(params.lookback_days || 8)-1}일 +${fmt(info.momPct)}% ≥ +${absTh}%)`, { order_ratio: ratio });
     }
     return hold(`${Number(params.lookback_days || 8)-1}일 모멘텀 ${info.rank}위 (${fmt(info.momPct)}%)`);
   },

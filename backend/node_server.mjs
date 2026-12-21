@@ -37,7 +37,7 @@ import { createCodexReports, ensureCodexReports } from "./common/codex_reports.m
 import { ensureReviews, reviewHistory, runReview } from "./common/strategy_review.mjs";
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
-import { costHold, lossHold } from "./common/loss_guard.mjs";
+import { costHold, lossHold, momentumMaxRatio } from "./common/loss_guard.mjs";
 import { admission, usedTransition, gridState, gridStop, exitQuote, setupSummary, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { validateLiveLedger, recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
@@ -6465,6 +6465,11 @@ function getSafeOrderKrw(bot, ratio = null, aiMultiplier = 1.0, options = {}) {
 
   if (!Number.isFinite(orderKrw) || orderKrw < SAFE_ADJUSTED_MIN_KRW) {
     orderKrw = maxAffordable >= SAFE_ADJUSTED_MIN_KRW ? SAFE_ADJUSTED_MIN_KRW : 0;
+  }
+  if (bot.bot_id === "bot_03") {
+    const cap = Math.floor(rawAlloc * momentumMaxRatio / 1.0005);
+    if (!(cap >= SAFE_ADJUSTED_MIN_KRW)) return 0;
+    orderKrw = Math.min(orderKrw, cap);
   }
   return Math.max(0, Math.min(orderKrw, maxAffordable));
 }

@@ -161,7 +161,9 @@ function buildScenarioPack() {
         : { open: 1070, high: 1073, low: 1068, close: 1071, vol: 1000 }
     );
     const price = 1080;
-    const md = { market: "KRW-SOL", price, ticker: { trade_price: price, acc_trade_price_24h: 40000000000 }, candles: { day, m240: [], m60: [], m15 } };
+    const m240 = makeSteadySeriesCandles(30, 240, i =>
+      ({open:1049+i,high:1052+i,low:1048+i,close:1050+i,vol:1000}));
+    const md = { market: "KRW-SOL", price, ticker: { trade_price: price, acc_trade_price_24h: 40000000000 }, candles: { day, m240, m60: [], m15 } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -371,6 +373,13 @@ async function runTests() {
       market: "KRW-SOL",
     });
     assert.equal(b3Buy.signal, "BUY", `bot_03 rank #1 clean m15 should BUY, got: ${b3Buy.reason}`);
+    assert.equal(b3Buy.order_ratio, 0.20);
+    for (const closes of [[], [1080,1079,1080], [1079,1081,1080]]) {
+      const ind = {...packs.mdBot03.indicators, m240:{closes}};
+      assert.equal(evaluateStrategy("bot_03",packs.mdBot03,ind,[],{
+        momentumRank:rankMap3,market:"KRW-SOL"
+      }).signal,"HOLD");
+    }
     // Bull-trap upper wick MUST block bot_03 (이전 Dead Code 회귀)
     const b3TrapMd = structuredClone(packs.mdBot03);
     b3TrapMd.candles.m15[59].high_price = 1150;
@@ -886,7 +895,7 @@ async function runTests() {
     const scenarioList = [
       { botId: "bot_01", md: packs.mdBot01, expectedRatio: 0.3 },
       { botId: "bot_02", md: packs.mdBot02, expectedRatio: 0.3 },
-      { botId: "bot_03", md: packs.mdBot03, expectedRatio: 0.35 },
+      { botId: "bot_03", md: packs.mdBot03, expectedRatio: 0.20 },
       { botId: "bot_04", md: packs.mdBot04, expectedRatio: 0.3 },
       { botId: "bot_05", md: packs.mdBot05, expectedRatio: 0.45 },
       { botId: "bot_06", md: packs.mdBot06, expectedRatio: 0.15 }, // 0.45 / 3 splits = 0.15!

@@ -45,6 +45,21 @@ export async function sampleEquity(db, mode, quotes, now=Date.now()) {
   }
 }
 
+export const momentumMaxRatio = 0.20;
+export const momentumWindowMs = 7 * 86400000;
+
+// Only losing exits consume the rolling budget. Profits cannot reset the lock.
+export function momentumHold(losses, capital, now) {
+  let used = 0;
+  for (const {sell_date, profit_krw} of losses) {
+    const age = now - Date.parse(sell_date.replace(" ", "T") + "+09:00");
+    if (profit_krw >= 0 || age < 0 || age >= momentumWindowMs) continue;
+    if (age < 86400000) return "모멘텀 동일 종목 손실 후 24시간 대기";
+    used -= Number(profit_krw);
+  }
+  return used > 0 && used >= capital * 0.02 ? "모멘텀 종목별 7일 손실 누계 2% 도달" : null;
+}
+
 export async function lossHold(db,mode,bot,market,now=Date.now()) {
   const [table,,capital] = ledger(mode);
   const day = kst(now).slice(0,10);
@@ -56,6 +71,13 @@ export async function lossHold(db,mode,bot,market,now=Date.now()) {
   if (Number(mark?.blocked)) return "당일 평가 고점 대비 기준 자금 2% 하락";
   const base = await db.prepare(`SELECT SUM(${capital}) AS total,
     MAX(CASE WHEN bot_id=? THEN ${capital} ELSE 0 END) AS own FROM bots WHERE ${capital}>0`).get(bot.bot_id);
+  if (bot.bot_id === "bot_03") {
+    const losses = await db.prepare(`SELECT sell_date, profit_krw FROM ${table}
+      WHERE bot_id=? AND market=? AND status='COMPLETED' AND profit_krw<0 AND sell_date>? AND sell_date<=?`)
+      .all(bot.bot_id, market, kst(now - momentumWindowMs), kst(now));
+    const hold = momentumHold(losses, base.own, now);
+    if (hold) return hold;
+  }
   // Reconstruct running realized losses so later exits cannot lift a daily halt.
   const rows = await db.prepare(`SELECT bot_id,MAX(sell_date) AS closed,MAX(id) AS last_id,SUM(profit_krw) AS profit_krw
     FROM ${table} WHERE status='COMPLETED' AND sell_date>=? AND sell_date<=?

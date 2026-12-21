@@ -1,4 +1,4 @@
-import { costHold, lossHold } from "./loss_guard.mjs";
+import { costHold, lossHold, momentumMaxRatio } from "./loss_guard.mjs";
 import { readPolicy, paperWeight } from "./operations_monitor.mjs";
 // 주문 선점과 로테이션에서 같은 기준을 사용한다. 원화 손익은 수수료 포함 원장 기준.
 import { createHash, randomUUID } from "node:crypto";
@@ -7,7 +7,7 @@ import { ensureBlockedSignals } from "./blocked_signals.mjs";
 // 주문 로직을 변경할 때 해당 봇 또는 Setup의 기준 버전만 갱신한다.
 // 0.0.44는 현행 로직의 기존 원장과 연결하기 위한 기준이며 앱 릴리스와 독립적이다.
 const revisions = {
-  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.56", bot_04:"0.0.55", bot_05:"0.0.55",
+  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.57", bot_04:"0.0.55", bot_05:"0.0.55",
   bot_06:"0.0.56", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.55",
   bot_10:{ A:"0.0.44", B:"0.0.44" }
 };
@@ -184,6 +184,8 @@ export const admission = {
         AND profit_krw<0 AND sell_date>? LIMIT 1`).get(market,kst(Date.now()-900000));
       if (stopped) return "그리드 손실 후 15분 재진입 보류";
     }
+    if (bot.bot_id==="bot_03" && amount > Math.floor(bot.allocated_capital * momentumMaxRatio))
+      return "모멘텀 주문 배정자산 20% 한도";
     const locked=(await marketStats(db)).find(r=>r.market===market && r.until);
     if (locked) return market+" "+locked.streak+"연속 손실 · "+locked.until+" KST까지";
     const exposure=await marketExposure(db,market);

@@ -1,3 +1,4 @@
+import { momentumHold } from "./loss_guard.mjs";
 import { gridStop } from "./strategy_risk.mjs";
 /**
  * [Antigravity-Doc] backend/common/backtest_service.mjs
@@ -833,7 +834,9 @@ export function simulateBarByBarBacktest({
           referenceTime: barTime,
           momentumRank: momentumRankMap,
         });
-        if (sig.signal === "BUY" && !(normId === "bot_02" && filledTransitions.has(sig.setup))) {
+        const momentumBlocked = normId === "bot_03" && sig.signal === "BUY" &&
+          momentumHold(completedTrades, safeInitial, Date.parse(barTime.replace(" ", "T") + "+09:00"));
+        if (sig.signal === "BUY" && !momentumBlocked && !(normId === "bot_02" && filledTransitions.has(sig.setup))) {
           const ratio = Number(sig.order_ratio || mergedParams.order_ratio || 0.3);
           const budget = Math.min(Math.floor(safeInitial * ratio), Math.floor(cash));
           const buyAmount = Math.floor(budget / (1 + feeRate));

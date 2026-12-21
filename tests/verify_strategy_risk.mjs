@@ -28,9 +28,8 @@ const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
 try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
-  for (const id of ["bot_03","bot_06"]) {
-    assert.match(strategyVersion(await select(id)),/^0\.0\.56-/);
-  }
+  assert.match(strategyVersion(await select("bot_03")),/^0\.0\.57-/);
+  assert.match(strategyVersion(await select("bot_06")),/^0\.0\.56-/);
   for (const id of ["bot_04","bot_05","bot_09"]) {
     const bot = await select(id);
     const version = strategyVersion(bot);
@@ -227,7 +226,7 @@ try {
   await db.exec("UPDATE bots SET is_running=0,is_selected_for_live=0; UPDATE bots SET is_running=1,is_selected_for_live=1,allocated_capital=100000,virtual_krw=100000 WHERE bot_id='bot_03'");
   const market="KRW-BTC";
   const opts={skipUpbitApi:true,skipDelay:true,rankMapOverride:{[market]:{rank:1,momPct:10}},
-    mdMapOverride:new Map([[market,{price:100,indicators:{}}]]),
+    mdMapOverride:new Map([[market,{price:100,indicators:{m240:{closes:[98,99,100]}}}]]),
     tickerMapOverride:new Map([[market,{trade_price:100,acc_trade_price_24h:1e15}]])};
   await runLiveTradingBotsCycle(opts);
   const signal=(await blockedReport(db)).recent.find(t=>t.bot_id==="bot_03");
