@@ -37,8 +37,9 @@ import { createCodexReports, ensureCodexReports } from "./common/codex_reports.m
 import { ensureReviews, reviewHistory, runReview } from "./common/strategy_review.mjs";
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
+import { costHold, lossHold } from "./common/loss_guard.mjs";
 import { admission, usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
-import { recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
+import { validateLiveLedger, recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { pgDb } from "./common/pg_db.mjs";
@@ -2054,8 +2055,8 @@ export async function getBots(mode = null) {
       dailyProfit = Number(dailyRow?.daily_profit || 0);
     } catch {}
 
-    const dailyLossLimit = allocatedCap > 0 ? -Math.floor(allocatedCap * 0.04) : -40000;
-    const isCircuitBreaker = !isPaperQuery && isSelected && allocatedCap > 0 && dailyProfit <= dailyLossLimit;
+    const dailyLossLimit = allocatedCap > 0 ? -Math.floor(allocatedCap * 0.02) : -20000;
+    const isCircuitBreaker = (isPaperQuery || isSelected) && allocatedCap > 0 && dailyProfit <= dailyLossLimit;
 
     const meta = getBotStrategyMeta(r.bot_id);
 
@@ -5622,6 +5623,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { detail: "유효하지 않은 마이그레이션 JSON 형식입니다." });
       }
       const now = nowKSTString();
+      try {
+        validateLiveLedger(payload.trades,payload.bot_positions);
+      } catch (error) {
+        return sendJson(res,400,{detail:error.message});
+      }
       const preservedSecretKeys = new Set([
         "auth_session_secret",
         "entry_code",
@@ -5744,21 +5750,9 @@ const server = http.createServer(async (req, res) => {
           t.status || "HOLDING", t.buy_reason ?? null, t.sell_reason ?? null
         );
       }
-      const seenPositionOrderUuids = new Set();
       const seenPositionIds = new Set();
-      for (let idx = 0; idx < (payload.bot_positions || []).length; idx++) {
-        const p = payload.bot_positions[idx];
-
-        // order_uuid 고유성 보장 (null/빈값 처리 및 중복 발생 시 접미사 부여로 UNIQUE constraint 위반 방어)
-        let safeOrderUuid = (p.order_uuid !== null && p.order_uuid !== undefined) ? String(p.order_uuid).trim() : "";
-        if (!safeOrderUuid) {
-          safeOrderUuid = `restored-pos-${p.id || (idx + 1)}-${Date.now()}`;
-        }
-        if (seenPositionOrderUuids.has(safeOrderUuid)) {
-          safeOrderUuid = `${safeOrderUuid}-dup-${p.id || (idx + 1)}`;
-        }
-        seenPositionOrderUuids.add(safeOrderUuid);
-
+      for (const p of payload.bot_positions || []) {
+        const safeOrderUuid = p.order_uuid;
         let posId = p.id !== null && p.id !== undefined ? Number(p.id) : null;
         if (posId !== null && seenPositionIds.has(posId)) {
           posId = null;
@@ -6902,14 +6896,26 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
     await options?.onBuyBlocked?.("호가 데이터 없음");
     return false;
   }
+  let obQuality;
   if (!hasNegativeLiveBalance && candidateOrderbook) {
-    const obQuality = analyzeOrderbookQuality(candidateOrderbook, orderKrw, {
+    obQuality = analyzeOrderbookQuality(candidateOrderbook, orderKrw, {
       botId: bot.bot_id,
       setup: options?.setup || null,
       allowMissingOrderbook: options?.allowMissingOrderbook ?? !isLive,
       maxSpreadPct: options?.maxSpreadPct,
       minObi: options?.minObi,
     });
+  }
+  if (!hasNegativeLiveBalance) {
+    const hold = costHold(latestBot,obQuality) || (!isLive && await lossHold(db,"paper",latestBot,normMkt));
+    if (hold) {
+      const column = isLive ? "last_status_msg" : "paper_status_msg";
+      await db.prepare(`UPDATE bots SET ${column}=? WHERE bot_id=?`).run("[진입 보류] "+hold,bot.bot_id);
+      await options?.onBuyBlocked?.(hold);
+      return false;
+    }
+  }
+  if (obQuality) {
     if (obQuality.blocked) {
       if (isLive) {
         console.warn(
@@ -8620,7 +8626,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
 // - liveBotCooldownMap: 매도 후 동일 종목 15분 재진입 쿨다운 (`${botId}|${market}`)
 // - cleanseAttemptMap: 소액 Buy-to-Cleanse 15분 중복 시도 방지 캐시
 // - lastTickExitCheckMap / inFlightTickExitSet: WebSocket 틱 청산 1.5초 디바운스 및 마켓별 동시 실행 락
-// - circuitBreakerNotifiedDateMap: 일일 -4% 서킷브레이커 당일 중복 알림 방지
+// - circuitBreakerNotifiedDateMap: 일일 -2% 서킷브레이커 당일 중복 알림 방지
 let isBackendShuttingDown = false;
 let isLiveCycleRunning = false;
 let liveCycleStartedAtMs = 0;
@@ -9219,7 +9225,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
       const heldSet = new Set((refreshedBot.open_positions || []).map((p) => p.market));
       const maxPositions = Math.max(1, Number(cfg.max_positions || 3));
 
-      // [실전 서킷 브레이커] 당일(00:00 KST 기준) 누적 실현 손실이 배정 원금의 -4.0% 이하 시 신규 매수 차단
+      // [실전 서킷 브레이커] 당일(00:00 KST 기준) 누적 실현 손실이 배정 원금의 -2.0% 이하 시 신규 매수 차단
       const todayStartKst = `${nowKSTString().split(" ")[0]} 00:00:00`;
       let dailyProfit = 0;
       try {
@@ -9232,9 +9238,9 @@ export async function runLiveTradingBotsCycle(options = {}) {
       }
 
       const allocatedCap = Number(refreshedBot.allocated_capital || 0);
-      const lossLimit = allocatedCap > 0 ? -Math.floor(allocatedCap * 0.04) : -40000;
+      const lossLimit = allocatedCap > 0 ? -Math.floor(allocatedCap * 0.02) : -20000;
       if (allocatedCap > 0 && dailyProfit <= lossLimit) {
-        const cbMsg = `[서킷 브레이커 발동] 당일 실현 손실(${dailyProfit.toLocaleString("ko-KR")}원 / -4.0% 한도 도달)로 자정까지 신규 매수 일시 차단`;
+        const cbMsg = `[서킷 브레이커 발동] 당일 실현 손실(${dailyProfit.toLocaleString("ko-KR")}원 / -2.0% 한도 도달)로 자정까지 신규 매수 일시 차단`;
         holds.push(cbMsg);
         const todayKey = `${bot.bot_id}|${todayDateString()}`;
         if (!circuitBreakerNotifiedDateMap.has(todayKey)) {

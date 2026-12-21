@@ -1,3 +1,4 @@
+import { costHold, lossHold } from "./loss_guard.mjs";
 import { readPolicy, paperWeight } from "./operations_monitor.mjs";
 // 주문 선점과 로테이션에서 같은 기준을 사용한다. 원화 손익은 수수료 포함 원장 기준.
 import { createHash, randomUUID } from "node:crypto";
@@ -50,6 +51,11 @@ export const setupOf = t => t.setup || /Setup ([AB])/.exec(t.buy_reason || "")?.
 export async function ensureStrategyTables(db) {
   await ensureBlockedSignals(db);
   await db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_equity_guard (
+      mode TEXT NOT NULL, bot_id TEXT NOT NULL, day TEXT NOT NULL, peak DOUBLE PRECISION NOT NULL,
+      blocked INTEGER NOT NULL, PRIMARY KEY(mode,bot_id,day)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_active_buy ON trades(buy_order_uuid) WHERE status='HOLDING' AND buy_order_uuid<>'';
     CREATE TABLE IF NOT EXISTS strategy_entries (
       entry_key TEXT PRIMARY KEY, mode TEXT NOT NULL, order_uuid TEXT, bot_id TEXT NOT NULL,
       market TEXT NOT NULL, setup TEXT, version TEXT NOT NULL, config_snapshot TEXT NOT NULL,
@@ -156,6 +162,8 @@ export const admission = {
     const locked=(await marketStats(db)).find(r=>r.market===market && r.until);
     if (locked) return market+" "+locked.streak+"연속 손실 · "+locked.until+" KST까지";
     const exposure=await marketExposure(db,market);
+    const hold=costHold(bot) || await lossHold(db,"live",bot,market);
+    if (hold) return hold;
     if (exposure.used+amount>exposure.limit) return market+" 실전 배정자산 40% 한도";
     return null;
   }

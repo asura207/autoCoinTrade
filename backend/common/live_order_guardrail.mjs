@@ -1151,7 +1151,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
         }
       } catch {}
 
-      // [A12] 일일 실현손실 -4% 서킷브레이커 원자적 검증 (claim 트랜잭션 내부)
+      // [A12] 일일 실현손실 -2% 서킷브레이커 원자적 검증 (claim 트랜잭션 내부)
       if (!options?.ignoreCircuitBreaker) {
         const allocatedCapForCb = Math.floor(Number(latestBot.allocated_capital || 0));
         if (allocatedCapForCb > 0) {
@@ -1163,13 +1163,13 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
               )
               .get(normBotId, todayStartKst);
             const dailyProfit = Number(dailyRow?.daily_profit || 0);
-            const lossLimit = -Math.floor(allocatedCapForCb * 0.04);
+            const lossLimit = -Math.floor(allocatedCapForCb * 0.02);
             if (dailyProfit <= lossLimit) {
               await commitWriteTx(db);
               return {
                 ok: false,
                 code: "DAILY_LOSS_CIRCUIT_BREAKER",
-                reason: `일일 손실 서킷브레이커(-4.0%) 발동: 당일 실현손익 ${dailyProfit.toLocaleString("ko-KR")}원 <= 한도 ${lossLimit.toLocaleString("ko-KR")}원`,
+                reason: `일일 손실 서킷브레이커(-2.0%) 발동: 당일 실현손익 ${dailyProfit.toLocaleString("ko-KR")}원 <= 한도 ${lossLimit.toLocaleString("ko-KR")}원`,
               };
             }
           } catch {}
@@ -1486,6 +1486,9 @@ export async function confirmBuyIntentAndRecordPositionAtomic(
       const existingPos = orderUuid
         ? await db.prepare("SELECT id FROM bot_positions WHERE order_uuid = ?").get(orderUuid)
         : null;
+      if (!existingPos && orderUuid && await db.prepare("SELECT id FROM trades WHERE buy_order_uuid=? LIMIT 1").get(orderUuid)) {
+        throw new Error("매수 UUID에 연결된 포지션 누락 · 원장 대조 필요");
+      }
       if (intentRow.status === "CONFIRMED" || existingPos) {
         if (intentRow.status !== "CONFIRMED") {
           await db

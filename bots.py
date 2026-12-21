@@ -848,7 +848,7 @@ def get_safe_current_price(ticker: str) -> float:
 # 2. Step 3: 공통 매수 게이트웨이 (can_enter_position)
 # =====================================================================
 
-# [Antigravity-Doc] 역할: 전 봇 공용 매수 진입 게이트웨이 — 백엔드 공존/실전 주체 검증 -> 가상모드 바이패스 -> 실전 일일 -4% 서킷브레이커 -> Graceful Drain 차단 -> 듀얼 AI 필터(risk_alert/action/bot_overrides/blacklist/multiplier) -> BTC 20MA 감축 -> 수수료 반영 최종 투입금 산출
+# [Antigravity-Doc] 역할: 전 봇 공용 매수 진입 게이트웨이 — 백엔드 공존/실전 주체 검증 -> 가상모드 바이패스 -> 실전 일일 -2% 서킷브레이커 -> Graceful Drain 차단 -> 듀얼 AI 필터(risk_alert/action/bot_overrides/blacklist/multiplier) -> BTC 20MA 감축 -> 수수료 반영 최종 투입금 산출
 # [Antigravity-Doc] 입력: bot_id, ticker, available_krw, db_path, is_paper | 반환: Tuple[bool(진입허용), float(투입원화), str(사유코드)]
 def can_enter_position(
     bot_id: str,
@@ -905,7 +905,7 @@ def can_enter_position(
 
     conn = get_db_connection(db_path)
     try:
-        # 0-1. 실전 일일 서킷 브레이커 (Daily Circuit Breaker): 당일 실현 손실이 배정원금의 -4.0% 이하 시 신규 매수 차단
+        # 0-1. 실전 일일 서킷 브레이커 (Daily Circuit Breaker): 당일 실현 손실이 배정원금의 -2.0% 이하 시 신규 매수 차단
         if not is_paper and not is_dry_run():
             today_start = datetime.datetime.now(KST_TZ).strftime("%Y-%m-%d 00:00:00")
             loss_row = conn.execute(
@@ -925,12 +925,12 @@ def can_enter_position(
             if bot_row is None:
                 bot_row = conn.execute("SELECT allocated_capital FROM bot_accounts WHERE bot_id = ?;", (norm_id,)).fetchone()
             allocated_cap = float(bot_row["allocated_capital"]) if bot_row else 0.0
-            loss_limit = -math.floor(allocated_cap * 0.04) if allocated_cap > 0 else -40000.0
+            loss_limit = -math.floor(allocated_cap * 0.02) if allocated_cap > 0 else -20000.0
             if allocated_cap > 0 and daily_profit <= loss_limit:
                 return (
                     False,
                     0.0,
-                    f"CIRCUIT_BREAKER_ACTIVE: Daily loss {daily_profit:,.0f} KRW exceeded -4.0% limit ({loss_limit:,.0f} KRW)",
+                    f"CIRCUIT_BREAKER_ACTIVE: Daily loss {daily_profit:,.0f} KRW exceeded -2.0% limit ({loss_limit:,.0f} KRW)",
                 )
 
         # 0-2. 실전 선택 봇 & 가동 상태 & 최소 주문금액(5,050원) 복원 대기 확인 (Graceful Drain 중인 해제 봇은 신규 매수 절대 차단)

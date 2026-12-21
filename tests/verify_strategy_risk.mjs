@@ -114,6 +114,8 @@ try {
   assert.equal(local.get("KRW-Z").candles.m15.length,99);
   assert.equal(md.candles.m15.length,100);
   // 메모리 쿨다운이 비어 있어도 원장의 직전 매도 이력으로 재진입을 차단한다.
+  // 이전 성과 평가용 대규모 손실을 전일로 옮겨 쿨다운만 격리한다.
+  await db.prepare("UPDATE paper_trades SET sell_date=? WHERE profit_krw < -10000").run(kst(now-86400000));
   await closed("paper_trades","cool","bot_06","KRW-Z",-100,now);
   const mdMap=new Map([["KRW-BTC",{price:100,indicators:{m15:{cur:{opening_price:100,trade_price:100}}}}],
     ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20},m60:{rsi:40,ema20:100}}}]]);
@@ -123,7 +125,15 @@ try {
   assert.equal((await opens()).n,0);
   await db.prepare("UPDATE paper_trades SET sell_date=? WHERE buy_order_uuid='cool'").run(kst(now-901000));
   await runPaperBot(db,gridBot,ctx);
+  assert.equal((await opens()).n,0);
+  await db.prepare("UPDATE paper_trades SET sell_date=? WHERE buy_order_uuid='cool'").run(kst(now-3601000));
+  await runPaperBot(db,gridBot,ctx);
   assert.equal((await opens()).n,1);
+  await db.exec("UPDATE market_regime_filter SET market_regime='BEAR'");
+  mdMap.get("KRW-Z").price=85;
+  await runPaperBot(db,gridBot,ctx);
+  assert.equal((await opens()).n,0,"하락장 신규 진입 제한 중에도 그리드 손절 허용");
+  await db.exec("UPDATE market_regime_filter SET market_regime='SIDEWAYS'");
   const flip = "ST240@2026-12-12 09:00:00";
   const stBot = await select("bot_02");
   await registerEntry(db,{mode:"live",bot:stBot,market:"KRW-BTC",key:"not-filled",setup:flip});

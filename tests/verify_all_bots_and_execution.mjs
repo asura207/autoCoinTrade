@@ -894,7 +894,7 @@ async function runTests() {
 
     // =========================================================================
     // PART 5: 전 10개 봇 Live Trading Cycle (`runLiveTradingBotsCycle`) E2E 검증
-    //         + bot_06 실전 분할비중(15%) + 서킷브레이커(-4%) + 15분 쿨다운 검증
+    //         + bot_06 실전 분할비중(15%) + 서킷브레이커(-2%) + 15분 쿨다운 검증
     // =========================================================================
     for (const sc of scenarioList) {
       await db.exec("DELETE FROM bot_positions; DELETE FROM trades;");
@@ -952,22 +952,22 @@ async function runTests() {
     }
     reportRows.push({ suite: "LiveCycle", bot: "bot_01~10", check: "All 10 Bots E2E Live Entry + Zero Churn + bot_06 15% Split", status: "PASS" });
 
-    // 5-B. 일일 서킷 브레이커 (-4.0%) + AI BLOCK 하 오픈 포지션 청산 감시 검증
+    // 5-B. 일일 서킷 브레이커 (-2.0%) + AI BLOCK 하 오픈 포지션 청산 감시 검증
     await db.exec("DELETE FROM bot_positions; DELETE FROM trades;");
     await db.prepare("UPDATE bots SET is_selected_for_live = 0, is_running = 0, allocation_ratio = 0, allocated_capital = 0, virtual_krw = 0").run();
-    await db.prepare("UPDATE bots SET is_selected_for_live = 1, is_running = 1, allocation_ratio = 100, allocated_capital = 100000, virtual_krw = 95500 WHERE bot_id = 'bot_10'").run();
+    await db.prepare("UPDATE bots SET is_selected_for_live = 1, is_running = 1, allocation_ratio = 100, allocated_capital = 100000, virtual_krw = 98000 WHERE bot_id = 'bot_10'").run();
     await db.prepare(`
       INSERT INTO trades (
         bot_id, market, buy_order_uuid, sell_order_uuid, buy_price, buy_volume, buy_amount, buy_date,
         sell_price, sell_volume, sell_amount, sell_date, profit_krw, profit_pct, status
-      ) VALUES ('bot_10', 'KRW-SUI', 'cb-buy', 'cb-sell', 1000, '100', 100000, ?, 955, '100', 95500, ?, -4500, -4.5, 'COMPLETED')
+      ) VALUES ('bot_10', 'KRW-SUI', 'cb-buy', 'cb-sell', 1000, '100', 100000, ?, 980, '100', 98000, ?, -2000, -2.0, 'COMPLETED')
     `).run(todaySameTradingKst, todaySameTradingKst);
 
     const mdMapCb = new Map([["KRW-SUI", packs.mdBot10]]);
     const tickerMapCb = new Map([["KRW-SUI", packs.mdBot10.ticker]]);
     await runLiveTradingBotsCycle({ skipUpbitApi: true, ignoreCooldown: true, mdMapOverride: mdMapCb, tickerMapOverride: tickerMapCb });
     const cbPos = await db.prepare("SELECT * FROM bot_positions WHERE bot_id = 'bot_10' AND status = 'OPEN'").all();
-    assert.equal(cbPos.length, 0, "Circuit breaker (-4.5% daily loss <= -4.0%) must block new live buys");
+    assert.equal(cbPos.length, 0, "Circuit breaker (-2.0% daily loss <= -2.0%) must block new live buys");
     const cbBot = (await getBots("live")).find((b) => b.bot_id === "bot_10");
     assert.ok(String(cbBot.last_status_msg).includes("서킷 브레이커"), `Expected circuit breaker msg, got: ${cbBot.last_status_msg}`);
 
@@ -986,7 +986,7 @@ async function runTests() {
     await runLiveTradingBotsCycle({ skipUpbitApi: true, mdMapOverride: mdMapCd, tickerMapOverride: tickerMapCd });
     const cdPos = await db.prepare("SELECT * FROM bot_positions WHERE bot_id = 'bot_05' AND status = 'OPEN'").all();
     assert.equal(cdPos.length, 0, "15-min reentry cooldown must prevent immediate rebuy on just-closed market");
-    reportRows.push({ suite: "LiveGuards", bot: "bot_05/bot_10", check: "Daily -4% Circuit Breaker + 15m Cooldown", status: "PASS" });
+    reportRows.push({ suite: "LiveGuards", bot: "bot_05/bot_10", check: "Daily -2% Circuit Breaker + 15m Cooldown", status: "PASS" });
 
     // 5-D. 실계좌 소액(53,000원 단일 봇 + AI 50% 비중) 실전 체결 & 5,000원 미만 손절 데드락 방어 버퍼 검증
     await db.exec("DELETE FROM bot_positions; DELETE FROM trades; DELETE FROM live_order_intents; DELETE FROM live_guardrail_events;");

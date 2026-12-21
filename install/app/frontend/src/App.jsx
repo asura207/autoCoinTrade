@@ -6341,7 +6341,7 @@ export default function App() {
                                 color: "#fca5a5",
                                 fontWeight: 700,
                               }}
-                              title="일일 손실 방어 서킷 브레이커 발동 (-4.0% 도달, 자정까지 신규 매수 차단)"
+                              title="일일 손실 방어 서킷 브레이커 발동 (-2.0% 도달, 자정까지 신규 매수 차단)"
                             >
                               ⚡ 서킷차단
                             </span>
@@ -6735,7 +6735,7 @@ export default function App() {
                         </span>
                       </div>
                       <div className="meta-item">
-                        <span className="meta-label">일일 손익 / 서킷 브레이커 한도 (-4.0%)</span>
+                        <span className="meta-label">일일 손익 / 서킷 브레이커 한도 (-2.0%)</span>
                         <span
                           className="meta-value"
                           style={{
@@ -6747,7 +6747,7 @@ export default function App() {
                         >
                           {formatKRW(currentBot.daily_profit_krw || 0)}
                           <span style={{ fontSize: "11.5px", color: "#94a3b8", marginLeft: "6px", fontWeight: 500 }}>
-                            (한도: -{formatKRW(currentBot.daily_loss_limit_krw || Math.floor((currentBot.allocated_capital || 0) * 0.04))})
+                            (한도: -{formatKRW(currentBot.daily_loss_limit_krw || Math.floor((currentBot.allocated_capital || 0) * 0.02))})
                           </span>
                         </span>
                       </div>

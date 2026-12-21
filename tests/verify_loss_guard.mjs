@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import Database from "better-sqlite3";
+import { ensureStrategyTables, kst } from "../backend/common/strategy_risk.mjs";
+import { costHold, lossHold, sampleEquity } from "../backend/common/loss_guard.mjs";
+import { validateLiveLedger } from "../backend/common/sell_ledger.mjs";
+
+const db = new Database(":memory:");
+db.exec(`
+  CREATE TABLE bots(bot_id TEXT, allocated_capital INT, paper_initial_capital INT);
+  INSERT INTO bots VALUES('A',100000,100000),('B',100000,100000);
+  CREATE TABLE market_regime_filter(id INT,market_regime TEXT);
+  INSERT INTO market_regime_filter VALUES(1,'SIDEWAYS');
+  CREATE TABLE trades(id INTEGER PRIMARY KEY,bot_id TEXT,market TEXT,status TEXT,
+    sell_date TEXT,profit_krw INT,sell_order_uuid TEXT,buy_order_uuid TEXT);
+  CREATE TABLE paper_trades AS SELECT * FROM trades;
+  CREATE TABLE bot_positions(bot_id TEXT,market TEXT,status TEXT,volume REAL,buy_amount INT,buy_fee INT);
+`);
+await ensureStrategyTables(db);
+const bot = {bot_id:"A"};
+const now = Date.parse("2026-12-21T00:10:00+09:00");
+const hold = (market="Z",time=now)=>lossHold(db,"live",bot,market,time);
+const sell = (pnl,minutes=0,market="X",id="A",uuid=String(minutes))=>
+  db.prepare("INSERT INTO trades(bot_id,market,status,sell_date,profit_krw,sell_order_uuid) VALUES(?,?,'COMPLETED',?,?,?)")
+    .run(id,market,kst(now-minutes*60000),pnl,uuid);
+sell(-1,30);
+assert.match(await hold("X"),/60분/);
+assert.equal(await hold("X",now+30*60000),null);
+sell(-1,25);
+sell(-1,25);
+assert.equal(await hold(),null);
+sell(-1,20);
+assert.match(await hold(),/3연속/);
+sell(100,9);
+assert.match(await hold(),/3연속/);
+assert.equal(await hold("Z",now+40*60000),null);
+sell(-2100,8);
+sell(1000,7);
+assert.match(await hold(),/봇 일일/);
+db.exec("DELETE FROM trades");
+sell(-6000,6,"Y","B");
+assert.match(await hold(),/전체/);
+assert.equal(await lossHold(db,"paper",bot,"Z",now),null);
+assert.equal(await hold("Z",now+86400000),null);
+db.exec("DELETE FROM trades; INSERT INTO bot_positions VALUES('A','X','OPEN',100,10000,5)");
+const sample = price=>sampleEquity(db,"live",new Map([["X",{trade_price:price}]]),now);
+await sample(130);
+await sample(0);
+assert.equal(await hold(),null);
+await sample(109);
+await sample(140);
+assert.match(await hold(),/고점/);
+db.exec("UPDATE market_regime_filter SET market_regime='BEAR'");
+assert.match(await lossHold(db,"paper",bot,"Z",now),/하락/);
+assert.match(costHold({take_profit_pct:0.15},{orderbook_units:[{ask_price:100.1,bid_price:100}]}),/비용/);
+assert.equal(costHold({take_profit_pct:1}),null);
+
+const t={id:24,bot_id:"A",market:"X",buy_order_uuid:"u",status:"HOLDING"};
+const p={trade_id:24,bot_id:"A",market:"X",order_uuid:"u",status:"OPEN"};
+const partial={...t,id:22,status:"COMPLETED",sell_order_uuid:"s"};
+validateLiveLedger([partial,t],[p]);
+assert.throws(()=>validateLiveLedger([{...partial,sell_order_uuid:"paper-ask-1"},t],[p]),/모의/);
+assert.throws(()=>validateLiveLedger([{...partial,bot_id:"B"},t],[p]),/소유자/);
+assert.throws(()=>validateLiveLedger([t],[{...p,trade_id:22}]),/불일치/);
+const buy = db.prepare("INSERT INTO trades(status,buy_order_uuid) VALUES(?,'same')");
+buy.run("COMPLETED");
+buy.run("HOLDING");
+assert.throws(()=>buy.run("HOLDING"),/UNIQUE/);
+db.close();
+console.log("PASS loss limits, cooldowns, KST, equity, fees, ledger ownership and partial fills");

@@ -2436,7 +2436,7 @@ export default function SettingsTab({ ctx }) {
                     5-1. 실시간 멀티채널 알림 허브 (Telegram · Discord · WebPush)
                   </h3>
                   <p style={{ margin: "4px 0 0 0", fontSize: "12.5px", color: "#94a3b8" }}>
-                    실전 매수·매도 체결, Graceful Drain 이관, 일일 -4.0% 서킷브레이커, 잔고 0 긴급 중지, 주간 로테이션 이벤트를 모바일로 즉시 수신합니다. (토큰/Webhook은 AES-256-GCM 암호화 보관)
+                    실전 매수·매도 체결, Graceful Drain 이관, 일일 -2.0% 서킷브레이커, 잔고 0 긴급 중지, 주간 로테이션 이벤트를 모바일로 즉시 수신합니다. (토큰/Webhook은 AES-256-GCM 암호화 보관)
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>

@@ -24,6 +24,7 @@ import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operation
  */
 
 import { sampleBlocked } from "./blocked_signals.mjs";
+import { costHold, lossHold, sampleEquity } from "./loss_guard.mjs";
 import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
@@ -2948,10 +2949,11 @@ export async function runPaperBot(db, bot, ctx) {
     const budget = Math.min(Math.floor(initial * ratio), Math.floor(cash));
     if (Math.floor(budget / (1 + PAPER_FEE_RATE)) < PAPER_MIN_ORDER_KRW) break;
     const candidateOb = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
+    let obQuality;
     if (candidateOb) {
       // 가상거래는 호가가 없을 때 5~8bps 모델 슬리피지로 대체 체결하므로
       // allowMissingOrderbook=true를 명시한다. 실전은 기본값(fail-closed)이다.
-      const obQuality = analyzeOrderbookQuality(candidateOb, budget, {
+      obQuality = analyzeOrderbookQuality(candidateOb, budget, {
         botId: bot.bot_id,
         setup: sig.setup || null,
         allowMissingOrderbook: true,
@@ -2965,6 +2967,11 @@ export async function runPaperBot(db, bot, ctx) {
     }
     if (bot.bot_id === "bot_02" && await usedTransition(db,"paper",market,sig.setup)) {
       firstNote ||= market + " 동일 SuperTrend 전환 이미 체결";
+      continue;
+    }
+    const hold = costHold(bot,obQuality) || await lossHold(db,"paper",bot,market);
+    if (hold) {
+      firstNote ||= market + " " + hold;
       continue;
     }
     scan.orders++;
@@ -3637,6 +3644,9 @@ export async function runArenaCycle(db, deps) {
     return { ok: false, message: lastCycleSummary };
   }
   lastPriceMap = tickerMap;
+  for (const mode of ["live","paper"]) {
+    await sampleEquity(db,mode,tickerMap).catch(e=>console.warn("[Equity guard]",mode,e.message));
+  }
   await sampleBlocked(db,tickerMap).catch(e=>console.warn("[Blocked samples]",e.message));
   await sampleTrades(db,tickerMap).catch(e=>console.warn("[Strategy samples]",e.message));
 
@@ -3689,7 +3699,7 @@ export function getArenaStatus() {
 /** [Antigravity-Doc] 가상거래 원장(`paper_trades`, `paper_bot_positions`) 및 봇별 가상 시드(100만 원) 초기화 — 실전 원장은 미접촉 */
 export async function resetArena(db) {
   publishScan(db,{});
-  await db.exec("DELETE FROM paper_trades; DELETE FROM paper_bot_positions; DELETE FROM paper_ai_weights;");
+  await db.exec("DELETE FROM paper_trades; DELETE FROM paper_bot_positions; DELETE FROM paper_ai_weights; DELETE FROM daily_equity_guard WHERE mode='paper';");
   await db.prepare(`
     UPDATE bots
     SET paper_initial_capital = ${DEFAULT_PAPER_CAPITAL},

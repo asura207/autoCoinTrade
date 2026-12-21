@@ -78,3 +78,32 @@ export async function recordSellFills(db, positions, { intentId, uuid, price, vo
   }
   return { profit, cost, sold };
 }
+
+// Validate before deleting any local rows. Partial fills share a buy UUID,
+// but only one remaining position may own it.
+export function validateLiveLedger(trades, positions=[]) {
+  const byId = new Map(), owners = new Map(), active = new Set(), seen = new Set();
+  for (const t of trades) {
+    const uuid = String(t.buy_order_uuid || "").trim();
+    if (!uuid || [uuid,t.sell_order_uuid].some(v=>String(v).startsWith("paper-")))
+      throw new Error("실거래 주문 UUID 누락 또는 모의 주문 혼입");
+    const owner = t.bot_id+"|"+t.market;
+    if (owners.has(uuid) && owners.get(uuid)!==owner) throw new Error("매수 주문 소유자 불일치");
+    if (t.status==="HOLDING") {
+      if (active.has(uuid)) throw new Error("중복 보유 주문");
+      active.add(uuid);
+    }
+    byId.set(String(t.id),t);
+    owners.set(uuid,owner);
+  }
+  for (const p of positions) {
+    const uuid = String(p.order_uuid || "").trim();
+    if (!uuid || seen.has(uuid)) throw new Error("포지션 주문 누락 또는 중복");
+    seen.add(uuid);
+    const t = byId.get(String(p.trade_id));
+    if (!t || t.buy_order_uuid!==uuid || t.bot_id!==p.bot_id || t.market!==p.market ||
+        (p.status==="OPEN")!==(t.status==="HOLDING")) throw new Error("포지션과 거래 원장 불일치");
+    if (p.status==="OPEN") active.delete(uuid);
+  }
+  if (active.size) throw new Error("보유 주문 포지션 누락");
+}

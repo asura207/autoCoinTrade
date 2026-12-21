@@ -373,7 +373,7 @@ export function formatNotificationMessage(eventType, data = {}) {
       return {
         title: `🚨 [일일 서킷 브레이커 발동] ${data.bot_id || ""}`,
         text: [
-          `🚨 [일일 손실 한도(-4.0%) 서킷 브레이커 발동]`,
+          `🚨 [일일 손실 한도(-2.0%) 서킷 브레이커 발동]`,
           `• 대상 봇: ${data.bot_nickname || data.bot_id || ""}`,
           `• 당일 누적 손익: ${Math.trunc(Number(data.daily_loss_krw || 0)).toLocaleString("ko-KR")}원 (한도: ${Math.trunc(Number(data.loss_limit_krw || 0)).toLocaleString("ko-KR")}원)`,
           `• 조치: 금일 자정(KST)까지 신규 매수 차단 (보유 포지션 청산 감시는 정상 유지)`,
