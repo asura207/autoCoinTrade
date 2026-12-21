@@ -2429,6 +2429,27 @@ async function fetchUpbitAccountBalance() {
 
       let totalBuySum = 0;
       let totalEvalSum = 0;
+      const holdings = [];
+      const untrackedHoldings = [];
+
+      // 현재 실전 봇 DB(bot_positions OPEN)에서 추적 중인 마켓별 수량/봇 목록 집계
+      const trackedQtyMap = new Map();
+      const trackedBotsMap = new Map();
+      try {
+        const openPosRows = await db
+          .prepare("SELECT bot_id, COALESCE(market, ticker) AS market, volume FROM bot_positions WHERE status = 'OPEN'")
+          .all();
+        for (const r of openPosRows || []) {
+          const m = String(r.market || "").trim();
+          if (!m) continue;
+          const v = Number(r.volume || 0);
+          if (Number.isFinite(v) && v > 0) {
+            trackedQtyMap.set(m, (trackedQtyMap.get(m) || 0) + v);
+          }
+          if (!trackedBotsMap.has(m)) trackedBotsMap.set(m, new Set());
+          if (r.bot_id) trackedBotsMap.get(m).add(String(r.bot_id));
+        }
+      } catch {}
 
       if (coinHoldings.length > 0) {
         const validMarkets = await getValidKrwMarkets(timeoutMs);
@@ -2468,8 +2489,60 @@ async function fetchUpbitAccountBalance() {
 
           totalBuySum += buyAmt;
           totalEvalSum += evalAmt;
+
+          const trackedQty = trackedQtyMap.get(mkt) || 0;
+          const untrackedQty = Math.max(0, Number((qty - trackedQty).toFixed(8)));
+          const untrackedBuyAmt = untrackedQty * avgBuyPrice;
+          const untrackedEvalAmt = untrackedQty * curPrice;
+          const trackedBots = Array.from(trackedBotsMap.get(mkt) || []);
+
+          // 소수점 8자리 극소액 찌꺼기(평가액 10원 미만 & 매수금액 100원 미만)는 목록에서 제외
+          if (evalAmt >= 10 || buyAmt >= 100) {
+            const totalProfitKrw = Math.floor(evalAmt - buyAmt);
+            const totalProfitPct = buyAmt > 0 ? Number((((evalAmt - buyAmt) / buyAmt) * 100).toFixed(2)) : 0;
+            holdings.push({
+              currency: c.currency,
+              market: mkt,
+              total_volume: Number(qty.toFixed(8)),
+              tracked_volume: Number(trackedQty.toFixed(8)),
+              untracked_volume: untrackedQty,
+              tracked_bots: trackedBots,
+              avg_buy_price: avgBuyPrice,
+              current_price: curPrice,
+              buy_amount_krw: Math.floor(buyAmt),
+              eval_amount_krw: Math.floor(evalAmt),
+              profit_krw: totalProfitKrw,
+              profit_pct: totalProfitPct,
+              tradable: evalAmt >= 5000,
+              min_order_shortfall_krw: Math.max(0, Math.ceil(5000 - evalAmt)),
+            });
+          }
+
+          if (untrackedQty > 0 && (untrackedEvalAmt >= 10 || untrackedBuyAmt >= 100)) {
+            const untrackedProfitKrw = Math.floor(untrackedEvalAmt - untrackedBuyAmt);
+            const untrackedProfitPct =
+              untrackedBuyAmt > 0 ? Number((((untrackedEvalAmt - untrackedBuyAmt) / untrackedBuyAmt) * 100).toFixed(2)) : 0;
+            untrackedHoldings.push({
+              currency: c.currency,
+              market: mkt,
+              total_volume: Number(qty.toFixed(8)),
+              tracked_volume: Number(trackedQty.toFixed(8)),
+              untracked_volume: untrackedQty,
+              avg_buy_price: avgBuyPrice,
+              current_price: curPrice,
+              buy_amount_krw: Math.floor(untrackedBuyAmt),
+              eval_amount_krw: Math.floor(untrackedEvalAmt),
+              profit_krw: untrackedProfitKrw,
+              profit_pct: untrackedProfitPct,
+              tradable: untrackedEvalAmt >= 5000,
+              min_order_shortfall_krw: Math.max(0, Math.ceil(5000 - untrackedEvalAmt)),
+            });
+          }
         }
       }
+
+      holdings.sort((a, b) => b.eval_amount_krw - a.eval_amount_krw);
+      untrackedHoldings.sort((a, b) => b.eval_amount_krw - a.eval_amount_krw);
 
       const totalBuyKrw = Math.floor(totalBuySum);
       const totalEvalKrw = Math.floor(totalEvalSum);
@@ -2489,6 +2562,8 @@ async function fetchUpbitAccountBalance() {
         eval_profit_pct: evalProfitPct,
         krw_locked: locked,
         krw_total: total,
+        holdings,
+        untracked_holdings: untrackedHoldings,
         message: "업비트 실계좌 자산 및 잔고 조회 완료",
         checked_at: checkedAt,
       };
@@ -8085,6 +8160,22 @@ export async function settleLiveSellOrderInDb({
  * @param {object} [options={}]
  * @returns {Promise<boolean>}
  */
+/**
+ * [Antigravity-Doc] 미추적 복구 / 추가매수금지 포지션 판별 헬퍼.
+ * 해당 포지션은 평가액 5,000원 미만 시 보충 매수(Buy-to-Cleanse) 및 추가 분할 매수(scale-in)를 차단하고,
+ * 현재 보유 수량의 평가금액이 5,000원 이상(거래 가능 금액)이 되었을 때 담당 봇 알고리즘에 따라 매도한다.
+ */
+export function isNoTopupRecoveryPosition(pos) {
+  if (!pos) return false;
+  const setup = String(pos.setup || "").toUpperCase();
+  const reason = String(pos.buy_reason || "");
+  return (
+    setup === "RECOVERY_NO_TOPUP" ||
+    reason.includes("추가매수금지") ||
+    reason.includes("미추적 복구")
+  );
+}
+
 export async function executeBotSellOrder(bot, pos, sellPrice, reasonLabel, options = {}) {
   return withBotMarketOrderLock(bot?.bot_id, pos?.market || pos?.ticker, () =>
     _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, options)
@@ -8360,11 +8451,15 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
   let executedSellAvgPrice = Number(sellPrice);
 
   // [방어로직 2] 평가금액이 업비트 최소주문금액(5,000원) 미만인 경우의 데드락 방어:
-  // 무한 5,500원 보충 매수 루프 방지를 위해 포지션당 15분 쿨다운 적용 + identifier 부여 + 보충 매수 체결 수량을 DB에 선반영
+  // 단, 미추적 복구/추가매수금지 포지션(RECOVERY_NO_TOPUP)은 추가 매수(Buy-to-Cleanse)를 절대 실행하지 않고
+  // 현재 보유 수량의 평가금액이 5,000원 이상(거래 가능 금액)이 될 때까지 대기한다.
+  const noTopupRecovery =
+    Boolean(options?.disableTopup) ||
+    targetPositions.some((p) => isNoTopupRecoveryPosition(p));
   const cleanseGuardKey = `${bot.bot_id}|${currentPos.id}`;
   const lastCleanseAt = cleanseAttemptMap.get(cleanseGuardKey) || 0;
   let topupStarted = false;
-  if (orderEvalFunds < 5000 && Date.now() - lastCleanseAt >= 15 * 60 * 1000 && getLiveExecutorOwner(cfg) === "node") {
+  if (!noTopupRecovery && orderEvalFunds < 5000 && Date.now() - lastCleanseAt >= 15 * 60 * 1000 && getLiveExecutorOwner(cfg) === "node") {
     cleanseAttemptMap.set(cleanseGuardKey, Date.now());
     console.warn(`[Smart Cleanse] ${currentPos.market} 평가액(${orderEvalFunds}원)이 업비트 최소주문(5,000원) 미만입니다. 청산용 보충 매수(Buy-to-Cleanse)를 시도합니다.`);
     try {
@@ -8430,7 +8525,9 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
 
   // 여전히 5,000원 미만이면 업비트 API가 거절하므로 에러 상태 기록 및 closing_lock 해제 후 안전 종료
   if (orderEvalFunds < 5000) {
-    const errMsg = `평가금액(${orderEvalFunds.toLocaleString("ko-KR")}원)이 업비트 최소주문(5,000원) 미만입니다. 업비트 앱의 '소액 코인 정리' 기능으로 정리하시면 봇이 자동 감지하여 청산 완료합니다.`;
+    const errMsg = noTopupRecovery
+      ? `평가금액(${orderEvalFunds.toLocaleString("ko-KR")}원)이 업비트 최소주문(5,000원) 미만입니다. 추가 매수 없이 5,000원 이상 도달 시 알고리즘 조건에 따라 자동 매도 대기 중입니다.`
+      : `평가금액(${orderEvalFunds.toLocaleString("ko-KR")}원)이 업비트 최소주문(5,000원) 미만입니다. 업비트 앱의 '소액 코인 정리' 기능으로 정리하시면 봇이 자동 감지하여 청산 완료합니다.`;
     console.warn(`[ExecuteSell] ${currentPos.market} 매도 보류: ${errMsg}`);
     await releaseFailedSellIntentAtomic(
       db,
@@ -9090,6 +9187,17 @@ export async function runLiveTradingBotsCycle(options = {}) {
         const md = mdMap.get(mkt);
         const book = md?.orderbook || (!options.skipUpbitApi && !upbitWsHub.isStale() && upbitWsHub.getLatestOrderbook(mkt));
         const execution = exitQuote(book);
+
+        // 미추적 복구/추가매수금지 포지션이 현재 평가금액 5,000원 미만이면 추가 매수 없이 거래 가능 금액 도달 시까지 대기
+        if (isNoTopupRecoveryPosition(pos)) {
+          const sameMktOpenAll = (openByMarket.get(mkt) || [pos]).filter((p) => !soldPosIds.has(p.id));
+          const posEvalKrw = Number(pos.volume || 0) * curPrice;
+          const mktEvalKrw = sameMktOpenAll.reduce((acc, p) => acc + Number(p.volume || 0) * curPrice, 0);
+          if (posEvalKrw < 5000 && mktEvalKrw < 5000) {
+            continue;
+          }
+        }
+
         const gridExit=bot.bot_id==="bot_06" && gridStop(openByMarket.get(mkt),curPrice,cfg,execution);
         if (gridExit) {
           if (await executeBotSellOrder(bot,pos,curPrice,gridExit,sellOpts)) soldPosIds.add(pos.id);
@@ -9336,11 +9444,15 @@ export async function runLiveTradingBotsCycle(options = {}) {
 
         const md = mdMap.get(mkt);
         const held = (refreshedBot.open_positions || []).filter((p) => p.market === mkt);
+        if (held.some((p) => isNoTopupRecoveryPosition(p))) continue;
         if (bot.bot_id === "bot_10" && held.length >= 2) continue;
 
         // 매도 직후 동일 종목 재진입 쿨다운(15분)은 아래 precheckLiveBuyPaceLimits에서 통합 검사 및 쓰로틀 로그/상태 기록
         const grid = bot.bot_id==="bot_06" ? await gridState(db,"live",mkt,held) : null;
         const sig = evaluateStrategy(bot.bot_id, md, md.indicators, held, {
+          execution: bot.bot_id === "bot_10" && held.length
+            ? exitQuote(md.orderbook || (!options.skipUpbitApi && !upbitWsHub.isStale() && upbitWsHub.getLatestOrderbook(mkt)))
+            : undefined,
           cycleCount:grid?.count,
           params,
           momentumRank: rankMap,

@@ -621,6 +621,8 @@ export default function App() {
     eval_profit_pct: null,
     krw_locked: null,
     krw_total: null,
+    holdings: [],
+    untracked_holdings: [],
     message: "",
     checked_at: "",
   });
@@ -2943,6 +2945,8 @@ export default function App() {
           eval_profit_pct: data.eval_profit_pct ?? null,
           krw_locked: data.krw_locked ?? null,
           krw_total: krwTotal,
+          holdings: Array.isArray(data.holdings) ? data.holdings : [],
+          untracked_holdings: Array.isArray(data.untracked_holdings) ? data.untracked_holdings : [],
           message: data.message || "",
           checked_at: data.checked_at || "",
         });
@@ -2959,6 +2963,8 @@ export default function App() {
           eval_profit_pct: null,
           krw_locked: null,
           krw_total: null,
+          holdings: [],
+          untracked_holdings: [],
           message: `업비트 계좌 잔고 조회 실패 (HTTP ${resp.status})`,
           checked_at: "",
         });
@@ -2976,6 +2982,8 @@ export default function App() {
         eval_profit_pct: null,
         krw_locked: null,
         krw_total: null,
+        holdings: [],
+        untracked_holdings: [],
         message: `백엔드 서버 연결 실패: ${err.message}`,
         checked_at: "",
       });
@@ -5211,6 +5219,143 @@ export default function App() {
                   </span>
                 </div>
               </div>
+
+              {/* 업비트 실계좌 미추적 코인 목록 (봇 DB OPEN 포지션에 등록되지 않은 실계좌 보유 잔고) */}
+              {upbitAccount.success && (
+                <div
+                  style={{
+                    marginTop: "14px",
+                    paddingTop: "12px",
+                    borderTop: "1px solid rgba(148, 163, 184, 0.18)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: "8px",
+                      flexWrap: "wrap",
+                      gap: "6px",
+                    }}
+                  >
+                    <div style={{ fontSize: "13px", fontWeight: 700, color: "#fbbf24" }}>
+                      ⚠️ 업비트 미추적 코인 목록 ({(upbitAccount.untracked_holdings || []).length}건)
+                    </div>
+                    <span style={{ fontSize: "11.5px", color: "#94a3b8" }}>
+                      업비트 실계좌에 보유 중이지만 봇 DB에 미등록된 코인 (극소액 10원 미만 제외)
+                    </span>
+                  </div>
+
+                  {(upbitAccount.untracked_holdings || []).length === 0 ? (
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "#94a3b8",
+                        background: "rgba(15, 23, 42, 0.45)",
+                        border: "1px solid rgba(148, 163, 184, 0.15)",
+                        borderRadius: "8px",
+                        padding: "8px 12px",
+                      }}
+                    >
+                      미추적 코인이 없습니다. (업비트 실계좌 보유 코인이 모두 봇에 정상 추적 중입니다)
+                    </div>
+                  ) : (
+                    <div className="table-container" style={{ marginTop: "4px" }}>
+                      <table className="board-table" style={{ fontSize: "12.5px" }}>
+                        <thead>
+                          <tr>
+                            <th>코인(마켓)</th>
+                            <th style={{ textAlign: "right" }}>미추적 수량</th>
+                            <th style={{ textAlign: "right" }}>평단가 / 현재가</th>
+                            <th style={{ textAlign: "right" }}>매수금액 / 평가금액</th>
+                            <th style={{ textAlign: "right" }}>평가손익</th>
+                            <th style={{ textAlign: "center" }}>거래 가능 여부</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(upbitAccount.untracked_holdings || []).map((item) => {
+                            const isProfit = Number(item.profit_krw || 0) > 0;
+                            const isLoss = Number(item.profit_krw || 0) < 0;
+                            return (
+                              <tr key={`untracked-${item.market}`}>
+                                <td>
+                                  <strong style={{ color: "#f8fafc" }}>{item.market}</strong>
+                                </td>
+                                <td style={{ textAlign: "right", fontFamily: "monospace", color: "#e2e8f0" }}>
+                                  {Number(item.untracked_volume || 0).toLocaleString("ko-KR", {
+                                    maximumFractionDigits: 8,
+                                  })}
+                                </td>
+                                <td style={{ textAlign: "right" }}>
+                                  <div style={{ color: "#cbd5e1" }}>
+                                    평단 {formatCoinUnitPrice(item.avg_buy_price)}원
+                                  </div>
+                                  <div style={{ color: "#38bdf8", fontSize: "11.5px" }}>
+                                    현재 {formatCoinUnitPrice(item.current_price)}원
+                                  </div>
+                                </td>
+                                <td style={{ textAlign: "right" }}>
+                                  <div style={{ color: "#cbd5e1" }}>
+                                    {Number(item.buy_amount_krw || 0).toLocaleString("ko-KR")}원
+                                  </div>
+                                  <div style={{ color: "#f8fafc", fontWeight: 600 }}>
+                                    {Number(item.eval_amount_krw || 0).toLocaleString("ko-KR")}원
+                                  </div>
+                                </td>
+                                <td
+                                  style={{
+                                    textAlign: "right",
+                                    fontWeight: 600,
+                                    color: isProfit ? "#ef4444" : isLoss ? "#3b82f6" : "#94a3b8",
+                                  }}
+                                >
+                                  {isProfit ? "+" : ""}
+                                  {Number(item.profit_krw || 0).toLocaleString("ko-KR")}원 (
+                                  {isProfit ? "+" : ""}
+                                  {Number(item.profit_pct || 0)}%)
+                                </td>
+                                <td style={{ textAlign: "center" }}>
+                                  {item.tradable ? (
+                                    <span
+                                      style={{
+                                        fontSize: "11px",
+                                        padding: "2px 8px",
+                                        borderRadius: "6px",
+                                        background: "rgba(34, 197, 94, 0.15)",
+                                        border: "1px solid rgba(34, 197, 94, 0.35)",
+                                        color: "#86efac",
+                                        fontWeight: 700,
+                                      }}
+                                    >
+                                      매도 가능 (5,000원 이상)
+                                    </span>
+                                  ) : (
+                                    <span
+                                      style={{
+                                        fontSize: "11px",
+                                        padding: "2px 8px",
+                                        borderRadius: "6px",
+                                        background: "rgba(251, 191, 36, 0.15)",
+                                        border: "1px solid rgba(251, 191, 36, 0.35)",
+                                        color: "#fde68a",
+                                        fontWeight: 700,
+                                      }}
+                                    >
+                                      5,000원 미만 (부족{" "}
+                                      {Number(item.min_order_shortfall_krw || 0).toLocaleString("ko-KR")}원)
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* [Antigravity-Doc] AI 주간 최적 봇 자동 편성 카드 (1주일 주기 TOP 3 봇 추천 및 즉시 재평가 트리거) */}
@@ -7113,6 +7258,28 @@ export default function App() {
                                         }}
                                       >
                                         {stepLevel}차 진입
+                                      </span>
+                                    )}
+                                    {(String(pos.setup || "").toUpperCase() === "RECOVERY_NO_TOPUP" ||
+                                      String(pos.buy_reason || "").includes("추가매수금지") ||
+                                      String(pos.buy_reason || "").includes("미추적 복구")) && (
+                                      <span
+                                        style={{
+                                          fontSize: "10.5px",
+                                          padding: "1px 6px",
+                                          borderRadius: "4px",
+                                          background:
+                                            evalAmt < 5000
+                                              ? "rgba(251, 191, 36, 0.2)"
+                                              : "rgba(34, 197, 94, 0.2)",
+                                          color: evalAmt < 5000 ? "#fde68a" : "#86efac",
+                                          fontWeight: 700,
+                                        }}
+                                        title={pos.buy_reason || "추가 매수 없이 5,000원 이상 도달 시 알고리즘 매도"}
+                                      >
+                                        {evalAmt < 5000
+                                          ? "복구 · 5,000원 도달 대기 (추가매수 없음)"
+                                          : "복구 · 알고리즘 매도 감시중"}
                                       </span>
                                     )}
                                   </div>
