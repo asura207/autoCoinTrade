@@ -6466,8 +6466,10 @@ function getSafeOrderKrw(bot, ratio = null, aiMultiplier = 1.0, options = {}) {
   if (!Number.isFinite(orderKrw) || orderKrw < SAFE_ADJUSTED_MIN_KRW) {
     orderKrw = maxAffordable >= SAFE_ADJUSTED_MIN_KRW ? SAFE_ADJUSTED_MIN_KRW : 0;
   }
-  if (bot.bot_id === "bot_03") {
-    const cap = Math.floor(rawAlloc * momentumMaxRatio / 1.0005);
+  if (bot.bot_id === "bot_03" || (bot.bot_id === "bot_02" && ratio != null)) {
+    // Never override the signal budget with an absolute order size or minimum order.
+    const capRatio = bot.bot_id === "bot_03" ? momentumMaxRatio : (rawRatio > 1 ? rawRatio / 100 : rawRatio);
+    const cap = Math.floor(rawAlloc * capRatio / 1.0005);
     if (!(cap >= SAFE_ADJUSTED_MIN_KRW)) return 0;
     orderKrw = Math.min(orderKrw, cap);
   }

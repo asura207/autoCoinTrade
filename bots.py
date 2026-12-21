@@ -1068,6 +1068,8 @@ def can_enter_position(
                     f"Insufficient KRW (<5000): Available={available_krw:,.0f}원, Calculated={invest_krw:,.0f}원",
                 )
 
+        if norm_id == "bot_02":
+            invest_krw = min(invest_krw, max_orderable_krw)
         final_invest_krw = math.floor(invest_krw)
         return True, float(final_invest_krw), "OK"
 
@@ -3055,7 +3057,7 @@ def _run_specialized_single_pos_bot(
             conn = get_db_connection(db_path)
             b_row = conn.execute("SELECT is_selected_for_live, is_running, stop_loss_pct FROM bots WHERE bot_id = ?;", (norm_id,)).fetchone()
             allow_new_buys = bool(b_row["is_selected_for_live"]) and bool(b_row["is_running"]) if b_row else True
-            bot_acc = conn.execute("SELECT virtual_krw FROM bot_accounts WHERE bot_id = ?;", (norm_id,)).fetchone()
+            bot_acc = conn.execute("SELECT virtual_krw, allocated_capital FROM bot_accounts WHERE bot_id = ?;", (norm_id,)).fetchone()
             available_krw = float(bot_acc["virtual_krw"]) if bot_acc else 0.0
             open_rows = conn.execute(
                 "SELECT * FROM bot_positions WHERE (bot_id = ? OR bot_id = ?) AND status = 'OPEN';",
@@ -3110,11 +3112,17 @@ def _run_specialized_single_pos_bot(
                     cur_price = get_safe_current_price(tk)
                     if cur_price <= 0:
                         continue
-                    sig, reason, _, _ = eval_fn(tk, cur_price, None, scan_tickers)
+                    sig, reason, entry_atr, _ = eval_fn(tk, cur_price, None, scan_tickers)
                     if sig == "BUY":
-                        if norm_id == "bot_03" and available_krw * order_ratio < MIN_ORDER_KRW:
-                            continue
-                        budget = max(MIN_ORDER_KRW, available_krw * order_ratio) if available_krw * order_ratio >= MIN_ORDER_KRW else available_krw
+                        budget = available_krw * order_ratio
+                        if norm_id == "bot_02":
+                            risk_pct = max(1.0, 200 * entry_atr / cur_price) + 0.25
+                            capital = float(bot_acc["allocated_capital"] or 0)
+                            budget = min(budget, capital * 0.6 / risk_pct)
+                        if budget < MIN_ORDER_KRW:
+                            if norm_id in ("bot_02", "bot_03"):
+                                continue
+                            budget = available_krw
                         can_enter, invest_krw, _ = can_enter_position(bot_id, tk, budget, db_path=db_path)
                         if can_enter:
                             buy_res = execute_buy_order(bot_id, tk, invest_krw, step_level=1, db_path=db_path,
@@ -3148,21 +3156,31 @@ def run_bot_02_supertrend(stop_event, bot_id: str = "bot_02", db_path: Optional[
                 use_four = str(pos.get("setup") or "").startswith("ST240@") or "SUPERTREND_4H" in str(pos.get("buy_reason"))
                 if minutes != (240 if use_four else 60):
                     continue
-            bars = get_cached_ohlcv(tk, interval=f"minute{minutes}", count=max(80 if minutes == 60 else 65, period + 1))
+            bars = get_cached_ohlcv(tk, interval=f"minute{minutes}", count=max(80 if minutes == 60 else 65, period + 2))
             if bars is None or len(bars) < max(30, period + 1):
                 continue
             up, flip, line, _ = compute_supertrend_df(bars, 10, 3.0)
-            atr = float(_wilder_atr(bars, period).iloc[-1])
+            atr = float(_wilder_atr(bars, period).iloc[-2])
             avg_vol = bars["volume"].iloc[-22:-2].mean()
-            ratio = bars["volume"].iloc[-2:].max() / avg_vol if avg_vol > 0 else 0
+            ratio = bars["volume"].iloc[-2] / avg_vol if avg_vol > 0 else 0
             if pos is not None:
                 peak = max(float(pos.get("highest_price") or price), price)
                 if atr > 0 and price <= peak - float(cfg.get("atr_multiplier", 2.5)) * atr:
                     return "SELL", "SUPERTREND_ATR_TRAILING", atr, ratio
                 return "HOLD", "", atr, ratio
+            if not (up and flip and price > line and math.isfinite(atr) and atr > 0):
+                continue
             if minutes == 240 and flip == bars.index[-4].strftime("%Y-%m-%d %H:%M:%S"):
                 continue
-            if up and flip and price > line and ratio >= float(cfg.get("volume_multiplier", 1.5)):
+            if flip == bars.index[-1].strftime("%Y-%m-%d %H:%M:%S"):
+                ratio = bars["volume"].iloc[-1] / avg_vol if avg_vol > 0 else 0
+                if not price > bars["high"].iloc[-2]:
+                    continue
+            else:
+                start, close = bars["open"].iloc[-2], bars["close"].iloc[-2]
+                if not (start < close and start <= price <= close + atr):
+                    continue
+            if ratio >= float(cfg.get("volume_multiplier", 1.5)):
                 return "BUY", f"ST{minutes}@{flip}", atr, ratio
         return "HOLD", "", 0.0, 1.0
 
@@ -3227,7 +3245,7 @@ def run_bot_05_bb_reversal(stop_event, bot_id: str = "bot_05", db_path: Optional
             return "HOLD", "", 0.0, 1.0
         mid, _, low_b, _ = compute_bollinger_bands(df15, period, float(cfg.get("bb_std", cfg.get("bb_stddev", 2))))
         rsi_s = compute_rsi(df15, 14)
-        atr_val = float(compute_atr(df15, 14).iloc[-1]) if len(df15) >= 16 else 0.0
+        atr_val = float(_wilder_atr(df15, int(cfg.get("atr_period", 14))).iloc[-2])
         vm = float(df15["volume"].iloc[-22:-2].mean()) if len(df15) >= 22 else 0.0
         rvol = float(df15["volume"].iloc[-1]) / vm if vm > 0 else 1.0
         mid_val = float(mid.iloc[-1])
@@ -3255,6 +3273,8 @@ def run_bot_05_bb_reversal(stop_event, bot_id: str = "bot_05", db_path: Optional
         recent = rsi_s.iloc[-4:-1]
         if (touched and closed > df15["open"].iloc[-2] and min(price, closed) > low_b.iloc[-2]
                 and min(price, closed) > df15["high"].iloc[-3]
+                and atr_val > 0 and vm > 0 and df15["volume"].iloc[-2] >= vm
+                and check_upper_wick_and_overextension(df15.iloc[:-1], price)[0]
                 and recent.notna().all() and recent.iloc[-1] > recent.iloc[-2]
                 and recent.min() <= float(cfg.get("rsi_threshold", 32))):
             return "BUY", "BB_REVERSAL_BOUNCE", atr_val, rvol

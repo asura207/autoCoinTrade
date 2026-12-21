@@ -467,9 +467,12 @@ export function buildIndicators(marketData, options = {}) {
     const closes = m240.map((c) => Number(c.trade_price));
     const lastClosedVol = Number(m240[m240.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m240, 2, 20);
+    const atr240 = computeAtrSeries(m240, atrPeriod);
     ind.m240 = {
       closed: m240.at(-2),
-      atr14: computeAtrSeries(m240, atrPeriod).at(-1) ?? null,
+      currentVolRatio: avg20 > 0 ? Number(m240.at(-1).candle_acc_trade_volume || 0) / avg20 : 0,
+      closedAtr: atr240.at(-2),
+      atr14: atr240.at(-1) ?? null,
       closes,
       ma5: computeSma(closes, 5),
       ma20: computeSma(closes, 20),
@@ -490,6 +493,9 @@ export function buildIndicators(marketData, options = {}) {
     const lastClosedVol = Number(m60[m60.length - 2]?.candle_acc_trade_volume || 0);
     const avg20 = avgVolume(m60, 2, 20);
     ind.m60 = {
+      closed: m60.at(-2),
+      currentVolRatio: avg20 > 0 ? Number(m60.at(-1).candle_acc_trade_volume || 0) / avg20 : 0,
+      closedAtr: atr14.at(-2),
       closedEma20: ema20.at(-2), closedEma60: ema60.at(-2),
       closes,
       rsi: computeRsi(closes, 14),
@@ -554,6 +560,7 @@ export function buildIndicators(marketData, options = {}) {
       bandwidthSeries,
       ema20: ema20Arr15.length ? ema20Arr15[n - 1] : null,
       ema60: ema60Arr15.length ? ema60Arr15[n - 1] : null,
+      closedAtr: atr14_15m.at(-2),
       atr14: atr14_15m[atr14_15m.length - 1] ?? null,
       macdSeries,
       cur,
@@ -863,7 +870,9 @@ export function evaluateSmartExit({
   // 3. ATR 기반 동적 트레일링 스탑 (Dynamic ATR Trailing Stop)
   const [baseFrame, hard, trail] = exitProfiles[normId] || exitProfiles.bot_01;
   const frame = normId === "bot_02" ? supertrendFrame(position) : baseFrame;
-  const atr = Number(indicators?.[frame]?.atr14 || 0);
+  const data = indicators?.[frame];
+  const atr = Number((normId === "bot_02" || normId === "bot_05")
+    ? data?.closedAtr ?? data?.atr14 ?? 0 : data?.atr14 ?? 0);
   if (atr > 0) {
     // 3-1. 진입가 대비 1.6 * ATR 하락 시 손절
     // (분할 그리드 bot_06 및 Jack Kellogg Setup B 2분할 반등 포지션은 자체 분할/기준선 손절을 사용하므로 15m ATR 선손절 제외)
@@ -1563,7 +1572,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "ATR 추세추종",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "1시간/4시간봉 SuperTrend 상승 전환 & 거래량(20봉 평균 1.5배) 돌파 진입 | 동일 전환 1회 진입 · 진입 주기 2.5×ATR(14) 추적",
+    description: "1시간/4시간 SuperTrend 전환봉 거래량과 직전 고점 돌파 또는 확정 양봉 지지 확인 · 2 ATR 및 비용 기준 주문 비중 제한 · 동일 전환 1회",
     min_volume_krw: 8000000000,
     stop_loss_pct: 4.0,
     take_profit_pct: 15.0,
@@ -1611,7 +1620,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "역추세·그리드",
     strategy_sub_label: "볼린저 역추세",
     strategy_rule: "SIDEWAYS/과매도 반등 ALLOW, 패닉 폭락 BLOCK",
-    description: "밴드 하단 반등 후 직전 고점 회복 시 매수. 1시간 하락 추세와 밴드 하단 하락이 겹치면 진입 보류",
+    description: "밴드 하단 반등 후 직전 고점 회복, 확정 양봉의 평균 이상 거래량과 상위 35% 종가 확인",
     min_volume_krw: 8000000000,
     stop_loss_pct: 2.0,
     take_profit_pct: 3.5,
@@ -1811,22 +1820,33 @@ const STRATEGIES = {
     const mult = Number(params.atr_multiplier ?? 2.5);
     const volMult = Number(params.volume_multiplier ?? 1.5); // 단일 원천: ARENA 시드 volume_multiplier=1.5
     if (held.length > 0) {
-      const atr = ind[supertrendFrame(held[0])]?.atr14;
+      const frame = ind[supertrendFrame(held[0])];
+      const atr = frame?.closedAtr ?? frame?.atr14;
       const peak = Math.max(Number(options.peakPrice || 0), price);
       if (atr && peak > 0 && price <= peak - mult * atr) {
         return sell(`ATR 트레일링 스탑 (고점 ${ko(peak)} - ${mult}×ATR)`);
       }
       return hold("보유 중 (ATR 트레일링 감시)");
     }
-    const st60 = ind.m60?.supertrend;
-    const st240 = ind.m240?.supertrend;
-    const up60 = st60 && st60.isUp && st60.flipUpBarsAgo !== null && st60.flipUpBarsAgo <= 3 && price > st60.lastLine;
-    const up240 = st240 && st240.isUp && st240.flipUpBarsAgo !== null && st240.flipUpBarsAgo <= 2 && price > st240.lastLine;
-    if (up60 && st60.flipTime && ind.m60.volRatio >= volMult) {
-      return buy(`1시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m60.volRatio, 1)}배 · ST60@${st60.flipTime}`, {setup: `ST60@${st60.flipTime}`});
-    }
-    if (up240 && st240.flipTime && ind.m240.volRatio >= volMult) {
-      return buy(`4시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(ind.m240.volRatio, 1)}배 · ST240@${st240.flipTime}`, {setup: `ST240@${st240.flipTime}`});
+    for (const minutes of [60, 240]) {
+      const frame = ind["m" + minutes];
+      const st = frame?.supertrend;
+      const candle = frame?.closed;
+      if (!st?.isUp || !st.flipTime || !Number.isInteger(st.flipUpBarsAgo) ||
+          st.flipUpBarsAgo < 0 || st.flipUpBarsAgo > (minutes === 60 ? 3 : 2)) continue;
+      // A new flip needs its own volume and a breakout above the prior high.
+      const fresh = st.flipUpBarsAgo === 0;
+      const volume = fresh ? frame.currentVolRatio : frame.lastClosedVolRatio;
+      if (!(Number.isFinite(frame.closedAtr) && frame.closedAtr > 0 && volume >= volMult && price > st.lastLine)) continue;
+      if (fresh ? !(price > candle?.high_price) :
+          !(candle?.trade_price > candle?.opening_price && price >= candle.opening_price &&
+            price <= Number(candle.trade_price) + frame.closedAtr)) continue;
+      // Budget 0.6% of capital at two ATRs plus 0.25% modeled round-trip costs.
+      const riskPct = Math.max(1, 200 * frame.closedAtr / price) + 0.25;
+      const ratio = Math.min(normalizedOrderRatio(params), 0.6 / riskPct);
+      const setup = `ST${minutes}@${st.flipTime}`;
+      return buy(`${minutes/60}시간봉 SuperTrend 상승 전환 · 거래량 ${fmt(volume,1)}배 · ${setup}`,
+        {setup, order_ratio:ratio});
     }
     return hold("SuperTrend 상승 전환 + 거래량 돌파 대기");
   },
@@ -1921,6 +1941,10 @@ const STRATEGIES = {
       return hold("1시간 하락 추세와 BB 하단 동반 하락");
     if (!(Math.min(price,m.closed.trade_price) > m.priorHigh))
       return hold("반등 후 직전 봉 고점 회복 대기");
+    if (!(m.closedAtr > 0 && m.closedVolRatio >= 1))
+      return hold("반등 확정봉 평균 거래량 및 ATR 확인 대기");
+    const bounce = checkUpperWickAndOverextension(m.closed, price);
+    if (!bounce.ok) return hold(bounce.reason);
     return buy(`BB 하단 확정 양봉 복귀 · RSI ${fmt(rsi[1],1)} → ${fmt(rsi[2],1)}`);
   },
 

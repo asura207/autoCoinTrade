@@ -461,6 +461,24 @@ class TestPythonQaVerification(unittest.TestCase):
             self.assertGreater(atr, 0)
             self.assertLess(line, closes[size-1])
 
+    def test_supertrend_signal_volume_and_atr(self):
+        closes = [1120 - i * 2 for i in range(58)] + [1045]
+        bars = pd.DataFrame({"close": closes, "open": np.array(closes) - 1,
+                             "high": np.array(closes) + 3, "low": np.array(closes) - 2,
+                             "volume": [1000] * 57 + [3000, 1000]},
+                            index=pd.date_range("2026-12-01", periods=59, freq="h"))
+        with patch.object(bots, "_run_specialized_single_pos_bot") as worker, \
+                patch.object(bots, "_strategy_params", return_value={}), \
+                patch.object(bots, "get_cached_ohlcv", return_value=bars):
+            bots.run_bot_02_supertrend(None)
+            evaluate = worker.call_args.args[2]
+            self.assertEqual(evaluate("KRW-X", 1045, None, [])[0], "HOLD")
+            bars.loc[bars.index[-1], "volume"] = 3000
+            signal, setup, atr, _ = evaluate("KRW-X", 1045, None, [])
+            self.assertEqual(signal, "BUY")
+            self.assertTrue(setup.startswith("ST60@"))
+            self.assertAlmostEqual(atr, bots._wilder_atr(bars, 14).iloc[-2])
+
     def test_09_db_wrapper_context_manager_and_bot10_parity(self):
         # Verify SqliteConnectionWrapper supports `with` context manager and column-name access (`market_regime`)
         with init_db.get_db_connection(self.db_path) as conn:

@@ -30,7 +30,14 @@ try {
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
   assert.match(strategyVersion(await select("bot_03")),/^0\.0\.57-/);
   assert.match(strategyVersion(await select("bot_06")),/^0\.0\.56-/);
-  for (const id of ["bot_04","bot_05","bot_09"]) {
+  for (const [id,previous] of [["bot_02","0.0.44"],["bot_05","0.0.55"]]) {
+    const bot = await select(id);
+    const version = strategyVersion(bot);
+    assert.match(version,/^0\.0\.58-/);
+    assert.equal(currentEntry(bot,{version}),true);
+    assert.equal(currentEntry(bot,{version:version.replace("0.0.58",previous)}),false);
+  }
+  for (const id of ["bot_04","bot_09"]) {
     const bot = await select(id);
     const version = strategyVersion(bot);
     assert.match(version,/^0\.0\.55-/);

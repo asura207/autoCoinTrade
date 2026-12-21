@@ -139,10 +139,10 @@ function buildScenarioPack() {
         return { open: c + 1, high: c + 3, low: c - 2, close: c, vol: 1000 };
       }
       if (i === 58) return { open: 1006, high: 1048, low: 1005, close: 1045, vol: 2600 };
-      return { open: 1045, high: 1068, low: 1043, close: 1065, vol: 2800 };
+      return { open: 1045, high: 1050, low: 1043, close: 1049, vol: 2800 };
     });
-    const price = 1065;
-    const md = { market: "KRW-ETH", price, ticker: { trade_price: price, acc_trade_price_24h: 30000000000 }, candles: { day: makeSteadyDayCandles(65, 1065), m240: [], m60, m15: makeSteadySeriesCandles(60, 15) } };
+    const price = 1049;
+    const md = { market: "KRW-ETH", price, ticker: { trade_price: price, acc_trade_price_24h: 30000000000 }, candles: { day: makeSteadyDayCandles(65, 1049), m240: [], m60, m15: makeSteadySeriesCandles(60, 15) } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -353,6 +353,32 @@ async function runTests() {
     );
     const atr2 = packs.mdBot02.indicators.m60.atr14;
     assert.match(b2Buy.setup, /^ST60@/);
+    for (const change of [
+      h => h.closedAtr = 0,
+      h => h.lastClosedVolRatio = 1,
+      h => h.closed.trade_price = 1020,
+      h => h.closed.opening_price = 1050
+    ]) {
+      const indicators = structuredClone(packs.mdBot02.indicators);
+      change(indicators.m60);
+      assert.equal(evaluateStrategy("bot_02",packs.mdBot02,indicators,[]).signal,"HOLD");
+    }
+    assert.equal(evaluateStrategy("bot_02",{price:1065},packs.mdBot02.indicators,[]).signal,"HOLD");
+    const fresh = structuredClone(packs.mdBot02.indicators);
+    fresh.m60.supertrend.flipUpBarsAgo = 0;
+    fresh.m60.currentVolRatio = 1;
+    const signal = price => evaluateStrategy("bot_02",{price},fresh,[]);
+    assert.equal(signal(1049).signal,"HOLD");
+    fresh.m60.currentVolRatio = 2;
+    assert.equal(signal(1048).signal,"HOLD");
+    assert.equal(signal(1049).signal,"BUY");
+    fresh.m60.closedAtr = 20;
+    assert.equal(signal(1049).order_ratio,0.6/(4000/1049+0.25));
+    for (const [botId,key] of [["bot_02","m60"],["bot_05","m15"]]) {
+      const args = {botId,position:{avg_buy_price:1000},currentPrice:985,stopLossPct:2};
+      assert.equal(evaluateSmartExit({...args,indicators:{[key]:{closedAtr:20,atr14:2}}}),null);
+      assert.equal(evaluateSmartExit({...args,indicators:{[key]:{closedAtr:2,atr14:20}}})?.exitType,"ATR_HARD_STOP");
+    }
     const stFrames = {m60:{atr14:2}, m240:{atr14:20}};
     const stPos = {avg_buy_price:1000,setup:"ST240@2026-12-12 09:00:00"};
     assert.equal(evaluateSmartExit({botId:"bot_02",position:stPos,currentPrice:985,indicators:stFrames}),null);
@@ -485,6 +511,15 @@ async function runTests() {
     assert.match(evaluateStrategy("bot_05",bounce,falling,[]).reason,/동반 하락/);
     assert.equal(evaluateStrategy("bot_05",bounce,{...falling,m60:null},[]).signal,"HOLD");
     assert.match(evaluateStrategy("bot_05",{...bounce,price:955},bounce.indicators,[]).reason,/고점 회복/);
+    for (const change of [
+      m => m.closedVolRatio = 0.99,
+      m => m.closed.high_price = 980,
+      m => m.closedAtr = 0
+    ]) {
+      const indicators = structuredClone(bounce.indicators);
+      change(indicators.m15);
+      assert.equal(evaluateStrategy("bot_05",bounce,indicators,[]).signal,"HOLD");
+    }
     const b5Buy = evaluateStrategy("bot_05", packs.mdBot05, packs.mdBot05.indicators, [], { isLive: true });
     assert.equal(b5Buy.signal, "BUY", `bot_05 oversold bounce should BUY, got: ${b5Buy.reason}`);
     assert.equal(
@@ -876,6 +911,9 @@ async function runTests() {
       0,
       "Must refuse < 5,255 KRW balance that drops under Upbit 5,000 KRW floor on normal stop loss"
     );
+    const sized = {bot_id:"bot_02", virtual_krw:100000, allocated_capital:100000, config:{order_krw:50000}};
+    assert.equal(getSafeOrderKrw(sized,0.04,1),0);
+    assert.equal(getSafeOrderKrw(sized,0.1,1.5),Math.floor(10000/1.0005));
     const bufferedMinOrder = getSafeOrderKrw(
       { virtual_krw: 53000, allocated_capital: 53000, config: { order_ratio: 0.15 } },
       0.15,
