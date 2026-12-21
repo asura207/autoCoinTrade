@@ -8929,6 +8929,16 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
         }
       }
 
+      if (isNoTopupRecoveryPosition(pos)) {
+        const posEvalKrw = Number(pos.volume || 0) * price;
+        const mktEvalKrw = openRows
+          .filter((p) => p.bot_id === pos.bot_id)
+          .reduce((acc, p) => acc + Number(p.volume || 0) * price, 0);
+        if (posEvalKrw < 5000 && mktEvalKrw < 5000) {
+          continue;
+        }
+      }
+
       const pnlPct = ((price - avgBuy) / avgBuy) * 100.0;
       const stopLossPct = -Math.abs(Number(pos.stop_loss_pct || 2.5));
       const takeProfitPct = Math.abs(Number(pos.take_profit_pct || 4.5));

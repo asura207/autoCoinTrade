@@ -12,7 +12,7 @@ export function quantity(n) {
   return (digits.slice(0, -8) + "." + digits.slice(-8)).replace(/\.?0+$/, "");
 }
 
-const share = (amount, part, total) => Number(BigInt(amount) * part / total);
+const share = (amount, part, total) => Number(BigInt(Math.round(Number(amount) || 0)) * part / total);
 
 export async function recordSellFills(db, positions, { intentId, uuid, price, volume, funds, fee, now, reason }) {
   const available = positions.reduce((acc, p) => acc + units(p.volume), 0n);
