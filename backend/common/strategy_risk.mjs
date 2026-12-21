@@ -7,8 +7,8 @@ import { ensureBlockedSignals } from "./blocked_signals.mjs";
 // 주문 로직을 변경할 때 해당 봇 또는 Setup의 기준 버전만 갱신한다.
 // 0.0.44는 현행 로직의 기존 원장과 연결하기 위한 기준이며 앱 릴리스와 독립적이다.
 const revisions = {
-  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.44", bot_04:"0.0.44", bot_05:"0.0.44",
-  bot_06:"0.0.44", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.44",
+  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.44", bot_04:"0.0.55", bot_05:"0.0.55",
+  bot_06:"0.0.44", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.55",
   bot_10:{ A:"0.0.44", B:"0.0.44" }
 };
 const snapshot = bot => JSON.stringify([bot.config_json ?? JSON.stringify(bot.config||{}),bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);

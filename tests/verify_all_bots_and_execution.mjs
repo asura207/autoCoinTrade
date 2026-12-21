@@ -196,7 +196,7 @@ function buildScenarioPack() {
       return { open: 942, high: 957, low: 939, close: 956, vol: 1600 };
     });
     const price = 956;
-    const md = { market: "KRW-DOGE", price, ticker: { trade_price: price, acc_trade_price_24h: 25000000000 }, candles: { day: makeSteadyDayCandles(65, 956), m240: [], m60: [], m15 } };
+    const md = { market: "KRW-DOGE", price, ticker: { trade_price: price, acc_trade_price_24h: 25000000000 }, candles: { day: makeSteadyDayCandles(65, 956), m240: [], m60: makeSteadySeriesCandles(65,60, i=>({open:900+i,high:902+i,low:899+i,close:901+i,vol:1000})), m15 } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -414,6 +414,13 @@ async function runTests() {
     const unconfirmed = structuredClone(packs.mdBot04);
     unconfirmed.candles.m15.pop();
     assert.equal(evaluateStrategy("bot_04",unconfirmed,buildIndicators(unconfirmed),[]).signal,"HOLD");
+    const squeeze = packs.mdBot04;
+    for (const key of ["mid","bandwidth"]) {
+      const ind = structuredClone(squeeze.indicators);
+      ind.m15.closedBand[key] = ind.m15.priorBand[key];
+      assert.equal(evaluateStrategy("bot_04",squeeze,ind,[]).signal,"HOLD");
+    }
+    assert.equal(evaluateStrategy("bot_04",{...squeeze,price:1017},squeeze.indicators,[]).signal,"HOLD");
     const b4Buy = evaluateStrategy("bot_04", packs.mdBot04, packs.mdBot04.indicators, [], { isLive: true });
     assert.equal(b4Buy.signal, "BUY", `bot_04 BB squeeze breakout should BUY, got: ${b4Buy.reason}`);
     assert.equal(
@@ -452,6 +459,14 @@ async function runTests() {
       indicators.m15.closedRsi = closedRsi;
       assert.equal(evaluateStrategy("bot_05", packs.mdBot05, indicators, []).signal, "HOLD");
     }
+    const bounce = packs.mdBot05;
+    const falling = structuredClone(bounce.indicators);
+    falling.m60.closedEma20 = 970;
+    falling.m60.closedEma60 = 980;
+    falling.m15.closedBand.lower = falling.m15.priorBand.lower-1;
+    assert.match(evaluateStrategy("bot_05",bounce,falling,[]).reason,/동반 하락/);
+    assert.equal(evaluateStrategy("bot_05",bounce,{...falling,m60:null},[]).signal,"HOLD");
+    assert.match(evaluateStrategy("bot_05",{...bounce,price:955},bounce.indicators,[]).reason,/고점 회복/);
     const b5Buy = evaluateStrategy("bot_05", packs.mdBot05, packs.mdBot05.indicators, [], { isLive: true });
     assert.equal(b5Buy.signal, "BUY", `bot_05 oversold bounce should BUY, got: ${b5Buy.reason}`);
     assert.equal(
@@ -569,6 +584,13 @@ async function runTests() {
     reportRows.push({ suite: "Strategy", bot: "bot_08", check: "MA20 Pullback + No Immediate RecentHigh Churn", status: "PASS" });
 
     // --- bot_09 ---
+    const spike = packs.mdBot09;
+    for (const patch of [{closedVwap20:990},{volSurge5:1.49}]) {
+      const ind = structuredClone(spike.indicators);
+      Object.assign(ind.m15,patch);
+      assert.equal(evaluateStrategy("bot_09",spike,ind,[]).signal,"HOLD");
+    }
+    assert.match(evaluateStrategy("bot_09",{...spike,price:1018},spike.indicators,[]).reason,/추격 제한/);
     const b9Buy = evaluateStrategy("bot_09", packs.mdBot09, packs.mdBot09.indicators, [], { isLive: true });
     assert.equal(b9Buy.signal, "BUY", `bot_09 volume spike should BUY, got: ${b9Buy.reason}`);
     const b9TrapMd = structuredClone(packs.mdBot09);

@@ -511,5 +511,23 @@ class TestPythonQaVerification(unittest.TestCase):
         self.assertEqual(hold_near_be["signal"], "HOLD")
 
 
+    def test_11_spike_and_bounce_entry_guards(self):
+        frame = pd.DataFrame([dict(open=1000, high=1002, low=998, close=1000, volume=1000)] * 40)
+        frame.iloc[-2] = [1000, 1013, 999, 1012, 3200]
+        with patch.object(bots, "_run_specialized_single_pos_bot") as worker, \
+                patch.object(bots, "_strategy_params", return_value={"volume_spike_multiplier": 3}), \
+                patch.object(bots, "get_cached_ohlcv", return_value=frame):
+            bots.run_bot_09_volume_spike(None)
+            spike = worker.call_args.args[2]
+            self.assertEqual(spike("KRW-X", 1015, None, [])[0], "BUY")
+            self.assertEqual(spike("KRW-X", 1018, None, [])[0], "HOLD")
+            frame.loc[frame.index[-2], "volume"] = 2500
+            self.assertEqual(spike("KRW-X", 1015, None, [])[0], "HOLD")
+            bots.run_bot_05_bb_reversal(None)
+            bounce = worker.call_args.args[2]
+            self.assertEqual(bounce("KRW-X", 1015, None, [])[0], "HOLD")
+            self.assertEqual(bounce("KRW-X", 1015, {"avg_buy_price": 990}, [])[0], "SELL")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2628,7 +2628,8 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                     closed = df.iloc[-2]
                     mean_vol = df["volume"].iloc[-22:-2].mean()
                     if (squeezed and closed["close"] > closed["open"] and df["close"].iloc[-3] <= upper.iloc[-3]
-                            and min(closed["close"], get_safe_current_price(t)) > upper.iloc[-2]
+                            and closed["close"] > upper.iloc[-2] and get_safe_current_price(t) >= closed["close"]
+                            and bandwidth.iloc[-2] > bandwidth.iloc[-3] and middle.iloc[-2] > middle.iloc[-3]
                             and mean_vol > 0 and closed["volume"] >= mean_vol * float(params.get("volume_multiplier", 2))):
                         wick_ok, wick_reason = check_upper_wick_and_overextension(df.iloc[:-1], closed["close"], ma20=float(middle.iloc[-2]))
                         if not wick_ok:
@@ -3213,16 +3214,23 @@ def run_bot_05_bb_reversal(stop_event, bot_id: str = "bot_05", db_path: Optional
             if price >= mid_val and pnl_pct >= 1.2:
                 return "SELL", "BB_MID_REVERSION_TP", atr_val, rvol
             return "HOLD", "", atr_val, rvol
-        df60 = get_cached_ohlcv(tk, interval="minute60", count=35)
-        if df60 is not None and len(df60) >= 20:
-            rsi60 = float(compute_rsi(df60, 14).iloc[-1])
-            ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-            if rsi60 < 25.0 or (ema20_60 > 0 and ((price - ema20_60) / ema20_60 * 100.0) < -4.0):
-                return "HOLD", "", atr_val, rvol
+        df60 = get_cached_ohlcv(tk, interval="minute60", count=80)
+        if df60 is None or len(df60) < 61:
+            return "HOLD", "", atr_val, rvol
+        hourly = df60["close"].iloc[:-1]
+        fast = hourly.ewm(span=20, adjust=False).mean().iloc[-1]
+        slow = hourly.ewm(span=60, adjust=False).mean().iloc[-1]
+        if hourly.iloc[-1] < fast < slow and low_b.iloc[-2] < low_b.iloc[-3]:
+            return "HOLD", "", atr_val, rvol
+        rsi60 = float(compute_rsi(df60, 14).iloc[-1])
+        ema20_60 = float(df60["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+        if rsi60 < 25.0 or (ema20_60 > 0 and ((price - ema20_60) / ema20_60 * 100.0) < -4.0):
+            return "HOLD", "", atr_val, rvol
         touched = any(df15["low"].iloc[k] <= low_b.iloc[k] for k in (-3, -2))
         closed = df15["close"].iloc[-2]
         recent = rsi_s.iloc[-4:-1]
         if (touched and closed > df15["open"].iloc[-2] and min(price, closed) > low_b.iloc[-2]
+                and min(price, closed) > df15["high"].iloc[-3]
                 and recent.notna().all() and recent.iloc[-1] > recent.iloc[-2]
                 and recent.min() <= float(cfg.get("rsi_threshold", 32))):
             return "BUY", "BB_REVERSAL_BOUNCE", atr_val, rvol
@@ -3327,7 +3335,16 @@ def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optiona
             return "HOLD", "", atr_val, closed_rvol
         closed_c = float(df15["close"].iloc[-2])
         closed_o = float(df15["open"].iloc[-2])
-        if closed_rvol >= 1.5 and closed_c > closed_o and closed_c <= price <= closed_c * 1.015:
+        window = df15.iloc[-21:-1]
+        funds = window["close"] * window["volume"]
+        if "value" in window:
+            funds = window["value"].where(window["value"] > 0, funds)
+        volume = window["volume"].sum()
+        vwap = funds.sum() / volume if volume > 0 else 0
+        mean5 = window["volume"].iloc[-6:-1].mean()
+        spike = float(_strategy_params(bot_id, db_path).get("volume_spike_multiplier", 1.5))
+        if (closed_rvol >= spike and closed_c > closed_o and closed_c <= price <= closed_c * 1.005
+                and price <= vwap * 1.02 and mean5 > 0 and window["volume"].iloc[-1] >= mean5 * 1.5):
             ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
             ok_w, _ = check_upper_wick_and_overextension(df15.iloc[:-1], price, ma20=ma20)
             if ok_w:

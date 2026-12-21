@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {blockedReport,sampleBlocked,recordBlocked} from "../backend/common/blocked_signals.mjs";
-import {strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -27,6 +27,13 @@ const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
 try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
+  for (const id of ["bot_04","bot_05","bot_09"]) {
+    const bot = await select(id);
+    const version = strategyVersion(bot);
+    assert.match(version,/^0\.0\.55-/);
+    assert.equal(currentEntry(bot,{version}),true);
+    assert.equal(currentEntry(bot,{version:version.replace("0.0.55","0.0.44")}),false);
+  }
   const cold=await executeWeeklyBotRotation({forcedCapital:500000,skipLiveAccountSync:true});
   assert.ok(cold.cash_hold);
   assert.deepEqual(cold.elected_bots,[]);

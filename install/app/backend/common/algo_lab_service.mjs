@@ -533,7 +533,14 @@ export function buildIndicators(marketData, options = {}) {
     const closedBand = computeBollinger(closes.slice(0,-1), bbPeriod, bbStd);
     const priorBand = computeBollinger(closes.slice(0,-2), bbPeriod, bbStd);
     const closedRsi = rsiSeries.slice(-4,-1);
+    // 신호봉 직전 고점, 신호봉까지 20봉 거래량 가중 평균가.
+    const window20 = m15.slice(-21,-1);
+    const volume20 = window20.reduce((sum,c)=>sum+Number(c.candle_acc_trade_volume),0);
+    const funds20 = window20.reduce((sum,c)=>sum+(Number(c.candle_acc_trade_price) ||
+      Number(c.trade_price)*Number(c.candle_acc_trade_volume)),0);
     ind.m15 = {
+      priorHigh: Number(m15[n-3].high_price),
+      closedVwap20: volume20>0 ? funds20/volume20 : null,
       closedBand,
       priorBand,
       closedEma20: ema20Arr15.at(-2), closedEma60: ema60Arr15.at(-2),
@@ -1578,7 +1585,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "변동성·돌파",
     strategy_sub_label: "스퀴즈 VCP 돌파",
     strategy_rule: "BULL ALLOW, 스퀴즈 응축 시 조건부 허용",
-    description: "볼린저(20,2) 밴드폭이 최근 20봉 최저 수준으로 수축 후 거래량이 증가한 15분 확정 양봉의 상단선 돌파 시 매수 | 중심선 이탈 시 청산",
+    description: "15분봉 상단 돌파 후 밴드폭 확대, 중심선 상승, 돌파 종가 유지 시 매수 | 중심선 이탈 시 청산",
     min_volume_krw: 5000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 5.0,
@@ -1594,7 +1601,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "역추세·그리드",
     strategy_sub_label: "볼린저 역추세",
     strategy_rule: "SIDEWAYS/과매도 반등 ALLOW, 패닉 폭락 BLOCK",
-    description: "고변동성 코인 볼린저 밴드(20, 2.0σ) 15분봉 단기 반등 전략",
+    description: "밴드 하단 반등 후 직전 고점 회복 시 매수. 1시간 하락 추세와 밴드 하단 하락이 겹치면 진입 보류",
     min_volume_krw: 8000000000,
     stop_loss_pct: 2.0,
     take_profit_pct: 3.5,
@@ -1658,7 +1665,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "변동성·돌파",
     strategy_sub_label: "거래량 스캘핑",
     strategy_rule: "BULL ALLOW, 거래량 폭발 시 조건부 허용",
-    description: "15분봉 거래량이 직전 20봉 평균 대비 150% 이상 폭발하며 양봉 마감 시 진입 | 고점 대비 -1.5% 트레일링 스탑",
+    description: "거래량 급증 양봉이 직전 5봉 평균 거래량의 1.5배 이상이면 종가 +0.5%, 20봉 VWAP +2% 이내 진입 | 고점 대비 -1.5% 트레일링 스탑",
     min_volume_krw: 5000000000,
     stop_loss_pct: 2.0,
     take_profit_pct: 8.0,
@@ -1848,7 +1855,7 @@ const STRATEGIES = {
     }
     const bw = m.bandwidthSeries.slice(0,-2).filter((v) => v !== null);
     if (bw.length < 22) return hold("밴드폭 시계열 부족");
-    // 현재 봉 밴드폭을 제외하면 스퀴즈 판정이 1봉 늦어진다. 최신값 포함으로 수정.
+    // 돌파 직전 응축 구간만 사용한다.
     const recent6Min = Math.min(...bw.slice(-7));
     const min20 = Math.min(...bw.slice(-22));
     const squeezed = recent6Min <= min20 * 1.1;
@@ -1858,12 +1865,15 @@ const STRATEGIES = {
         m.closes.at(-3) <= m.priorBand.upper && m.closed.trade_price > m.closedBand.upper && price > m.closedBand.upper) {
       const filter = checkUpperWickAndOverextension(m.closed, price, m.closedBand.mid, m.vwap);
       if (!filter.ok) return hold(filter.reason);
+      if (!(m.closedBand.bandwidth > m.priorBand.bandwidth &&
+            m.closedBand.mid > m.priorBand.mid && price >= m.closed.trade_price))
+        return hold("밴드폭 확장·중심선 상승·돌파 종가 유지 대기");
       return buy(`BB 스퀴즈(밴드폭 ${fmt(recent6Min * 100)}%) 후 거래량 ${fmt(volRatio, 1)}배 상단 돌파`);
     }
     return hold(`스퀴즈 ${squeezed ? "형성" : "미형성"} / 상단 ${ko(m.bb.upper)}`);
   },
 
-  // [Antigravity-Doc] bot_05 (볼린저 역추세 반등): 1h 급락 패닉 차단 + BTC 투매 칼날 회피 + 15m 직전 2봉 저가 BB 하단 터치 + 양봉 복귀 + 최근 3봉 RSI ≤ 32 진입, 보유 중 BB 중심선 도달(+1.2% 이상) 시 회귀 익절
+  // [Antigravity-Doc] bot_05 (볼린저 역추세 반등): 1h 급락 패닉 차단 + BTC 투매 칼날 회피 + 15m 직전 2봉 저가 BB 하단 터치 + 양봉 복귀 + RSI 반등 및 직전 고점 회복, 보유 중 BB 중심선 도달(+1.2% 이상) 시 회귀 익절
   // bot_05: 볼린저 역추세 반등
   bot_05({ price, ind, held, params, options = {} }) {
     const m = ind.m15;
@@ -1889,6 +1899,13 @@ const STRATEGIES = {
     if (!m.closedTouch || !m.closedBullish || !(m.closed.trade_price > m.closedBand.lower && price > m.closedBand.lower))
       return hold("확정 양봉의 BB 하단 복귀 대기");
     if (Math.min(...rsi) > rsiTh || rsi[2] <= rsi[1]) return hold("확정봉 RSI 과매도 후 상승 전환 대기");
+    if (!(h?.closedEma20 > 0 && h.closedEma60 > 0 && h.closes?.length >= 61 && m.priorBand))
+      return hold("1시간 확정봉 추세 데이터 대기");
+    if (h.closedEma20 < h.closedEma60 && h.closes.at(-2) < h.closedEma20 &&
+        m.closedBand.lower < m.priorBand.lower)
+      return hold("1시간 하락 추세와 BB 하단 동반 하락");
+    if (!(Math.min(price,m.closed.trade_price) > m.priorHigh))
+      return hold("반등 후 직전 봉 고점 회복 대기");
     return buy(`BB 하단 확정 양봉 복귀 · RSI ${fmt(rsi[1],1)} → ${fmt(rsi[2],1)}`);
   },
 
@@ -2013,7 +2030,7 @@ const STRATEGIES = {
     return hold("동일 주기 상승 추세·20선 지지·확정 양봉 및 목표가 여유 대기");
   },
 
-  // [Antigravity-Doc] bot_09 (거래량 폭발 스캘퍼): 15m 마감봉 거래량 ≥ 1.4배 양봉 + 추격 상한(+1.5%) & 윗꼬리 필터 통과 시 진입, 최고가 대비 -1.5% 트레일링 청산
+  // [Antigravity-Doc] bot_09 (거래량 폭발 스캘퍼): 15m 확정 양봉 거래량 20봉 설정 배수 및 5봉 평균 1.5배 이상 + 추격 상한(+0.5%) & 윗꼬리 필터 통과 시 진입, 최고가 대비 -1.5% 트레일링 청산
   // bot_09: 거래량 폭발 모멘텀 스캘퍼
   bot_09({ price, ind, held, params, options = {} }) {
     const trailPct = Number(params.trailing_stop_pct ?? 1.5);
@@ -2033,9 +2050,13 @@ const STRATEGIES = {
     if (!m) return hold("15분봉 데이터 부족");
     const spike = Number(params.volume_spike_multiplier ?? 1.5); // 단일 원천: ARENA 시드 volume_spike_multiplier=1.5 (폴백 1.4 / README 2.5배 불일치 수정)
     const closedClose = Number(m.closed.trade_price);
-    if (m.closedVolRatio >= spike && m.closedBullish && price >= closedClose && pctChange(price, closedClose) <= 1.5) {
+    if (m.closedVolRatio >= spike && m.closedBullish && price >= closedClose) {
       const filter = checkUpperWickAndOverextension(m.closed, price, m.ema20, m.vwap);
       if (!filter.ok) return hold(filter.reason);
+      if (price > closedClose*1.005 || !(m.closedVwap20>0 && price <= m.closedVwap20*1.02))
+        return hold("거래량 급등 후 추격 제한 (종가 +0.5%·20봉 VWAP +2%)");
+      if (!(m.volSurge5 >= 1.5))
+        return hold("5봉 평균 대비 거래량 1.5배 대기");
       return buy(`15분봉 거래량 ${fmt(m.closedVolRatio, 1)}배 폭발 양봉 마감`);
     }
     return hold(`거래량 ${fmt(m.closedVolRatio, 1)}배 (기준 ${spike}배)`);
