@@ -690,7 +690,7 @@ export function simulateBarByBarBacktest({
       }
 
       const toSell = [];
-      let exitReason = normId === "bot_06" ? gridStop(openPositions, price, mergedParams) : "";
+      let exitReason = normId === "bot_06" ? gridStop(openPositions, price, mergedParams,{feeRate,slipRate}) : "";
       if (exitReason) toSell.push(...openPositions);
       else for (const p of openPositions) {
         const pnlPct = ((price - p.avg_buy_price) / p.avg_buy_price) * 100;
@@ -715,6 +715,7 @@ export function simulateBarByBarBacktest({
             peakPrice: perPosPeak.get(p.id) || price,
             isLive: false,
             stopLossPct: slPct,
+            execution: {feeRate,slipRate},
             referenceTime: barTime,
           });
           if (smart && smart.signal === "SELL") {
@@ -728,7 +729,8 @@ export function simulateBarByBarBacktest({
         if ((normId === "bot_10" || normId === "bot_06") && openPositions.length > 1) {
           // 다중 분할 봇(bot_06/bot_10)은 합산 평단가·개별 익절 판정을 위해 그룹 전체 기준으로 평가
           const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
-          cycleCount,
+            execution: {feeRate,slipRate},
+            cycleCount,
             params: mergedParams,
             peakPrice: groupPeak,
             market,
@@ -750,6 +752,7 @@ export function simulateBarByBarBacktest({
           // 단일 포지션 봇은 포지션별로 개별 평가한다 (그룹 최고가 공유 방지).
           for (const p of [...openPositions]) {
             const sig = evaluateStrategy(normId, mdSlice, indSlice, [p], {
+              execution: {feeRate,slipRate},
               params: mergedParams,
               peakPrice: perPosPeak.get(p.id) || p.avg_buy_price,
               market,
@@ -820,6 +823,7 @@ export function simulateBarByBarBacktest({
           price
         );
         const sig = evaluateStrategy(normId, mdSlice, indSlice, openPositions, {
+          execution: {feeRate,slipRate},
           cycleCount,
           params: mergedParams,
           peakPrice: groupPeak,

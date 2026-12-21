@@ -7,8 +7,8 @@ import { ensureBlockedSignals } from "./blocked_signals.mjs";
 // 주문 로직을 변경할 때 해당 봇 또는 Setup의 기준 버전만 갱신한다.
 // 0.0.44는 현행 로직의 기존 원장과 연결하기 위한 기준이며 앱 릴리스와 독립적이다.
 const revisions = {
-  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.44", bot_04:"0.0.55", bot_05:"0.0.55",
-  bot_06:"0.0.44", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.55",
+  bot_01:"0.0.44", bot_02:"0.0.44", bot_03:"0.0.56", bot_04:"0.0.55", bot_05:"0.0.55",
+  bot_06:"0.0.56", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.55",
   bot_10:{ A:"0.0.44", B:"0.0.44" }
 };
 const snapshot = bot => JSON.stringify([bot.config_json ?? JSON.stringify(bot.config||{}),bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);
@@ -42,7 +42,7 @@ export function currentEntry(bot,t) {
     return strategyVersion({bot_id:bot.bot_id,config_json,stop_loss_pct,take_profit_pct,min_volume_krw},setup)===strategyVersion(bot,setup);
   } catch { return false; }
 }
-export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6 });
+export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6, gridMultiLossPct:4 });
 export const kst = (ms = Date.now()) => new Date(ms + 9*3600000).toISOString().slice(0,19).replace("T"," ");
 const timestamp = s => Date.parse(String(s).replace(" ","T") + "+09:00");
 const round = x => Math.round(x*10000)/10000;
@@ -221,12 +221,47 @@ export async function registerEntry(db,{mode,bot,market,order=null,key=order,set
     VALUES (?,?,?,?,?,?,?,?,?,?)`).run(key,mode,order,bot.bot_id,market,setup,version,config,grid?.cycle??null,grid?grid.count+1:null);
 }
 
-export function gridStop(group, price, cfg) {
-  const cost=group.reduce((s,p)=>s+Number(p.buy_amount)+Number(p.buy_fee||0),0);
-  const value=group.reduce((s,p)=>s+Number(p.volume)*price,0);
-  const limit=Number(cfg.grid_market_loss_pct ?? limits.gridLossPct);
-  if (cost>0 && price>0 && limit>0 && 100*(cost-value)/cost>=limit) return "그리드 종목 합산 손절 (-"+limit+"%)";
+// 다른 종목의 틱이 계속 수신되더라도 해당 호가가 오래됐으면 사용하지 않는다.
+export function exitQuote(book,now=Date.now()) {
+  const timestamp = Number(book?.updated_at_ms || book?.timestamp);
+  if (timestamp && Math.abs(now-timestamp)>5000) return {};
+  const bid = Number(book?.orderbook_units?.[0]?.bid_price);
+  return Number.isFinite(bid) && bid>0 ? {bid} : {};
+}
+
+// 원장 수익률과 같은 매수 원금 기준. 호가가 없으면 매도 슬리피지 5bp를 가정한다.
+export function estimatedLossPct(group, price, {bid,feeRate=0.0005,slipRate=0.0005}={}) {
+  const exit = bid>0 ? Math.min(price,bid) : price*(1-slipRate);
+  let cost=0, fees=0, volume=0;
+  for (const p of group) {
+    const qty=Number(p.volume);
+    const amount=Number(p.buy_amount);
+    if (!(qty>0 && amount>0)) return NaN;
+    cost+=amount;
+    volume+=qty;
+    fees+=Number(p.buy_fee ?? amount*feeRate);
+  }
+  return cost>0 && exit>0 ? 100*(cost+fees-volume*exit*(1-feeRate))/cost : NaN;
+}
+
+function gridLimit(cfg,legs) {
+  const limit=Number(cfg?.grid_market_loss_pct);
+  const base=limit>0 && Number.isFinite(limit) ? limit : limits.gridLossPct;
+  if (legs<=1) return base;
+  const multi=Number(cfg?.grid_multi_loss_pct);
+  return Math.min(base,multi>0 && Number.isFinite(multi) ? multi : limits.gridMultiLossPct);
+}
+
+export function gridStop(group, price, cfg, execution) {
+  const limit=gridLimit(cfg,group.length);
+  const loss=estimatedLossPct(group,price,execution);
+  if (loss>=limit) return "그리드 종목 합산 손절 (한도 "+limit+"%, 예상 손실 "+loss.toFixed(2)+"%)";
   return null;
+}
+
+export function gridAddSafe(group,price,cfg,execution) {
+  // 추가 매수로 평단을 낮추기 전 기존 보유분 기준으로 판정한다.
+  return estimatedLossPct(group,price,execution) < gridLimit(cfg,group.length+1)-0.5;
 }
 
 const windows=[15,30,60,240];

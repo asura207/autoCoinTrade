@@ -529,5 +529,12 @@ class TestPythonQaVerification(unittest.TestCase):
             self.assertEqual(bounce("KRW-X", 1015, {"avg_buy_price": 990}, [])[0], "SELL")
 
 
+    def test_12_grid_and_momentum_costs(self):
+        pos = dict(avg_buy_price=368, buy_amount=349825, buy_fee=174, volume=349825/368)
+        self.assertIsNone(bots.evaluate_smart_exit("bot_03", pos, 357, stop_loss_pct=3.5))
+        self.assertEqual(bots.evaluate_smart_exit("bot_03", pos, 356, stop_loss_pct=3.5)["signal"], "SELL")
+        self.assertGreater(bots._estimated_loss_pct([pos], 353), 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

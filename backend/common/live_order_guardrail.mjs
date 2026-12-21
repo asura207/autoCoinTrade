@@ -23,7 +23,7 @@
  * - Auto Kill-Switch(`tripGuardrailKillSwitchInTx`)는 실전 봇(`is_running=0`)만 정지하며, 10대 가상거래 Arena(`paper_is_running`)는 절대 건드리지 않는다.
  */
 
-import { admission, gridState, registerEntry } from "./strategy_risk.mjs";
+import { admission, gridState, gridAddSafe, registerEntry } from "./strategy_risk.mjs";
 import { evaluateWeeklyStrategyChampions } from "./algo_lab_service.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -840,7 +840,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
         botCfg = JSON.parse(latestBot.config_json || "{}");
       } catch {}
       const openPosRows = await db
-        .prepare("SELECT id, order_uuid, step_level, buy_amount FROM bot_positions WHERE bot_id = ? AND market = ? AND status = 'OPEN' ORDER BY id ASC")
+        .prepare("SELECT id, order_uuid, step_level, buy_amount, buy_fee, volume FROM bot_positions WHERE bot_id = ? AND market = ? AND status = 'OPEN' ORDER BY id ASC")
         .all(normBotId, normMkt);
       const openCount = openPosRows.length;
       const isSplitBot = SPLIT_ALLOWED_BOTS.has(normBotId);
@@ -852,6 +852,10 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           : 1;
 
       const grid = normBotId==="bot_06" ? await gridState(db,"live",normMkt,openPosRows) : null;
+      if (grid && openCount && !gridAddSafe(openPosRows,bestBidPrice,botCfg)) {
+        await commitWriteTx(db);
+        return {ok:false,code:"GRID_BLOCK",reason:"그리드 추가 매수 손절 여유 부족"};
+      }
       if (grid && (grid.count>=maxSteps || (openCount && !options.gridSafe))) {
         await commitWriteTx(db);
         return {ok:false,code:"GRID_BLOCK",reason:"그리드 누적 차수 초과 또는 급락 확인 불가"};

@@ -1946,7 +1946,7 @@ export default function SettingsTab({ ctx }) {
                         bot_03:[["lookback_days","모멘텀 표본 일수 (현재 일봉 포함)",8]],
                         bot_04:[["bb_period","밴드 기간",20],["bb_std","표준편차 배수",2]],
                         bot_05:[["bb_period","밴드 기간",20]],
-                        bot_06:[["grid_market_loss_pct","종목 합산 손절률 (%)",6]],
+                        bot_06:[["grid_market_loss_pct","종목 손절 한도 (%)",6],["grid_multi_loss_pct","2개 이상 보유 시 합산 손절률 (종목 한도 이내, %)",4]],
                         bot_07:[["fast_period","MACD 단기",12],["slow_period","MACD 장기",26],["signal_period","시그널 기간",9]]
                       }[b.bot_id]||[]).map(([key,label,fallback])=>
                         <div key={key} className="form-row"><label>{label}</label>

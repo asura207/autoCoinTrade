@@ -38,7 +38,7 @@ import { ensureReviews, reviewHistory, runReview } from "./common/strategy_revie
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
 import { costHold, lossHold } from "./common/loss_guard.mjs";
-import { admission, usedTransition, gridState, gridStop, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
+import { admission, usedTransition, gridState, gridStop, exitQuote, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { validateLiveLedger, recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -4734,7 +4734,7 @@ const server = http.createServer(async (req, res) => {
       if (periods.some(k=>k in cfgInput && (!Number.isInteger(cfgInput[k]) || cfgInput[k]<2 || cfgInput[k]>178)) ||
           (cfgInput.fast_period ?? 12)>=(cfgInput.slow_period ?? 26) ||
           (cfgInput.slow_period ?? 26)+(cfgInput.signal_period ?? 9)>198 ||
-          ["bb_std","bb_stddev","grid_market_loss_pct"].some(k=>k in cfgInput && !(Number(cfgInput[k])>0 && Number(cfgInput[k])<=50)) ||
+          ["bb_std","bb_stddev","grid_market_loss_pct","grid_multi_loss_pct"].some(k=>k in cfgInput && !(Number(cfgInput[k])>0 && Number(cfgInput[k])<=50)) ||
           ["setup_a_enabled","setup_b_enabled"].some(k=>k in cfgInput && typeof cfgInput[k]!=="boolean") ||
           (botId==="bot_05" && cfgInput.candle_unit && !/^minutes\/(1|3|5|10|15|30|60|240)$/.test(cfgInput.candle_unit))) {
         return sendJson(res,400,{success:false,detail:"기간은 2~178, MACD 단기 < 장기, 장기+시그널 ≤ 198, 배수와 손절률은 0 초과 50 이하로 입력하세요."});
@@ -8800,8 +8800,9 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
   lastTickExitCheckMap.set(market, nowMs);
   inFlightTickExitSet.add(market);
   const soldPositions = [];
-
   try {
+    const book = tickEvent.orderbook || (!tickEvent.skipUpbitApi && upbitWsHub.getLatestOrderbook(market));
+    const execution = exitQuote(book);
     for (const pos of openRows) {
       const avgBuy = Number(pos.avg_buy_price || 0);
       if (avgBuy <= 0) continue;
@@ -8839,12 +8840,13 @@ export async function triggerTickReactiveSmartExit(tickEvent = {}) {
         position: pos,
         currentPrice: price,
         indicators: resolvedIndicators,
+        execution,
         peakPrice: curPeak,
         isLive: true,
         stopLossPct,
       });
 
-      const gridExit=pos.bot_id==="bot_06" && gridStop(openRows.filter(p=>p.bot_id===pos.bot_id),price,JSON.parse(pos.config_json || "{}"));
+      const gridExit=pos.bot_id==="bot_06" && gridStop(openRows.filter(p=>p.bot_id===pos.bot_id),price,JSON.parse(pos.config_json || "{}"),execution);
       if (gridExit) exitReason = gridExit;
       else if (smartExit && smartExit.signal === "SELL") {
         exitReason = smartExit.reason;
@@ -9079,7 +9081,9 @@ export async function runLiveTradingBotsCycle(options = {}) {
         }
 
         const md = mdMap.get(mkt);
-        const gridExit=bot.bot_id==="bot_06" && gridStop(openByMarket.get(mkt),curPrice,cfg);
+        const book = md?.orderbook || (!options.skipUpbitApi && !upbitWsHub.isStale() && upbitWsHub.getLatestOrderbook(mkt));
+        const execution = exitQuote(book);
+        const gridExit=bot.bot_id==="bot_06" && gridStop(openByMarket.get(mkt),curPrice,cfg,execution);
         if (gridExit) {
           if (await executeBotSellOrder(bot,pos,curPrice,gridExit,sellOpts)) soldPosIds.add(pos.id);
           continue;
@@ -9094,6 +9098,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           peakPrice: curPeak,
           isLive: true,
           stopLossPct: stopLossPct,
+          execution,
         });
         if (smartExit && smartExit.signal === "SELL") {
           const sold = await executeBotSellOrder(bot, pos, curPrice, smartExit.reason, sellOpts);
@@ -9127,6 +9132,7 @@ export async function runLiveTradingBotsCycle(options = {}) {
           const evalHeldInput =
             (bot.bot_id === "bot_10" || bot.bot_id === "bot_06") && sameMktOpen.length > 1 ? sameMktOpen : pos;
           const sig = evaluateStrategy(bot.bot_id, md, md.indicators, evalHeldInput, {
+            execution,
             params,
             peakPrice: curPeak,
             momentumRank: rankMap,

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {blockedReport,sampleBlocked,recordBlocked} from "../backend/common/blocked_signals.mjs";
-import {currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,gridAddSafe,exitQuote,estimatedLossPct,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -27,6 +27,9 @@ const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
 try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
+  for (const id of ["bot_03","bot_06"]) {
+    assert.match(strategyVersion(await select(id)),/^0\.0\.56-/);
+  }
   for (const id of ["bot_04","bot_05","bot_09"]) {
     const bot = await select(id);
     const version = strategyVersion(bot);
@@ -103,9 +106,26 @@ try {
   assert.equal(state.count,3);
   assert.notEqual((await gridState(db,"paper","KRW-XRP",[])).cycle,state.cycle);
   assert.ok(gridStop(held,930,{}));
-  const check=(cycleCount,dump)=>evaluateStrategy("bot_06",{price:965},{m60:{rsi:35,ema20:970}},held,
+  assert.equal(gridStop(held.slice(0,1),950,{}),null);
+  assert.ok(gridStop(held,950,{}));
+  assert.ok(gridStop(held,965,{grid_market_loss_pct:3,grid_multi_loss_pct:5}));
+  const book = {updated_at_ms:now,orderbook_units:[{bid_price:960}]};
+  assert.deepEqual(exitQuote(book,now),{bid:960});
+  assert.deepEqual(exitQuote(book,now+5001),{});
+  assert.equal(gridStop(held,962,{grid_market_loss_pct:4}),null);
+  assert.ok(gridStop(held,962,{grid_market_loss_pct:4},{bid:960}));
+  assert.ok(gridStop(held,961,{grid_market_loss_pct:4}));
+  assert.equal(gridAddSafe(held,965,{grid_market_loss_pct:4}),false);
+  assert.equal(gridAddSafe(held,970,{grid_market_loss_pct:4}),true);
+  assert.equal(gridAddSafe([{avg_buy_price:1000}],970,{}),false);
+  const mixed=[{buy_amount:10000,buy_fee:5,volume:10},{buy_amount:9000,buy_fee:5,volume:10}];
+  assert.equal(gridStop(mixed,930,{}),null);
+  assert.ok(estimatedLossPct(mixed,930)>2 && estimatedLossPct(mixed,930)<3);
+  const check=(cycleCount,dump,bullish=true)=>evaluateStrategy("bot_06",{price:969},
+    {m60:{rsi:35,ema20:970},m15:{closedBullish:bullish,closed:{trade_price:968}}},held,
     {cycleCount,btcContext:{isWaterfallDump:dump}});
   assert.equal(check(2,false).signal,"BUY");
+  assert.equal(check(2,false,false).signal,"HOLD");
   assert.equal(check(3,false).signal,"HOLD");
   assert.equal(check(2,true).signal,"HOLD");
   const rows=Array.from({length:100},(_,i)=>({trade_price:100+i,opening_price:99+i,high_price:101+i,low_price:99+i-i%4,candle_acc_trade_volume:1}));

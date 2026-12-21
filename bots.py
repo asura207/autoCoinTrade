@@ -670,6 +670,14 @@ def check_upper_wick_and_overextension(
     return True, "OK"
 
 
+def _estimated_loss_pct(positions, price):
+    """매도 슬리피지 5bp와 수수료를 반영한 원금 대비 예상 손실률."""
+    cost = sum(float(p["buy_amount"]) for p in positions)
+    fees = sum(float(p["buy_fee"] if p["buy_fee"] is not None else p["buy_amount"] * 0.0005) for p in positions)
+    volume = sum(float(p["volume"]) for p in positions)
+    return 100 * (cost + fees - price * volume * 0.9995 ** 2) / cost if cost > 0 and volume > 0 else math.nan
+
+
 # [Antigravity-Doc] 역할: 전 봇 공용 3단계 스마트 청산 평가기 — (1) 2단계 계단식 본절·수익잠금(+1.40%->+0.55%, +1.95%->+0.95%) (2) KST 기준 시간 제한 청산(-0.5%~+0.45%) (3) ATR(-1.6x 하드손절 <=-1.0% 가드, -1.2x 트레일링 >=+0.55% 보존; bot_06/bot_10 Setup B는 하드손절 예외)
 def evaluate_smart_exit(
     bot_id: str,
@@ -694,6 +702,11 @@ def evaluate_smart_exit(
         return None
 
     pnl_pct = ((current_price - avg_buy) / avg_buy) * 100.0
+    if norm_id == "bot_03" and open_pos.get("buy_amount") and open_pos.get("volume"):
+        limit = abs(float(stop_loss_pct or 2.5))
+        loss = _estimated_loss_pct([dict(open_pos, buy_fee=open_pos.get("buy_fee"))], current_price)
+        if loss >= limit - min(0.25, limit / 10):
+            return {"signal": "SELL", "reason": f"FIXED_STOP_LOSS: estimated loss {loss:.2f}% (limit {limit}%)"}
     highest_price = max(float(open_pos.get("highest_price", 0.0) or avg_buy), current_price)
     peak_pnl_pct = ((highest_price - avg_buy) / avg_buy) * 100.0
 
@@ -1333,7 +1346,7 @@ def execute_buy_order(
                 root = Path(__file__).resolve().parent
                 decision = json.loads(subprocess.run(
                     ["node", str(root / "backend/common/check_python_entry.mjs"), db_file,
-                     norm_bot_id, ticker, str(reserved_krw), str(setup or "").upper()],
+                     norm_bot_id, ticker, str(reserved_krw), str(setup or "").upper(), str(current_price)],
                     capture_output=True, text=True, timeout=5, check=True,
                 ).stdout)
                 grid = decision.get("grid")
@@ -2726,12 +2739,14 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
 
             grid_exits = set()
             if norm_id == "bot_06":
-                grid_loss = float(_strategy_params(bot_id, db_path).get("grid_market_loss_pct", 6))
+                grid_cfg = _strategy_params(bot_id, db_path)
+                grid_loss = float(grid_cfg.get("grid_market_loss_pct", 6))
+                multi_loss = min(grid_loss, float(grid_cfg.get("grid_multi_loss_pct", 4)))
                 for symbol in {p["market"] for p in open_positions}:
                     legs = [p for p in open_positions if p["market"] == symbol]
-                    cost = sum(float(p["buy_amount"]) + float(p["buy_fee"] or 0) for p in legs)
                     price = get_safe_current_price(symbol)
-                    if price > 0 and price * sum(float(p["volume"]) for p in legs) <= cost * (1 - grid_loss / 100):
+                    limit = multi_loss if len(legs) > 1 else grid_loss
+                    if price > 0 and _estimated_loss_pct(legs, price) >= limit:
                         grid_exits.add(symbol)
                         for leg in legs:
                             execute_sell_order(leg["id"], reason="GRID_MARKET_STOP", db_path=db_path)
@@ -2882,6 +2897,11 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                     # Case B: 추가 분할 매수 (-3% 추가 하락 시 2차 진입, -6% 추가 하락 시 3차 진입)
                     elif len(ticker_positions) > 0 and available_krw >= MIN_ORDER_KRW:
                         if norm_id == "bot_06":
+                            signal = get_cached_ohlcv(ticker, interval="minute15", count=3)
+                            if (signal is None or len(signal) < 2 or
+                                    not signal["open"].iloc[-2] < signal["close"].iloc[-2] <= current_price or
+                                    not _estimated_loss_pct(ticker_positions, current_price) < multi_loss - 0.5):
+                                continue
                             btc = get_cached_ohlcv("KRW-BTC", interval="minute15", count=3)
                             hour = get_cached_ohlcv(ticker, interval="minute60", count=65)
                             if btc is None or len(btc) < 2 or hour is None or len(hour) < 60:

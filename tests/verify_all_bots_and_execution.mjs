@@ -447,6 +447,15 @@ async function runTests() {
       assert.equal(exit(bot, 982, 1000, {m15:frames.m15}), null);
       assert.equal(exit(bot, 970, 1000, {})?.exitType, "FIXED_STOP_LOSS");
     }
+    const momentumStop = (entry,price,bid,indicators={})=>evaluateSmartExit({
+      botId:"bot_03",position:{avg_buy_price:entry,buy_amount:349825,buy_fee:174,volume:349825/entry},
+      currentPrice:price,stopLossPct:3.5,execution:{bid},indicators
+    });
+    assert.equal(momentumStop(368,357),null);
+    assert.equal(momentumStop(368,356)?.exitType,"FIXED_STOP_LOSS");
+    assert.equal(momentumStop(352,341,undefined,frames)?.exitType,"FIXED_STOP_LOSS");
+    assert.equal(momentumStop(352,345,340)?.signal,"SELL");
+    assert.equal(momentumStop(352,345,350),null);
     assert.equal(exit("bot_03", 1004, 1020, frames), null);
     assert.equal(exit("bot_03", 1018, 1050, frames)?.exitType, "ATR_TRAILING_STOP");
 
@@ -491,7 +500,12 @@ async function runTests() {
       "bot_06 must HOLD right after Split 1"
     );
     // Drop -3.19% -> Split 2 (>= 3.0% step)
-    const b6Split2 = evaluateStrategy("bot_06", { ...packs.mdBot06, price: 910 }, packs.mdBot06.indicators, [{ id: 10, avg_buy_price: 940 }], {
+    const recovery = structuredClone(packs.mdBot06.indicators);
+    recovery.m15.closedBullish = true;
+    recovery.m15.closed.trade_price = 909;
+    const leg = {id:10, avg_buy_price:940, buy_amount:9400, buy_fee:5, volume:10};
+    assert.equal(evaluateStrategy("bot_06",{price:910},packs.mdBot06.indicators,[leg]).signal,"HOLD");
+    const b6Split2 = evaluateStrategy("bot_06", { ...packs.mdBot06, price: 910 }, recovery, [leg], {
       isLive: true,
       params: { order_ratio: 0.45, max_splits: 3, take_profit_pct: 2.0 },
     });

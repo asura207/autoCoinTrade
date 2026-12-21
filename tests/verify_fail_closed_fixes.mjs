@@ -223,17 +223,17 @@ check("evaluateSmartExit respects stored setup field for bot_10", () => {
 // 11. bot_06: grid_step_2_pct 커스텀 파라미터 반영 검증
 check("bot_06 3rd split respects custom grid_step_2_pct - grid_step_1_pct", () => {
   const held = [
-    { id: 1, avg_buy_price: 1000 },
-    { id: 2, avg_buy_price: 980 },
+    { id: 1, avg_buy_price: 1000, buy_amount:10000, volume:10 },
+    { id: 2, avg_buy_price: 980, buy_amount:9800, volume:10 },
   ];
-  const ind = { m15: { bb: { lower: 900, mid: 1000, upper: 1100 }, rsi: 30 } };
+  const ind = { m15: { closedBullish:true, closed:{trade_price:929}, bb: { lower: 900, mid: 1000, upper: 1100 }, rsi: 30 } };
   // step1=2, step2=7 -> 3차 분할은 직전 분할(980) 대비 -5% (931 이하)에서 발동해야 함
   const sigHold = evaluateStrategy("bot_06", { market: "KRW-XRP", price: 955 }, ind, held, {
-    params: { grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
+    params: { grid_market_loss_pct:8, grid_multi_loss_pct:8, grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
   });
   assert.equal(sigHold.signal, "HOLD");
   const sigBuy = evaluateStrategy("bot_06", { market: "KRW-XRP", price: 930 }, ind, held, {
-    params: { grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
+    params: { grid_market_loss_pct:8, grid_multi_loss_pct:8, grid_step_1_pct: 2.0, grid_step_2_pct: 7.0 },
   });
   assert.equal(sigBuy.signal, "BUY");
   assert.equal(sigBuy.splitIndex, 3);

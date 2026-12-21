@@ -25,7 +25,7 @@ import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operation
 
 import { sampleBlocked } from "./blocked_signals.mjs";
 import { costHold, lossHold, sampleEquity } from "./loss_guard.mjs";
-import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
+import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, gridAddSafe, estimatedLossPct, exitQuote, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
 // [Antigravity-Doc] 가상거래(Arena) 및 백테스트 공통 기준 상수 (업비트 원화마켓 수수료 0.05%, 최소주문 5,000원, 봇당 초기 시드 100만 원)
@@ -782,6 +782,7 @@ export function evaluateSmartExit({
   peakPrice = 0,
   isLive = false,
   stopLossPct = -2.5,
+  execution,
   nowMs = null,
   referenceTime = null,
 }) {
@@ -796,6 +797,15 @@ export function evaluateSmartExit({
 
   // 1. 2단계 계단식 본절·수익잠금 스탑 (Stepped Breakeven Stop — +1.2% 조기 청산 방지 및 보존 수익폭 +0.55%/+0.95% 상향)
   const swing = normId === "bot_03";
+  if (swing) {
+    const limit = Math.abs(Number(stopLossPct || 2.5));
+    const reserve = Math.min(0.25,limit/10);
+    const loss = estimatedLossPct([position],curPrice,execution);
+    if (loss >= limit-reserve) {
+      return {signal:"SELL",exitType:"FIXED_STOP_LOSS",
+        reason:`모멘텀 비용 반영 손절 (예상 손실 ${fmt(loss)}%, 한도 ${limit}%, 여유 ${reserve}%p)`};
+    }
+  }
   if (!swing && peakPnlPct >= 1.95 && pnlPct <= 0.95) {
     return {
       signal: "SELL",
@@ -1617,7 +1627,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "역추세·그리드",
     strategy_sub_label: "분할 매수 그리드",
     strategy_rule: "SIDEWAYS 박스권 ALLOW, 급락 쇼크 BLOCK",
-    description: "단기 과매도(RSI≤32, 1h 급락장 차단) 진입 후 -3.0%/-6.0% 추가 하락 시 최대 3분할 매수(order_uuid 개별 관리) | 개별 포지션 +2.0% 도달 시 개별 익절",
+    description: "확정 양봉 종가 유지와 손절 여유 확인 후 최대 3분할 매수 | 비용 반영 손절 기본 6%, 복수 보유 시 합산 4%",
     min_volume_krw: 5000000000,
     stop_loss_pct: 9.0,
     take_profit_pct: 2.0,
@@ -1913,7 +1923,7 @@ const STRATEGIES = {
   // bot_06: 다단계 분할 매수 그리드
   bot_06({ price, ind, held, params, options }) {
     const m = ind.m15;
-    const aggregateStop = gridStop(held, price, params);
+    const aggregateStop = gridStop(held, price, params, options.execution);
     if (aggregateStop) return sell(aggregateStop,{ sellPositionIds:held.map(p=>p.id) });
     const h = ind.m60;
     const panic = options.btcContext?.isWaterfallDump || (h && (
@@ -1933,6 +1943,10 @@ const STRATEGIES = {
         return hold("그리드 추가 매수 보류 · 급락/하락 추세 또는 데이터 부족");
       const legs = options.cycleCount ?? held.length;
       if (legs < maxSplits) {
+        if (!gridAddSafe(held,price,params,options.execution))
+          return hold("그리드 추가 매수 보류 · 합산 손절까지 여유 0.5%p 이하 또는 원가 누락");
+        if (!m?.closedBullish || !(price >= m.closed.trade_price))
+          return hold("그리드 추가 매수 보류 · 확정 양봉과 종가 유지 대기");
         // 분할 기준은 최초 진입가가 아니라 '직전 분할' 평단가다.
         // 이전에는 1차 가격 기준으로 -3%/-6%를 재서, 2차 진입 후 3차 기준이 안 맞았다.
         const sortedHeld = held.slice().sort((a, b) => a.id - b.id);
@@ -2783,14 +2797,16 @@ export async function runPaperBot(db, bot, ctx) {
     const md = mdMap.get(market);
     const price = Number(md?.price || tickerMap.get(market)?.trade_price || 0);
     if (!(price > 0)) continue;
-    const aggregateStop = bot.bot_id==="bot_06" && gridStop(group,price,cfg);
+    const candidateBook = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
+    const execution = exitQuote(candidateBook);
+    const sellOb = execution.bid ? candidateBook : null;
+    const aggregateStop = bot.bot_id==="bot_06" && gridStop(group,price,cfg,execution);
     if (aggregateStop) {
-      await paperSell(db,bot,group,price,aggregateStop,{orderbook:md?.orderbook || getOrderbook?.(market)});
+      await paperSell(db,bot,group,price,aggregateStop,{orderbook:sellOb});
       soldMarketsThisCycle.add(market);
       lastAction=aggregateStop;
       continue;
     }
-    const sellOb = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
     let groupPeak = 0;
     const perPosPeak = new Map();
     for (const p of group) {
@@ -2818,6 +2834,7 @@ export async function runPaperBot(db, bot, ctx) {
         peakPrice: perPosPeak.get(p.id) || Number(p.avg_buy_price),
         isLive: false,
         stopLossPct: stopLoss,
+        execution,
       });
       if (smartExit && smartExit.signal === "SELL") {
         const profit = await paperSell(db, bot, [p], price, smartExit.reason, { orderbook: sellOb });
@@ -2844,6 +2861,7 @@ export async function runPaperBot(db, bot, ctx) {
       if ((normBotId === "bot_10" || normBotId === "bot_06") && remaining.length > 1) {
         // 다중 분할 봇(bot_06/bot_10)은 합산 평단가·개별 익절 판정을 위해 동일 종목 그룹 전체 기준으로 평가 (실전 루프와 동일)
         const sig = evaluateStrategy(bot.bot_id, md, md.indicators, remaining, {
+          execution,
           params,
           peakPrice: groupPeak,
           momentumRank: rankMap,
@@ -2861,6 +2879,7 @@ export async function runPaperBot(db, bot, ctx) {
         // 단일 포지션 봇은 포지션별 고유 고점(perPosPeak)으로 개별 평가 (그룹 최고가 공유 방지)
         for (const p of [...remaining]) {
           const sig = evaluateStrategy(bot.bot_id, md, md.indicators, [p], {
+            execution,
             params,
             peakPrice: perPosPeak.get(p.id) || Number(p.avg_buy_price),
             momentumRank: rankMap,
@@ -2988,6 +3007,10 @@ export async function runPaperBot(db, bot, ctx) {
     }
     if (bot.bot_id === "bot_02" && await usedTransition(db,"paper",market,sig.setup)) {
       firstNote ||= market + " 동일 SuperTrend 전환 이미 체결";
+      continue;
+    }
+    if (grid && held.length && !gridAddSafe(held,md.price,cfg,exitQuote(candidateOb))) {
+      firstNote ||= market+" 그리드 매도 호가 기준 손절 여유 부족";
       continue;
     }
     const hold = costHold(bot,obQuality) || await lossHold(db,"paper",bot,market);
