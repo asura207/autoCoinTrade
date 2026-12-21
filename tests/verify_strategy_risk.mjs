@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {blockedReport,sampleBlocked,recordBlocked} from "../backend/common/blocked_signals.mjs";
 import {createHash} from "node:crypto";
-import {setupStats,currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridStop,gridAddSafe,exitQuote,estimatedLossPct,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
+import {setupStats,currentEntry,strategyVersion,usedTransition,admission,admissionReasons,gridState,gridBudget,gridStop,gridAddSafe,exitQuote,estimatedLossPct,kst,marketStats,metrics,performanceReport,registerEntry,sampleTrades} from "../backend/common/strategy_risk.mjs";
 import {evaluateWeeklyStrategyChampions,evaluateStrategy,buildIndicators,runPaperBot,strategyMarkets} from "../backend/common/algo_lab_service.mjs";
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),"coin-phase-"));
@@ -29,7 +29,11 @@ try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
   assert.match(strategyVersion(await select("bot_03")),/^0\.0\.57-/);
-  assert.match(strategyVersion(await select("bot_06")),/^0\.0\.56-/);
+  for (const id of ["bot_06","bot_07"]) assert.match(strategyVersion(await select(id)),/^0\.0\.59-/);
+  assert.equal(gridBudget(100000,[]),10000);
+  assert.equal(gridBudget(100000,[{buy_amount:21990,buy_fee:10}]),8000);
+  assert.equal(gridBudget(100000,[{buy_amount:30000}]),0);
+  assert.equal(gridBudget(100000,[{}]),0);
   for (const [id,previous] of [["bot_02","0.0.44"],["bot_05","0.0.55"]]) {
     const bot = await select(id);
     const version = strategyVersion(bot);
@@ -198,7 +202,7 @@ try {
   await db.prepare("UPDATE paper_trades SET sell_date=? WHERE profit_krw < -10000").run(kst(now-86400000));
   await closed("paper_trades","cool","bot_06","KRW-Z",-100,now);
   const mdMap=new Map([["KRW-BTC",{price:100,indicators:{m15:{cur:{opening_price:100,trade_price:100}}}}],
-    ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20},m60:{rsi:40,ema20:100}}}]]);
+    ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20,closed:{low_price:98}},m60:{rsi:40,ema20:100,closedEma20:100,closedEma60:99}}}]]);
   const ctx={mdMap,universe:["KRW-Z"],tickerMap:new Map([["KRW-Z",{acc_trade_price_24h:1e14}]])};
   await runPaperBot(db,gridBot,ctx);
   const opens=()=>db.prepare("SELECT count(*) AS n FROM paper_bot_positions WHERE status='OPEN'").get();

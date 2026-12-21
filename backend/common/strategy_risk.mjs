@@ -8,7 +8,7 @@ import { ensureBlockedSignals } from "./blocked_signals.mjs";
 // 0.0.44는 현행 로직의 기존 원장과 연결하기 위한 기준이며 앱 릴리스와 독립적이다.
 const revisions = {
   bot_01:"0.0.44", bot_02:"0.0.58", bot_03:"0.0.57", bot_04:"0.0.55", bot_05:"0.0.58",
-  bot_06:"0.0.56", bot_07:"0.0.44", bot_08:"0.0.44", bot_09:"0.0.55",
+  bot_06:"0.0.59", bot_07:"0.0.59", bot_08:"0.0.44", bot_09:"0.0.55",
   bot_10:{ A:"0.0.44", B:"0.0.44" }
 };
 const snapshot = bot => JSON.stringify([bot.config_json ?? JSON.stringify(bot.config||{}),bot.stop_loss_pct,bot.take_profit_pct,bot.min_volume_krw]);
@@ -50,6 +50,12 @@ export function currentEntry(bot,t) {
     const oldSetup=bot.bot_id==="bot_10" && t.version===versionFor(saved,setup,true);
     return (oldFull || oldSetup) && strategyVersion(saved,setup)===strategyVersion(bot,setup);
   } catch { return false; }
+}
+export const gridLegRatio = 0.10;
+export function gridBudget(capital,held) {
+  const used = held.reduce((sum,p)=>sum+Number(p.buy_amount)+Number(p.buy_fee ?? 0),0);
+  if (!(capital > 0 && Number.isFinite(used) && used >= 0)) return 0;
+  return Math.max(0,Math.min(Math.floor(capital*gridLegRatio),Math.floor(capital*0.30)-used));
 }
 export const limits = Object.freeze({ days:28, minTrades:20, minPF:1.1, maxMdd:8, marketPct:40, gridLossPct:6, gridMultiLossPct:4 });
 export const kst = (ms = Date.now()) => new Date(ms + 9*3600000).toISOString().slice(0,19).replace("T"," ");
@@ -180,6 +186,8 @@ export const admission = {
           (setup==="A" && regime?.market_regime==="BEAR")) return "시장 국면과 Setup 불일치";
     }
     if (bot.bot_id==="bot_06") {
+      const held=await db.prepare("SELECT buy_amount,buy_fee FROM bot_positions WHERE bot_id='bot_06' AND market=? AND status='OPEN'").all(market);
+      if (amount>gridBudget(bot.allocated_capital,held)) return "그리드 분할 10% 또는 종목 합산 30% 한도";
       const stopped=await db.prepare(`SELECT id FROM trades WHERE bot_id='bot_06' AND market=? AND status='COMPLETED'
         AND profit_krw<0 AND sell_date>? LIMIT 1`).get(market,kst(Date.now()-900000));
       if (stopped) return "그리드 손실 후 15분 재진입 보류";

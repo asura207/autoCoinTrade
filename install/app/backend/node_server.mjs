@@ -38,7 +38,7 @@ import { ensureReviews, reviewHistory, runReview } from "./common/strategy_revie
 import { blockedReport, recordBlocked } from "./common/blocked_signals.mjs";
 import { operationsReport, startLiveScan } from "./common/operations_monitor.mjs";
 import { costHold, lossHold, momentumMaxRatio } from "./common/loss_guard.mjs";
-import { admission, usedTransition, gridState, gridStop, exitQuote, setupSummary, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
+import { admission, usedTransition, gridState, gridBudget, gridStop, exitQuote, setupSummary, marketStats, limits, registerEntry, performanceReport } from "./common/strategy_risk.mjs";
 import { validateLiveLedger, recordSellFills, units, quantity } from "./common/sell_ledger.mjs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -9423,10 +9423,14 @@ export async function runLiveTradingBotsCycle(options = {}) {
             atr14: atr14Val,
             currentPrice: md.price,
           });
-          const orderKrw = getSafeOrderKrw(refreshedBot, baseRatio, regimeInfo.multiplier ?? 1.0, {
+          let orderKrw = getSafeOrderKrw(refreshedBot, baseRatio, regimeInfo.multiplier ?? 1.0, {
             atr14: atr14Val,
             currentPrice: md.price,
           });
+          if (grid) {
+            orderKrw = Math.min(orderKrw, Math.floor(gridBudget(refreshedBot.allocated_capital,held) / 1.0005));
+            if (orderKrw < 5250) continue;
+          }
           if (orderKrw >= 5000) {
             liveScan.orders++;
             const ok = await executeBotBuyOrder(refreshedBot, mkt, orderKrw, md.price, sig.reason, {

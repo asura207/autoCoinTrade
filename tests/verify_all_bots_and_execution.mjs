@@ -207,11 +207,13 @@ function buildScenarioPack() {
   const mdBot06 = (() => {
     const m15 = makeSteadySeriesCandles(60, 15, (i) => {
       if (i < 50) return { open: 1050, high: 1052, low: 1048, close: 1050, vol: 1000 };
+      if (i === 57) return {open:969,high:970,low:930,close:935,vol:1300};
+      if (i >= 58) return {open:935,high:941,low:933,close:940,vol:1300};
       const c = 1050 - (i - 49) * 11;
       return { open: c + 4, high: c + 5, low: c - 2, close: c, vol: 1300 };
     });
     const price = 940;
-    const md = { market: "KRW-AVAX", price, ticker: { trade_price: price, acc_trade_price_24h: 25000000000 }, candles: { day: makeSteadyDayCandles(65, 940), m240: [], m60: [], m15 } };
+    const md = { market: "KRW-AVAX", price, ticker: { trade_price: price, acc_trade_price_24h: 25000000000 }, candles: { day: makeSteadyDayCandles(65, 940), m240: [], m60: makeSteadySeriesCandles(65,60,i=>({open:874+i,high:877+i,low:873+i,close:875+i,vol:1000})), m15 } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -222,7 +224,7 @@ function buildScenarioPack() {
       const c = 900 + i * 3;
       return { open: c - 1, high: c + 2, low: c - 2, close: c, vol: 1000 };
     });
-    const m15 = makeSteadySeriesCandles(71, 15, (i) => {
+    const m15 = makeSteadySeriesCandles(72, 15, (i) => {
       // 초반 상승으로 EMA20 > EMA60 확립 후 눌림으로 MACD 하향 전환, 최근 7봉 반등으로 최종봉 MACD 골든크로스 + RSI ~57.8
       let c;
       if (i < 45) c = 1000 + i * 2.0 + (i % 2 === 0 ? 0.5 : -0.5);
@@ -536,7 +538,7 @@ async function runTests() {
     });
     assert.equal(b6Buy1.signal, "BUY", `bot_06 split 1 should BUY, got: ${b6Buy1.reason}`);
     assert.equal(b6Buy1.splitIndex, 1);
-    assert.ok(Math.abs(b6Buy1.order_ratio - 0.15) < 1e-6, `bot_06 split 1 order_ratio must be 0.15 (0.45/3), got ${b6Buy1.order_ratio}`);
+    assert.ok(Math.abs(b6Buy1.order_ratio - 0.10) < 1e-6, `bot_06 split 1 order_ratio must be 0.10, got ${b6Buy1.order_ratio}`);
     // Same tick held -> HOLD
     assert.equal(
       evaluateStrategy("bot_06", packs.mdBot06, packs.mdBot06.indicators, [{ id: 10, avg_buy_price: 940 }], { isLive: true }).signal,
@@ -548,14 +550,21 @@ async function runTests() {
     recovery.m15.closedBullish = true;
     recovery.m15.closed.trade_price = 909;
     const leg = {id:10, avg_buy_price:940, buy_amount:9400, buy_fee:5, volume:10};
-    assert.equal(evaluateStrategy("bot_06",{price:910},packs.mdBot06.indicators,[leg]).signal,"HOLD");
+    const noSupport = structuredClone(packs.mdBot06.indicators);
+    noSupport.m15.closed.low_price = 941;
+    assert.equal(evaluateStrategy("bot_06",{price:940},noSupport,[]).signal,"HOLD");
+    const fallingGrid = structuredClone(packs.mdBot06.indicators);
+    fallingGrid.m60.closedEma60 = fallingGrid.m60.closedEma20 + 1;
+    fallingGrid.m15.closedBullish = false;
+    assert.equal(evaluateStrategy("bot_06",{price:940},fallingGrid,[]).signal,"HOLD");
+    assert.equal(evaluateStrategy("bot_06",{price:910},fallingGrid,[leg]).signal,"HOLD");
     const b6Split2 = evaluateStrategy("bot_06", { ...packs.mdBot06, price: 910 }, recovery, [leg], {
       isLive: true,
       params: { order_ratio: 0.45, max_splits: 3, take_profit_pct: 2.0 },
     });
     assert.equal(b6Split2.signal, "BUY");
     assert.equal(b6Split2.splitIndex, 2);
-    assert.ok(Math.abs(b6Split2.order_ratio - 0.15) < 1e-6);
+    assert.ok(Math.abs(b6Split2.order_ratio - 0.10) < 1e-6);
     // Rebound +2.2% on split 2 (930) while split 1 (940) is flat -> sell ONLY split 2 id!
     const b6PartialSell = evaluateStrategy(
       "bot_06",
@@ -569,9 +578,17 @@ async function runTests() {
     );
     assert.equal(b6PartialSell.signal, "SELL");
     assert.deepEqual(b6PartialSell.sellPositionIds, [11], "bot_06 must exit only profitable split #11");
-    reportRows.push({ suite: "Strategy", bot: "bot_06", check: "Grid Split Ratio (0.15) + Selective Split Exit", status: "PASS" });
+    reportRows.push({ suite: "Strategy", bot: "bot_06", check: "Grid Split Ratio (0.10) + Selective Split Exit", status: "PASS" });
 
     // --- bot_07 --- (MACD back=2 이미 데드크로스 진입 차단 회귀 포함)
+    const early = structuredClone(packs.mdBot07.indicators);
+    early.m15.macdSeries.macd.pop();
+    early.m15.macdSeries.signal.pop();
+    assert.equal(evaluateStrategy("bot_07",packs.mdBot07,early,[]).signal,"HOLD");
+    const weak = structuredClone(packs.mdBot07.indicators);
+    const hist = weak.m15.macdSeries;
+    hist.macd[hist.macd.length-2] = hist.signal.at(-2) + 0.00001;
+    assert.equal(evaluateStrategy("bot_07",packs.mdBot07,weak,[]).signal,"HOLD");
     const b7Buy = evaluateStrategy("bot_07", packs.mdBot07, packs.mdBot07.indicators, [], { isLive: true });
     assert.equal(b7Buy.signal, "BUY", `bot_07 MACD cross + EMA align + RSI should BUY, got: ${b7Buy.reason}`);
     assert.equal(
@@ -599,6 +616,14 @@ async function runTests() {
       "An unclosed reversal cannot trigger a sell"
     );
     b7ChurnInd.m15.macdSeries.macd.push(0.75);
+    b7ChurnInd.m15.macdSeries.signal.push(1);
+    const reversal = () => evaluateStrategy("bot_07", packs.mdBot07,b7ChurnInd,[{avg_buy_price:1000}]).signal;
+    b7ChurnInd.m15.closed.trade_price = 1100;
+    assert.equal(reversal(),"HOLD");
+    b7ChurnInd.m15.closed.trade_price = 1000;
+    assert.equal(reversal(),"SELL");
+    b7ChurnInd.m15.closed.trade_price = 1100;
+    b7ChurnInd.m15.macdSeries.macd.push(0.6);
     b7ChurnInd.m15.macdSeries.signal.push(1);
     assert.equal(
       evaluateStrategy("bot_07", packs.mdBot07, b7ChurnInd, [{avg_buy_price:1000}]).signal,
@@ -936,7 +961,7 @@ async function runTests() {
       { botId: "bot_03", md: packs.mdBot03, expectedRatio: 0.20 },
       { botId: "bot_04", md: packs.mdBot04, expectedRatio: 0.3 },
       { botId: "bot_05", md: packs.mdBot05, expectedRatio: 0.45 },
-      { botId: "bot_06", md: packs.mdBot06, expectedRatio: 0.15 }, // 0.45 / 3 splits = 0.15!
+      { botId: "bot_06", md: packs.mdBot06, expectedRatio: 0.10 },
       { botId: "bot_07", md: packs.mdBot07, expectedRatio: 0.3 },
       { botId: "bot_08", md: packs.mdBot08, expectedRatio: 0.3 },
       { botId: "bot_09", md: packs.mdBot09, expectedRatio: 0.3 },
@@ -1017,9 +1042,9 @@ async function runTests() {
       assert.ok(livePos[0].buy_reason, `${sc.botId} live position must persist buy_reason`);
       assert.ok(Number(livePos[0].buy_amount) >= 5000, `${sc.botId} live order must be >= 5,000 KRW`);
 
-      // bot_06 live split sizing MUST match 15% (~14,992 KRW), NOT 45% (~44,977 KRW)!
+      // A fixed order size or multiplier cannot exceed the grid leg cap.
       if (sc.botId === "bot_06") {
-        assert.ok(Number(livePos[0].buy_amount) <= 16000, `bot_06 live Split 1 must use ~15% (~15,000원), NOT 45%, got ${livePos[0].buy_amount}`);
+        assert.ok(Number(livePos[0].buy_amount) <= 10000, `bot_06 live Split 1 exceeds 10%, got ${livePos[0].buy_amount}`);
       }
 
       // Live cycle 2 immediately on identical tick: MUST hold (0 instant churn sells!)
@@ -1033,7 +1058,7 @@ async function runTests() {
       const stillOpen = await db.prepare("SELECT * FROM bot_positions WHERE bot_id = ? AND status = 'OPEN'").all(sc.botId);
       assert.equal(stillOpen.length, 1, `${sc.botId} MUST NOT immediate-sell on cycle 2 in Live Mode`);
     }
-    reportRows.push({ suite: "LiveCycle", bot: "bot_01~10", check: "All 10 Bots E2E Live Entry + Zero Churn + bot_06 15% Split", status: "PASS" });
+    reportRows.push({ suite: "LiveCycle", bot: "bot_01~10", check: "All 10 Bots E2E Live Entry + Zero Churn + bot_06 10% Split", status: "PASS" });
 
     // 5-B. 일일 서킷 브레이커 (-2.0%) + AI BLOCK 하 오픈 포지션 청산 감시 검증
     await db.exec("DELETE FROM bot_positions; DELETE FROM trades;");

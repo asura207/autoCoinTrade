@@ -1068,7 +1068,7 @@ def can_enter_position(
                     f"Insufficient KRW (<5000): Available={available_krw:,.0f}원, Calculated={invest_krw:,.0f}원",
                 )
 
-        if norm_id == "bot_02":
+        if norm_id in ("bot_02", "bot_06"):
             invest_krw = min(invest_krw, max_orderable_krw)
         final_invest_krw = math.floor(invest_krw)
         return True, float(final_invest_krw), "OK"
@@ -2853,7 +2853,8 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                     if current_price <= 0:
                         continue
 
-                    df = get_cached_ohlcv(ticker, interval="minute30", count=30)
+                    grid = norm_id == "bot_06"
+                    df = get_cached_ohlcv(ticker, interval="minute15" if grid else "minute30", count=100 if grid else 30)
                     if df is None or len(df) < 22:
                         continue
 
@@ -2871,9 +2872,26 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                     ).fetchall()
                     conn.close()
 
+                    if grid:
+                        capital = float(bot_acc["allocated_capital"] or 0)
+                        spent = sum(float(p["buy_amount"]) + float(p["buy_fee"] or 0) for p in ticker_positions)
+                        steps = max(1, min(3, int(grid_cfg.get("max_splits", 3))))
+                        ratio = float(grid_cfg.get("order_ratio", 0.45))
+                        leg = min(0.10, (ratio / 100 if ratio > 1 else ratio) / steps)
+                        budget = min(available_krw, capital * leg, capital * 0.30 - spent)
+                        if len(ticker_positions) >= steps or budget < MIN_ORDER_KRW:
+                            continue
+
                     # Case A: 1차 신규 진입 (1시간봉 급락 패닉 차단 + 볼린저 하단 이탈 + RSI <= 40)
                     if len(ticker_positions) == 0 and available_krw >= MIN_ORDER_KRW:
-                        df_60 = get_cached_ohlcv(ticker, interval="minute60", count=35)
+                        df_60 = get_cached_ohlcv(ticker, interval="minute60", count=80 if grid else 35)
+                        if grid:
+                            if df_60 is None or len(df_60) < 61 or current_price < df["low"].iloc[-2]:
+                                continue
+                            confirmed = df_60["close"].iloc[:-1]
+                            if not (confirmed.ewm(span=20, adjust=False).mean().iloc[-1] >=
+                                    confirmed.ewm(span=60, adjust=False).mean().iloc[-1] > 0):
+                                continue
                         if df_60 is not None and len(df_60) >= 20:
                             rsi_60_s = compute_rsi(df_60, period=14)
                             rsi_60_val = float(rsi_60_s.iloc[-1]) if not pd.isna(rsi_60_s.iloc[-1]) else 50.0
@@ -2882,12 +2900,13 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                             if rsi_60_val < 25.0 or gap_60 < -4.5:
                                 logger.info("[%s] 1h panic block on %s (1h RSI=%.1f, gap=%.2f%%)", norm_id, ticker, rsi_60_val, gap_60)
                                 continue
-                        if current_price <= lower_val and rsi_val <= 40.0:
+                        threshold = float(grid_cfg.get("rsi_entry", 32)) if grid else 40.0
+                        if current_price <= lower_val * (1.005 if grid else 1) and rsi_val <= threshold:
                             logger.info(
                                 f"[{bot_id}] Oversold dip on {ticker}: Price={current_price:,.0f} "
                                 f"<= Lower={lower_val:,.0f}, RSI={rsi_val:.1f}"
                             )
-                            first_entry_budget = available_krw * 0.40
+                            first_entry_budget = budget if grid else available_krw * 0.40
                             can_enter, invest_krw, reason = can_enter_position(
                                 bot_id, ticker, first_entry_budget, db_path=db_path
                             )
@@ -2917,23 +2936,28 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                                 not rsi >= 25 or current_price < ema20 * 0.955 or current_price < ema20 < ema60):
                                 continue
                         max_step = max(int(p["step_level"] or 1) for p in ticker_positions)
-                        base_buy_price = float(ticker_positions[0]["avg_buy_price"])
+                        base_buy_price = float(ticker_positions[-1 if grid else 0]["avg_buy_price"])
+                        step1, step2 = 0.03, 0.06
+                        if grid:
+                            step1 = float(grid_cfg.get("grid_step_1_pct", 3)) / 100
+                            total = float(grid_cfg.get("grid_step_2_pct", 6)) / 100
+                            step2 = total - step1 if total > step1 else step1
                         drop_ratio = (current_price - base_buy_price) / base_buy_price if base_buy_price > 0 else 0.0
 
-                        if max_step == 1 and drop_ratio <= -0.03:
+                        if max_step == 1 and drop_ratio <= -step1:
                             logger.info("[%s] DCA Step 2 triggered on %s: Drop=%.2f%%", bot_id, ticker, drop_ratio * 100.0)
                             can_enter, invest_krw, reason = can_enter_position(
-                                bot_id, ticker, available_krw * 0.50, db_path=db_path
+                                bot_id, ticker, budget if grid else available_krw * 0.50, db_path=db_path
                             )
                             if can_enter:
                                 buy_res = execute_buy_order(bot_id, ticker, invest_krw, step_level=2, db_path=db_path, buy_reason="BB_DCA_STEP_2")
                                 if buy_res:
                                     available_krw = max(0.0, available_krw - float(buy_res.get("buy_amount") or invest_krw))
 
-                        elif max_step == 2 and drop_ratio <= -0.06:
+                        elif max_step == 2 and drop_ratio <= -step2:
                             logger.info("[%s] DCA Step 3 triggered on %s: Drop=%.2f%%", bot_id, ticker, drop_ratio * 100.0)
                             can_enter, invest_krw, reason = can_enter_position(
-                                bot_id, ticker, available_krw, db_path=db_path
+                                bot_id, ticker, budget if grid else available_krw, db_path=db_path
                             )
                             if can_enter:
                                 buy_res = execute_buy_order(bot_id, ticker, invest_krw, step_level=3, db_path=db_path, buy_reason="BB_DCA_STEP_3")
@@ -3305,14 +3329,17 @@ def run_bot_07_macd_rsi(stop_event, bot_id: str = "bot_07", db_path: Optional[st
         vm = float(df15["volume"].iloc[-22:-2].mean())
         rvol = float(df15["volume"].iloc[-2]) / vm if vm > 0 else 0
         hist = macd - sig_s
+        ema20_60 = df60["close"].ewm(span=20, adjust=False).mean().iloc[-2]
+        close = df15["close"].iloc[-2]
         if pos is not None:
-            if (hist.iloc[-3] >= 0 > hist.iloc[-2]) or ema20_15.iloc[-2] < ema60_15.iloc[-2]:
+            lost_support = close < ema20_15.iloc[-2] or close < ema20_60
+            if (hist.iloc[-2] < 0 and (hist.iloc[-3] < 0 or lost_support)) or ema20_15.iloc[-2] < ema60_15.iloc[-2]:
                 return "SELL", "MACD_DEAD_CROSS_OR_EMA_BREAK", atr_val, rvol
             return "HOLD", "", atr_val, rvol
-        ema20_60 = df60["close"].ewm(span=20, adjust=False).mean().iloc[-2]
         ema60_60 = df60["close"].ewm(span=60, adjust=False).mean().iloc[-2]
         aligned = ema20_15.iloc[-2] > ema60_15.iloc[-2] and price >= ema20_60 > ema60_60
-        crossed = hist.iloc[-3] <= 0 < hist.iloc[-2] and hist.iloc[-1] > 0
+        aligned = aligned and min(price, close) >= ema20_15.iloc[-2]
+        crossed = hist.iloc[-4] <= 0 < hist.iloc[-3] < hist.iloc[-2] and hist.iloc[-1] > 0
         rsi_val = compute_rsi(df15, 14).iloc[-2]
         if aligned and crossed and rvol >= 1.05 and float(cfg.get("rsi_min",45)) <= rsi_val <= float(cfg.get("rsi_max",65)):
             return "BUY", f"MACD_GOLDEN_CROSS_RSI_{rsi_val:.1f}", atr_val, rvol

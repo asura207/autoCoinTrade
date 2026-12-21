@@ -479,6 +479,25 @@ class TestPythonQaVerification(unittest.TestCase):
             self.assertTrue(setup.startswith("ST60@"))
             self.assertAlmostEqual(atr, bots._wilder_atr(bars, 14).iloc[-2])
 
+    def test_macd_confirmation_and_reversal(self):
+        prices = [1000 + i * 2 + (0.5 if i % 2 == 0 else -0.5) if i < 45 else
+                  1088 - (i - 44) * 1.9 + (1 if i % 2 == 0 else -1) if i < 63 else
+                  1054 + (i - 62) * 2 - (1.5 if i == 65 else 0) for i in range(72)]
+        bars = pd.DataFrame({"close": prices, "high": np.array(prices)+2, "low": np.array(prices)-2,
+                             "volume": [1100]*68 + [1300]*4})
+        hour = pd.DataFrame({"close": [900+3*i for i in range(65)]})
+        with patch.object(bots, "_run_specialized_single_pos_bot") as worker, \
+                patch.object(bots, "_strategy_params", return_value={}), \
+                patch.object(bots, "get_cached_ohlcv") as candles:
+            bots.run_bot_07_macd_rsi(None)
+            evaluate = worker.call_args.args[2]
+            candles.side_effect = [bars.iloc[:-1], hour, bars, hour]
+            self.assertEqual(evaluate("KRW-X", prices[-2], None, [])[0], "HOLD")
+            self.assertEqual(evaluate("KRW-X", prices[-1], None, [])[0], "BUY")
+            bars.loc[70,"close"] = 990
+            candles.side_effect = [bars,hour]
+            self.assertEqual(evaluate("KRW-X", 990, {"avg_buy_price": 1070}, [])[0], "SELL")
+
     def test_09_db_wrapper_context_manager_and_bot10_parity(self):
         # Verify SqliteConnectionWrapper supports `with` context manager and column-name access (`market_regime`)
         with init_db.get_db_connection(self.db_path) as conn:

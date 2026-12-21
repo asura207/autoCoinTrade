@@ -25,7 +25,7 @@ import { ensureMonitor, paperWeight, publishScan, readPolicy } from "./operation
 
 import { sampleBlocked } from "./blocked_signals.mjs";
 import { costHold, lossHold, momentumMaxRatio, sampleEquity } from "./loss_guard.mjs";
-import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, gridAddSafe, estimatedLossPct, exitQuote, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
+import { strategyVersion, currentEntry, setupOf, usedTransition, sampleTrades, admission, ensureStrategyTables, gridState, gridStop, gridBudget, gridLegRatio, gridAddSafe, estimatedLossPct, exitQuote, kst, metrics, registerEntry, setupStats } from "./strategy_risk.mjs";
 import { analyzeOrderbookQuality, BREAKOUT_BOT_IDS } from "./execution_quality_service.mjs";
 
 // [Antigravity-Doc] 가상거래(Arena) 및 백테스트 공통 기준 상수 (업비트 원화마켓 수수료 0.05%, 최소주문 5,000원, 봇당 초기 시드 100만 원)
@@ -1636,7 +1636,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "역추세·그리드",
     strategy_sub_label: "분할 매수 그리드",
     strategy_rule: "SIDEWAYS 박스권 ALLOW, 급락 쇼크 BLOCK",
-    description: "확정 양봉 종가 유지와 손절 여유 확인 후 최대 3분할 매수 | 비용 반영 손절 기본 6%, 복수 보유 시 합산 4%",
+    description: "1시간 EMA 정배열 및 직전 저점 지지 확인 후 최대 3분할 매수 · 분할당 10%, 종목 합산 30% 이내",
     min_volume_krw: 5000000000,
     stop_loss_pct: 9.0,
     take_profit_pct: 2.0,
@@ -1652,7 +1652,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "MACD+RSI 추세",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "15분/60분봉 EMA(20>60) 정배열 상태에서 15분 확정봉 MACD 시그널선 상향 돌파 & RSI 45~65 추세 확장 구간 매수",
+    description: "15분 MACD 골든크로스 다음 확정봉의 히스토그램 확대와 EMA20 지지 확인 · 지지 이탈 동반 음전 또는 2봉 연속 음전 청산",
     min_volume_krw: 8000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 5.0,
@@ -1962,7 +1962,7 @@ const STRATEGIES = {
     const maxSplits = Math.min(3, Math.max(1, Number(params.max_splits ?? 3)));
     const rawRatio = Number(params.order_ratio ?? 0.45);
     const normRatio = Math.min(1, rawRatio > 1 ? rawRatio / 100 : (rawRatio > 0 ? rawRatio : 0.45));
-    const splitOrderRatio = normRatio / maxSplits;
+    const splitOrderRatio = Math.min(gridLegRatio, normRatio / maxSplits);
     if (held.length > 0) {
       const winners = held.filter((p) => pctChange(price, Number(p.avg_buy_price)) >= tp);
       if (winners.length > 0) {
@@ -1996,10 +1996,12 @@ const STRATEGIES = {
     }
     if (!m || !m.bb) return hold("15분봉 데이터 부족");
     if (panic) {
-      return hold(`1시간봉 급락 패닉 그리드 진입 차단 (1h RSI ${fmt(h.rsi ?? 0, 1)})`);
+      return hold(`1시간봉 급락 패닉 그리드 진입 차단 (1h RSI ${fmt(h?.rsi ?? 0, 1)})`);
     }
     const rsiEntry = Number(params.rsi_entry ?? 32);
-    if (m.rsi !== null && m.rsi !== undefined && m.rsi <= rsiEntry && price <= m.bb.lower * 1.005) {
+    if (!(h?.closedEma20 >= h?.closedEma60 && h?.closedEma60 > 0 && price >= m.closed?.low_price))
+      return hold("그리드 1차 보류 · 1시간 EMA 정배열과 직전 저점 지지 대기");
+    if (Number.isFinite(m.rsi) && m.rsi <= rsiEntry && price <= m.bb.lower * 1.005) {
       return buy(`단기 과매도 그리드 1차 진입 (RSI ${fmt(m.rsi, 1)} ≤ ${rsiEntry}, BB 하단 부근)`, {
         splitIndex: 1,
         order_ratio: splitOrderRatio,
@@ -2008,7 +2010,7 @@ const STRATEGIES = {
     return hold(`과매도 대기 (RSI ${fmt(m.rsi, 1)} / 기준 ≤ ${rsiEntry})`);
   },
 
-  // [Antigravity-Doc] bot_07 (MACD + RSI 골든크로스): 15m·60m EMA(20>60) 정배열 + 1h EMA20 상회 + MACD 골든크로스·히스토그램 확대 + 거래량 1.05배 + RSI 45~65 진입, 데드크로스 또는 EMA 붕괴 청산
+  // 15분 골든크로스 다음 확정봉의 히스토그램 확대를 확인한다. 지지선 위의 일시적 음전은 한 봉 더 관찰한다.
   // bot_07: MACD + RSI 골든크로스
   bot_07({ price, ind, held, params }) {
     const m = ind.m15;
@@ -2018,7 +2020,12 @@ const STRATEGIES = {
     const j = macd.length - 2;
     if (j < 1 || ![macd[j-1], signal[j-1], macd[j], signal[j]].every(Number.isFinite)) return hold("MACD 확정봉 부족");
     if (held.length > 0) {
-      if (macd[j-1] >= signal[j-1] && macd[j] < signal[j]) return sell("MACD 확정 데드크로스 청산");
+      // A single negative histogram above support is provisional. Recheck even after a missed cross.
+      if (macd[j] < signal[j]) {
+        if (m.closed?.trade_price < m.closedEma20 || m.closed?.trade_price < h.closedEma20)
+          return sell("MACD 음전 및 확정봉 EMA20 지지 이탈");
+        if (macd[j-1] < signal[j-1]) return sell("MACD 2봉 연속 음전 청산");
+      }
       if ([m.closedEma20,m.closedEma60].every(Number.isFinite) && m.closedEma20 < m.closedEma60)
         return sell("15분 확정봉 EMA 정배열 붕괴 청산");
       return hold("보유 중 (MACD/EMA 감시)");
@@ -2026,8 +2033,12 @@ const STRATEGIES = {
     const aligned = [m.closedEma20,m.closedEma60,h.closedEma20,h.closedEma60].every(Number.isFinite) &&
       m.closedEma20 > m.closedEma60 && h.closedEma20 > h.closedEma60;
     const aboveHtfEma20 = price >= h.closedEma20;
+    if (!(j >= 2 && m.closed?.trade_price >= m.closedEma20 && price >= m.closedEma20))
+      return hold("MACD 확정봉 EMA20 회복 및 지지 대기");
     // 미완성 봉은 이미 무효화된 진입을 거르는 용도로만 사용한다.
-    const crossUp = macd[j-1] <= signal[j-1] && macd[j] > signal[j] && macd[j+1] > signal[j+1];
+    const prior = macd[j-1] - signal[j-1];
+    const crossUp = [macd[j-2],signal[j-2],macd[j+1],signal[j+1]].every(Number.isFinite) &&
+      macd[j-2] <= signal[j-2] && prior > 0 && macd[j]-signal[j] > prior && macd[j+1] > signal[j+1];
     const volOk = m.closedVolRatio >= 1.05;
     const rsi = m.closedRsi?.at(-1);
     const rsiMin = Number(params.rsi_min ?? 45);
@@ -3015,8 +3026,11 @@ export async function runPaperBot(db, bot, ctx) {
       ratio = ratio / Math.max(1, Number(cfg.max_splits || 3));
     }
     // paperBuy 내부에서 (1 + PAPER_FEE_RATE) 수수료 완충 나눗셈을 1회만 수행하므로 여기서는 원금 상한만 전달
-    const budget = Math.min(Math.floor(initial * ratio), Math.floor(cash));
-    if (Math.floor(budget / (1 + PAPER_FEE_RATE)) < PAPER_MIN_ORDER_KRW) break;
+    const budget = Math.min(Math.floor(initial * ratio), Math.floor(cash), grid ? gridBudget(initial,held) : Infinity);
+    if (Math.floor(budget / (1 + PAPER_FEE_RATE)) < PAPER_MIN_ORDER_KRW) {
+      if (grid) continue; // A different market may still have room.
+      break;
+    }
     const candidateOb = md?.orderbook || (typeof getOrderbook === "function" ? getOrderbook(market) : null);
     let obQuality;
     if (candidateOb) {
