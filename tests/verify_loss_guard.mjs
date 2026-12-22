@@ -61,8 +61,15 @@ assert.equal(await hold(),null);
 await sample(109);
 await sample(140);
 assert.match(await hold(),/고점/);
-db.exec("UPDATE market_regime_filter SET market_regime='BEAR'");
-assert.match(await lossHold(db,"paper",bot,"Z",now),/하락/);
+for (const regime of ["BEAR","CRASH","HIGH_VOLATILITY_SHOCK"]) {
+  db.prepare("UPDATE market_regime_filter SET market_regime=?").run(regime);
+  for (const mode of ["paper","live"]) {
+    assert.match(await lossHold(db,mode,{bot_id:"B"},"Z",now),new RegExp(regime));
+  }
+}
+db.exec("UPDATE market_regime_filter SET market_regime='SIDEWAYS'");
+assert.equal(await lossHold(db,"live",{bot_id:"B"},"Z",now),null);
+assert.match(await hold(),/고점/);
 assert.match(costHold({take_profit_pct:0.15},{orderbook_units:[{ask_price:100.1,bid_price:100}]}),/비용/);
 assert.equal(costHold({take_profit_pct:1}),null);
 

@@ -16,7 +16,7 @@
   ],
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node tests/verify_operations_monitor.mjs && node tests/verify_strategy_risk.mjs && node tests/verify_rotation_drain_edge_cases.mjs && node tests/verify_all_bots_and_execution.mjs && node tests/verify_log_rotation.mjs && node tests/verify_ollama_integration.mjs && node tests/qa_full_verification.mjs && node tests/verify_fail_closed_fixes.mjs",
+    "test": "node tests/verify_loss_guard.mjs && node tests/verify_operations_monitor.mjs && node tests/verify_strategy_risk.mjs && node tests/verify_rotation_drain_edge_cases.mjs && node tests/verify_all_bots_and_execution.mjs && node tests/verify_log_rotation.mjs && node tests/verify_ollama_integration.mjs && node tests/qa_full_verification.mjs && node tests/verify_fail_closed_fixes.mjs",
     "test:rotation": "node tests/verify_rotation_drain_edge_cases.mjs",
     "test:bots": "node tests/verify_all_bots_and_execution.mjs",
     "test:logs": "node tests/verify_log_rotation.mjs",

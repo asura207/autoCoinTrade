@@ -2029,7 +2029,7 @@ export async function getBots(mode = null) {
             `SELECT COALESCE(SUM(requested_krw), 0) AS pending_krw
              FROM live_order_intents
              WHERE bot_id = ? AND side = 'BUY' AND refunded = 0
-               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')`
+               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW')`
           )
           .get(r.bot_id);
         pendingReserved = Math.max(0, Math.floor(Number(pr?.pending_krw || 0)));
@@ -2107,7 +2107,7 @@ export async function recalculateAndApplyBotAllocations(flooredTotal, ratiosMap 
             `SELECT COALESCE(SUM(requested_krw), 0) AS pending_krw
              FROM live_order_intents
              WHERE bot_id = ? AND side = 'BUY' AND refunded = 0
-               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')`
+               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW')`
           )
           .get(b.bot_id);
         pendingReserved = Math.max(0, Math.floor(Number(pr?.pending_krw || 0)));
@@ -7269,7 +7269,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
         const errData = await resp.json().catch(() => ({}));
         const errName = String(errData?.error?.name || "").trim();
         const errMsg = errData?.error?.message || `HTTP ${resp.status}`;
-        if (resp.status === 429 || errName === "duplicated_identifier") {
+        if ([408, 429].includes(resp.status) || errName === "duplicated_identifier") {
           // 429(레이트 리밋) 및 400 duplicated_identifier는 업비트 생성 여부를 단정할 수 없으므로 환불 금지 -> UNKNOWN_TIMEOUT 정산 위임
           console.warn(`[LiveBuySkip][${bot.bot_id}][${normMkt}] 업비트 불확실 4xx (HTTP ${resp.status}, ${errName || "rate_limit"}) -> UNKNOWN_TIMEOUT 잠금: ${errMsg}`);
           await markLiveIntentUnknownTimeout(
@@ -7360,7 +7360,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
             const oDetail = await oResp.json();
             const state = String(oDetail?.state || "");
             const filledVol = Number(oDetail?.executed_volume || 0);
-            if (hasFinalExecution(oDetail)) {
+            if (hasFinalExecution(oDetail, orderUuid)) {
               isOrderDone = true;
               if (filledVol > 0) {
                 execVolume = String(oDetail.executed_volume);
@@ -7415,7 +7415,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
                     });
                     if (cResp.status === 200) {
                       const cDetail = await cResp.json();
-                      if (!hasFinalExecution(cDetail)) continue;
+                      if (!hasFinalExecution(cDetail, orderUuid)) continue;
                       const cFilled = Number(cDetail?.executed_volume || 0);
                       if (cFilled > 0) {
                         isOrderDone = true;
@@ -7574,7 +7574,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
           if (oResp.status === 200) {
             const oDetail = await oResp.json();
             const postState = String(oDetail?.state || "");
-            if (!hasFinalExecution(oDetail)) throw new Error("취소 후 최종 체결량 미확정");
+            if (!hasFinalExecution(oDetail, orderUuid)) throw new Error("취소 후 최종 체결량 미확정");
             filledAfterCancel = Number(oDetail.executed_volume);
             if (filledAfterCancel > 0) {
               postCancelVerified = true;
@@ -8580,7 +8580,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
       const errData = await resp.json().catch(() => ({}));
       const errName = String(errData?.error?.name || "").trim();
       const errMsg = errData?.error?.message || `HTTP ${resp.status}`;
-      if (resp.status === 429 || errName === "duplicated_identifier") {
+      if ([408, 429].includes(resp.status) || errName === "duplicated_identifier") {
         console.warn(`[LiveSellSkip][${bot.bot_id}][${currentPos.market}] 업비트 매도 불확실 4xx (HTTP ${resp.status}, ${errName || "rate_limit"}) -> UNKNOWN_TIMEOUT 잠금: ${errMsg}`);
         await markLiveIntentUnknownTimeout(
           db,
@@ -8655,7 +8655,7 @@ async function _executeBotSellOrderUnlocked(bot, pos, sellPrice, reasonLabel, op
           const tradesArr = Array.isArray(oDetail.trades) ? oDetail.trades : [];
           const fundsSum = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);
           const execSellVol = Number(oDetail.executed_volume || 0);
-          if (hasFinalExecution(oDetail) && execSellVol > 0 && fundsSum > 0) {
+          if (hasFinalExecution(oDetail, sellUuid) && execSellVol > 0 && fundsSum > 0) {
             executedVolume = oDetail.executed_volume;
             actualTotalFunds = Math.floor(fundsSum);
             executedSellAvgPrice = normalizeExecPrice(fundsSum / execSellVol, sellPrice);
@@ -9722,7 +9722,7 @@ export async function reconcileOpenPositionsWithUpbit() {
       if (oResp.status === 200) {
         const oDetail = await oResp.json();
         const filledVol = Number(oDetail?.executed_volume || 0);
-        if (filledVol > 0) {
+        if (filledVol > 0 && hasFinalExecution(oDetail, uuid)) {
           const exactVolStr = String(oDetail.executed_volume);
           const tradesArr = Array.isArray(oDetail.trades) ? oDetail.trades : [];
           const totalFunds = tradesArr.reduce((acc, t) => acc + Number(t.funds || 0), 0);

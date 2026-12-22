@@ -626,7 +626,7 @@ export async function precheckLiveBuyPaceLimits(
         `SELECT intent_id, market, created_at
          FROM live_order_intents
          WHERE bot_id = ? AND side = 'BUY'
-           AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+           AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
            AND created_at >= ?
          ORDER BY created_at DESC LIMIT 1`
       )
@@ -647,7 +647,7 @@ export async function precheckLiveBuyPaceLimits(
       `SELECT COUNT(*) AS cnt
        FROM live_order_intents
        WHERE bot_id = ? AND side = 'BUY'
-         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
          AND created_at >= ?`
     )
     .get(normBotId, hourCutoffIso);
@@ -667,7 +667,7 @@ export async function precheckLiveBuyPaceLimits(
       `SELECT COUNT(*) AS cnt
        FROM live_order_intents
        WHERE bot_id = ? AND side = 'BUY'
-         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
          AND created_at >= ?`
     )
     .get(normBotId, todayStartUtcIso);
@@ -686,7 +686,7 @@ export async function precheckLiveBuyPaceLimits(
       `SELECT COUNT(*) AS cnt
        FROM live_order_intents
        WHERE side = 'BUY'
-         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+         AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
          AND created_at >= ?`
     )
     .get(todayStartUtcIso);
@@ -779,7 +779,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
              SUM(CASE WHEN bot_id = ? THEN 1 ELSE 0 END) AS bot_timeouts,
              COUNT(*) AS total_timeouts
            FROM live_order_intents
-           WHERE status = 'UNKNOWN_TIMEOUT'`
+           WHERE status IN ('UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW')`
         )
         .get(normBotId);
       const botTimeouts = Number(timeoutRow?.bot_timeouts || 0);
@@ -815,7 +815,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           `SELECT intent_id, status
            FROM live_order_intents
            WHERE bot_id = ? AND market = ? AND side = 'BUY'
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW')
            LIMIT 1`
         )
         .get(normBotId, normMkt);
@@ -962,7 +962,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
             `SELECT intent_id, market, created_at
              FROM live_order_intents
              WHERE bot_id = ? AND side = 'BUY'
-               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+               AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
                AND created_at >= ?
              ORDER BY created_at DESC LIMIT 1`
           )
@@ -990,7 +990,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           `SELECT COUNT(*) AS cnt
            FROM live_order_intents
            WHERE bot_id = ? AND side = 'BUY'
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
              AND created_at >= ?`
         )
         .get(normBotId, hourCutoffIso);
@@ -1017,7 +1017,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           `SELECT COUNT(*) AS cnt
            FROM live_order_intents
            WHERE bot_id = ? AND side = 'BUY'
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
              AND created_at >= ?`
         )
         .get(normBotId, todayStartUtcIso);
@@ -1043,7 +1043,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           `SELECT COUNT(*) AS cnt
            FROM live_order_intents
            WHERE side = 'BUY'
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
              AND created_at >= ?`
         )
         .get(todayStartUtcIso);
@@ -1107,7 +1107,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
           `SELECT COALESCE(SUM(requested_krw), 0) AS pending_krw
            FROM live_order_intents
            WHERE bot_id = ? AND side = 'BUY' AND refunded = 0
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')`
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW')`
         )
         .get(normBotId);
       const pendingReserved = Math.floor(Number(pendingResRow?.pending_krw || 0));
@@ -1136,7 +1136,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
                 `SELECT COALESCE(SUM(requested_krw), 0) AS total_pending
                  FROM live_order_intents
                  WHERE side = 'BUY' AND refunded = 0
-                   AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT')`
+                   AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW')`
               )
               .get();
             const globalUsed =
@@ -1341,7 +1341,7 @@ export async function markLiveIntentUnknownTimeout(db, { intentId, botId, market
       }
 
       const timeoutRow = await db
-        .prepare("SELECT COUNT(*) AS total_timeouts FROM live_order_intents WHERE status = 'UNKNOWN_TIMEOUT'")
+        .prepare("SELECT COUNT(*) AS total_timeouts FROM live_order_intents WHERE status IN ('UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW')")
         .get();
       const totalTimeouts = Number(timeoutRow?.total_timeouts || 0);
       if (totalTimeouts >= cfg.anomaly_timeout_threshold) {
@@ -1691,7 +1691,7 @@ export async function claimLiveSellIntentAtomic(db, params, deps = {}) {
           `SELECT intent_id, status
            FROM live_order_intents
            WHERE bot_id = ? AND market = ? AND side = 'SELL' AND intent_bucket = ?
-             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED')
+             AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED')
            LIMIT 1`
         )
         .get(normBotId, currentPos.market, sellBucket);
@@ -1854,11 +1854,29 @@ async function loadSellTargets(db, intent) {
 }
 
 // 취소 요청 성공만으로는 최종 체결량을 알 수 없다. 누락된 수량도 0으로 간주하지 않는다.
-export function hasFinalExecution(detail) {
+// A terminal state alone does not prove the ledger amount. Reject incomplete
+// fills instead of treating an order budget or limit price as executed funds.
+function validAmount(value) {
+  return (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) &&
+    Number.isFinite(Number(value)) && Number(value) >= 0;
+}
+
+export function hasFinalExecution(detail, expectedUuid) {
   const state = String(detail?.state || "").toLowerCase();
-  const volume = detail?.executed_volume;
-  if (typeof volume !== "number" && (typeof volume !== "string" || !volume.trim())) return false;
-  return (state === "done" || state === "cancel") && Number.isFinite(Number(volume)) && Number(volume) >= 0;
+  if (!["done", "cancel"].includes(state) || !validAmount(detail.executed_volume)) return false;
+  if (expectedUuid && detail.uuid !== expectedUuid) return false;
+  if (detail.paid_fee != null && !validAmount(detail.paid_fee)) return false;
+  const volume = Number(detail.executed_volume);
+  const fills = detail.trades ?? [];
+  if (!Array.isArray(fills) || (detail.trades_count != null && Number(detail.trades_count) !== fills.length)) return false;
+  if (!volume) return state === "cancel" && !fills.length;
+  if (!fills.length || !fills.every(t => validAmount(t?.funds) && Number(t.funds) > 0)) return false;
+  if (fills.some(t => t.volume != null)) {
+    if (!fills.every(t => validAmount(t.volume) && Number(t.volume) > 0)) return false;
+    const sum = fills.reduce((n,t) => n + Number(t.volume), 0);
+    if (Math.abs(sum - volume) > Math.max(1e-12, volume * Number.EPSILON * fills.length * 2)) return false;
+  }
+  return Number.isFinite(fills.reduce((n,t) => n + Number(t.funds), 0));
 }
 
 /**
@@ -1925,6 +1943,10 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
 
       // 1) 거래소에 주문 자체가 생성되지 않았음이 확실한 404 (order_not_found)
       if (resp.status === 404) {
+        const body = await resp.json().catch(() => null);
+        if (body?.error?.name !== "order_not_found" || intent.upbit_order_uuid) {
+          throw new Error("Unverified order lookup 404");
+        }
         if (intent.side === "BUY") {
           const refRes = await refundFailedOrCanceledBuyIntentAtomic(
             db,
@@ -1963,7 +1985,28 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
       if (resp.status === 200) {
         let detail = await resp.json();
         let state = String(detail?.state || "").toLowerCase();
-        const orderUuid = detail?.uuid || intent.upbit_order_uuid || `upbit-${intentId}`;
+        const orderUuid = detail?.uuid;
+        const expectedSide = (topup || intent.side === "BUY") ? "bid" : "ask";
+        const matches = row => row?.uuid === orderUuid &&
+          (row.identifier == null || row.identifier === lookupIdentifier) &&
+          (row.market == null || row.market === intent.market) &&
+          (row.side == null || row.side === expectedSide);
+        if (typeof orderUuid !== "string" || !orderUuid.trim() || !matches(detail) ||
+            (lookupIdentifier === intentId && intent.upbit_order_uuid && intent.upbit_order_uuid !== orderUuid)) {
+          throw new Error("Order identity mismatch");
+        }
+
+        // Remember a verified lookup before cancellation. A later 404 cannot
+        // invalidate this evidence, even after the service restarts.
+        if (!intent.upbit_order_uuid && lookupIdentifier === intentId) {
+          const saved = await db.prepare(`UPDATE live_order_intents SET upbit_order_uuid=?
+            WHERE intent_id=? AND status=? AND updated_at=? AND COALESCE(upbit_order_uuid,'')=''`)
+            .run(orderUuid, intentId, intent.status, intent.updated_at);
+          if (!Number(saved.changes)) {
+            summary.pending++;
+            continue;
+          }
+        }
 
         // 미체결 대기(wait) 상태라면 취소 후 최종 체결량 재조회
         if (state === "wait" && orderUuid && typeof cancelUpbitOrder === "function") {
@@ -1985,7 +2028,7 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
           }
         }
 
-        if (!hasFinalExecution(detail)) {
+        if (!matches(detail) || !hasFinalExecution(detail, orderUuid)) {
           summary.pending++;
           summary.details.push({ intent_id: intentId, side: intent.side, action: "AWAIT_FINAL_EXECUTION" });
           continue;
@@ -2133,13 +2176,13 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
       const taggedErr = `${baseErr ? `${baseErr} | ` : ""}HTTP_${resp.status} [reconcile_retries=${nextRetries}]`;
       if (nextRetries >= maxReconcileRetries) {
         await db
-          .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ?")
-          .run(taggedErr, new Date().toISOString(), intentId);
+          .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ? AND status = ? AND updated_at = ?")
+          .run(taggedErr, new Date().toISOString(), intentId, intent.status, intent.updated_at);
         summary.details.push({ intent_id: intentId, side: intent.side, action: "STUCK_NEEDS_MANUAL_REVIEW", retries: nextRetries });
       } else {
         await db
-          .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ?")
-          .run(taggedErr, new Date().toISOString(), intentId);
+          .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ? AND status = ? AND updated_at = ?")
+          .run(taggedErr, new Date().toISOString(), intentId, intent.status, intent.updated_at);
         summary.pending++;
         summary.details.push({ intent_id: intentId, side: intent.side, action: `RETRY_NEXT_HTTP_${resp.status}`, retries: nextRetries });
       }
@@ -2152,13 +2195,13 @@ export async function reconcileUnknownTimeoutIntents(db, deps = {}, options = {}
       try {
         if (nextRetries >= maxReconcileRetries) {
           await db
-            .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ?")
-            .run(taggedErr, new Date().toISOString(), intentId);
+            .prepare("UPDATE live_order_intents SET status = 'STUCK_NEEDS_MANUAL_REVIEW', error_message = ?, updated_at = ? WHERE intent_id = ? AND status = ? AND updated_at = ?")
+            .run(taggedErr, new Date().toISOString(), intentId, intent.status, intent.updated_at);
           summary.details.push({ intent_id: intentId, side: intent.side, action: "STUCK_NEEDS_MANUAL_REVIEW", retries: nextRetries });
         } else {
           await db
-            .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ?")
-            .run(taggedErr, new Date().toISOString(), intentId);
+            .prepare("UPDATE live_order_intents SET error_message = ?, updated_at = ? WHERE intent_id = ? AND status = ? AND updated_at = ?")
+            .run(taggedErr, new Date().toISOString(), intentId, intent.status, intent.updated_at);
           summary.pending++;
           summary.details.push({ intent_id: intentId, side: intent.side, action: "RETRY_NEXT_ERR", error: err.message, retries: nextRetries });
         }
@@ -2244,13 +2287,13 @@ export async function getGuardrailStatus(db, runtimeConfig = {}, mutexState = {}
     const tRow = await db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM live_order_intents
-         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED') AND created_at >= ?`
+         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED') AND created_at >= ?`
       )
       .get(todayStartUtcIso);
     todayTotalBuys = Number(tRow?.cnt || 0);
 
     const uRow = await db
-      .prepare("SELECT COUNT(*) AS cnt FROM live_order_intents WHERE status = 'UNKNOWN_TIMEOUT'")
+      .prepare("SELECT COUNT(*) AS cnt FROM live_order_intents WHERE status IN ('UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW')")
       .get();
     unresolvedTimeoutCount = Number(uRow?.cnt || 0);
 
@@ -2267,7 +2310,7 @@ export async function getGuardrailStatus(db, runtimeConfig = {}, mutexState = {}
     const hourRows = await db
       .prepare(
         `SELECT bot_id, COUNT(*) AS cnt FROM live_order_intents
-         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED') AND created_at >= ?
+         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED') AND created_at >= ?
          GROUP BY bot_id`
       )
       .all(hourCutoffIso);
@@ -2279,7 +2322,7 @@ export async function getGuardrailStatus(db, runtimeConfig = {}, mutexState = {}
     const dayRows = await db
       .prepare(
         `SELECT bot_id, COUNT(*) AS cnt FROM live_order_intents
-         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'CONFIRMED') AND created_at >= ?
+         WHERE side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT', 'STUCK_NEEDS_MANUAL_REVIEW', 'CONFIRMED') AND created_at >= ?
          GROUP BY bot_id`
       )
       .all(todayStartUtcIso);
@@ -2302,7 +2345,7 @@ export async function getGuardrailStatus(db, runtimeConfig = {}, mutexState = {}
     const toRows = await db
       .prepare(
         `SELECT bot_id, COUNT(*) AS cnt FROM live_order_intents
-         WHERE status = 'UNKNOWN_TIMEOUT' GROUP BY bot_id`
+         WHERE status IN ('UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW') GROUP BY bot_id`
       )
       .all();
     for (const r of toRows) {

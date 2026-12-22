@@ -224,7 +224,7 @@ class TestPythonQaVerification(unittest.TestCase):
         pos_id = dict(conn.execute("SELECT id FROM bot_positions WHERE order_uuid = 'qa-py-zero-active';").fetchone())["id"]
         conn.close()
 
-        # Simulate LIVE market sell where Upbit returns {"price": None, "trades": []}
+        # Use actual fills when a market sell has no limit price.
         class DummyUpbit:
             def sell_limit_order(self, *args, **kwargs):
                 return None
@@ -239,7 +239,7 @@ class TestPythonQaVerification(unittest.TestCase):
                     "price": None,
                     "executed_volume": "0.01000000",
                     "paid_fee": "26.0",
-                    "trades": [],
+                    "trades": [{"funds": "52000", "volume": "0.01"}],
                 }
 
         # 실제 API 키 유무와 무관하게 모의 클라이언트로 실전 실행 주체 검증
@@ -272,6 +272,23 @@ class TestPythonQaVerification(unittest.TestCase):
             self.assertEqual(b2["virtual_krw"], b2["allocated_capital"])
         finally:
             conn.close()
+
+    def test_uncertain_partial_fill(self):
+        order = dict(uuid="partial", state="wait", executed_volume="2", trades=[{"funds":"10000","volume":"2"}])
+        self.assertFalse(bots._final_fill(order))
+        self.assertFalse(bots._final_fill(dict(order, state="done", trades=[])))
+        self.assertFalse(bots._final_fill(dict(order, state="done", executed_volume="3")))
+        self.assertTrue(bots._final_fill(dict(order, state="cancel")))
+        class Exchange:
+            def buy_limit_order(self, *args):
+                return order
+            def cancel_order(self, *args):
+                return None
+            def get_order(self, *args):
+                return order
+        with patch.object(bots,"is_dry_run",return_value=True), patch.object(bots.time,"sleep"):
+            result = bots.execute_limit_order_with_polling(Exchange(),"bid","KRW-XRP",5000,4,timeout_sec=0)
+            self.assertTrue(result["uncertain_timeout"])
 
     def test_06_bot_10_tz_aware_vwap_rvol_and_zero_div_guard(self):
         idx = pd.date_range("2026-11-19 00:00:00", periods=30, freq="15min", tz="UTC")

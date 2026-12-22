@@ -525,6 +525,34 @@ def _py_record_block_in_tx(conn, bot_id: str, ticker: str, code: str, reason: st
         )
 
 
+def _final_fill(detail, expected_uuid=None):
+    """Only use complete terminal exchange fills for ledger updates."""
+    if not isinstance(detail, dict) or not detail.get("uuid"):
+        return False
+    if expected_uuid and detail["uuid"] != expected_uuid:
+        return False
+    try:
+        volume = float(detail["executed_volume"])
+        fills = detail.get("trades", [])
+        fee = float(detail.get("paid_fee", 0))
+        if not math.isfinite(fee) or fee < 0 or not isinstance(fills, list):
+            return False
+        if int(detail.get("trades_count", len(fills))) != len(fills):
+            return False
+        if volume == 0:
+            return detail.get("state") == "cancel" and not fills
+        if detail.get("state") not in ("done", "cancel") or not (0 < volume < math.inf):
+            return False
+        if not fills or not all(0 < float(t["funds"]) < math.inf for t in fills):
+            return False
+        if any("volume" in t for t in fills):
+            sizes = [float(t["volume"]) for t in fills]
+            return min(sizes) > 0 and math.isclose(sum(sizes), volume, rel_tol=1e-14, abs_tol=1e-12)
+        return True
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
 # [Antigravity-Doc] 역할: [Layer 2] 네트워크 타임아웃으로 체결 여부가 불확실한 UNKNOWN_TIMEOUT 인텐트를 GET /v1/order?identifier=...로 대조 정산 (404면 안전 환불/락 해제, 200 체결이면 포지션 반영 및 차액 환불)
 def reconcile_python_unknown_timeout_intents(db_path: Optional[str] = None) -> Dict[str, int]:
     """[Layer 2] Python 측 미해결 UNKNOWN_TIMEOUT 인텐트를 GET /v1/order?identifier=... 로 정산합니다."""
@@ -543,6 +571,10 @@ def reconcile_python_unknown_timeout_intents(db_path: Optional[str] = None) -> D
             intent_id = it["intent_id"]
             status_code, detail, net_err = _py_get_upbit_order_by_identifier(intent_id)
             if status_code == 404:
+                error = detail.get("error") if isinstance(detail, dict) else None
+                if not isinstance(error, dict) or error.get("name") != "order_not_found" or it.get("upbit_order_uuid"):
+                    summary["pending"] += 1
+                    continue
                 now_iso = _now_utc_iso()
                 now_kst = _now_kst_str()
                 conn.execute("BEGIN IMMEDIATE;")
@@ -558,14 +590,17 @@ def reconcile_python_unknown_timeout_intents(db_path: Optional[str] = None) -> D
                     req_krw = int(it["requested_krw"])
                     conn.execute("UPDATE bots SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (req_krw, now_kst, it["bot_id"]))
                     conn.execute("UPDATE bot_accounts SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (req_krw, now_kst, it["bot_id"]))
-                elif it.get("side") == "SELL" and it.get("target_position_uuid"):
+                elif upd.rowcount == 1 and it.get("side") == "SELL" and it.get("target_position_uuid"):
                     conn.execute(
                         "UPDATE bot_positions SET closing_lock = 0 WHERE order_uuid = ? AND status = 'OPEN';",
                         (it["target_position_uuid"],),
                     )
                 conn.commit()
                 summary["refunded"] += 1
-            elif status_code == 200 and isinstance(detail, dict):
+            elif status_code == 200 and _final_fill(detail, it.get("upbit_order_uuid")) and (
+                detail.get("identifier", intent_id) == intent_id and detail.get("market", it["market"]) == it["market"]
+                and detail.get("side", "bid") == "bid" and it.get("side") == "BUY"
+            ):
                 filled = round_down_volume_8(detail.get("executed_volume") or 0)
                 if filled > 0 and it.get("side") == "BUY":
                     order_uuid = str(detail.get("uuid") or f"upbit-{intent_id}")
@@ -1130,7 +1165,10 @@ def execute_limit_order_with_polling(
                 "identifier": str(identifier),
             }
             status_code, body, net_err = _py_post_upbit_order_with_identifier(params)
-            if net_err or status_code >= 500 or status_code == 0:
+            if (net_err or status_code >= 500 or status_code in (0, 408, 429)
+                    or (status_code in (200, 201) and not (isinstance(body, dict) and body.get("uuid")))
+                    or (isinstance(body, dict) and isinstance(body.get("error"), dict)
+                        and body["error"].get("name") == "duplicated_identifier")):
                 return {"uncertain_timeout": True, "error": net_err or f"HTTP {status_code}"}
             if status_code not in (200, 201) or not isinstance(body, dict) or "uuid" not in body:
                 logger.warning("[%s %s] Limit order rejected (HTTP %s): %s", side, ticker, status_code, body)
@@ -1161,9 +1199,8 @@ def execute_limit_order_with_polling(
         detail = retry_with_backoff(upbit.get_order, order_uuid)
         if not detail:
             continue
-        state = detail.get("state", "")
-        filled_vol = float(detail.get("executed_volume", 0.0) or 0.0)
-        if state in ("done", "cancel"):
+        if _final_fill(detail, order_uuid):
+            filled_vol = float(detail["executed_volume"])
             is_done = True
             trades = detail.get("trades", [])
             total_funds = sum(float(t.get("funds", 0.0)) for t in trades)
@@ -1179,8 +1216,10 @@ def execute_limit_order_with_polling(
             retry_with_backoff(upbit.cancel_order, order_uuid)
             time.sleep(1.0)
             detail = retry_with_backoff(upbit.get_order, order_uuid)
+            if not _final_fill(detail, order_uuid):
+                return {"uncertain_timeout": True, "error": "Final execution unverified", "uuid": order_uuid}
             if detail:
-                filled_vol = float(detail.get("executed_volume", 0.0) or 0.0)
+                filled_vol = float(detail["executed_volume"])
                 trades = detail.get("trades", [])
                 total_funds = sum(float(t.get("funds", 0.0)) for t in trades)
                 if total_funds > 0 and filled_vol > 0:
@@ -1188,6 +1227,7 @@ def execute_limit_order_with_polling(
                 paid_fee = float(detail.get("paid_fee", 0.0) or 0.0)
         except Exception as c_exc:
             logger.warning("Order cancel exception: %s", c_exc)
+            return {"uncertain_timeout": True, "error": str(c_exc), "uuid": order_uuid}
 
     if filled_vol > 0:
         return {
@@ -1281,14 +1321,14 @@ def execute_buy_order(
                     _py_trip_kill_switch_in_tx(conn, norm_bot_id, "NEGATIVE_VIRTUAL_KRW", f"virtual_krw={cur_vkrw} < 0")
                     conn.commit()
                     return None
-                to_row = conn.execute("SELECT COUNT(*) AS cnt FROM live_order_intents WHERE status = 'UNKNOWN_TIMEOUT';").fetchone()
+                to_row = conn.execute("SELECT COUNT(*) AS cnt FROM live_order_intents WHERE status IN ('UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW');").fetchone()
                 to_thresh = _get_guardrail_int(conn, "live_anomaly_timeout_threshold", "LIVE_ANOMALY_TIMEOUT_THRESHOLD", 2)
                 if to_row and int(dict(to_row).get("cnt") or 0) >= to_thresh:
                     _py_trip_kill_switch_in_tx(conn, norm_bot_id, "UNRESOLVED_TIMEOUT_ANOMALY", "미해결 UNKNOWN_TIMEOUT 임계치 도달", halt_all=True)
                     conn.commit()
                     return None
                 inflight = conn.execute(
-                    "SELECT intent_id FROM live_order_intents WHERE bot_id = ? AND market = ? AND side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT') LIMIT 1;",
+                    "SELECT intent_id FROM live_order_intents WHERE bot_id = ? AND market = ? AND side = 'BUY' AND status IN ('PENDING', 'SUBMITTED', 'UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW') LIMIT 1;",
                     (norm_bot_id, ticker),
                 ).fetchone()
                 if inflight:
@@ -1320,7 +1360,7 @@ def execute_buy_order(
                 min_int_sec = 30 if (norm_bot_id in SPLIT_ALLOWED_BOTS and open_cnt > 0) else _get_guardrail_int(conn, "live_min_buy_interval_sec", "LIVE_MIN_BUY_INTERVAL_SEC", 60)
                 int_iso = datetime.datetime.fromtimestamp(now_ts - min_int_sec, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
                 if conn.execute(
-                    "SELECT intent_id FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','CONFIRMED') AND created_at >= ? LIMIT 1;",
+                    "SELECT intent_id FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW','CONFIRMED') AND created_at >= ? LIMIT 1;",
                     (norm_bot_id, int_iso),
                 ).fetchone():
                     _py_record_block_in_tx(conn, norm_bot_id, ticker, "MIN_BUY_INTERVAL", f"최소 매수 간격({min_int_sec}s) 미경과")
@@ -1328,7 +1368,7 @@ def execute_buy_order(
                     return None
                 hr_cap = _get_guardrail_int(conn, "live_max_buys_per_bot_hour", "LIVE_MAX_BUYS_PER_BOT_HOUR", 3)
                 hr_iso = datetime.datetime.fromtimestamp(now_ts - 3600, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-                hr_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','CONFIRMED') AND created_at >= ?;", (norm_bot_id, hr_iso)).fetchone()).get("c") or 0)
+                hr_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW','CONFIRMED') AND created_at >= ?;", (norm_bot_id, hr_iso)).fetchone()).get("c") or 0)
                 if hr_cnt >= hr_cap:
                     _py_record_block_in_tx(conn, norm_bot_id, ticker, "BOT_HOURLY_BUY_CAP", f"시간당 매수 상한({hr_cnt}/{hr_cap}) 초과")
                     conn.commit()
@@ -1336,12 +1376,12 @@ def execute_buy_order(
                 day_cap = _get_guardrail_int(conn, "live_max_buys_per_bot_day", "LIVE_MAX_BUYS_PER_BOT_DAY", 12)
                 tot_cap = _get_guardrail_int(conn, "live_max_total_buys_day", "LIVE_MAX_TOTAL_BUYS_DAY", 30)
                 today_iso = _today_start_kst_utc_iso()
-                day_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','CONFIRMED') AND created_at >= ?;", (norm_bot_id, today_iso)).fetchone()).get("c") or 0)
+                day_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE bot_id = ? AND side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW','CONFIRMED') AND created_at >= ?;", (norm_bot_id, today_iso)).fetchone()).get("c") or 0)
                 if day_cnt >= day_cap:
                     _py_record_block_in_tx(conn, norm_bot_id, ticker, "BOT_DAILY_BUY_CAP", f"일일 매수 상한({day_cnt}/{day_cap}) 초과")
                     conn.commit()
                     return None
-                tot_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','CONFIRMED') AND created_at >= ?;", (today_iso,)).fetchone()).get("c") or 0)
+                tot_cnt = int(dict(conn.execute("SELECT COUNT(*) AS c FROM live_order_intents WHERE side = 'BUY' AND status IN ('PENDING','SUBMITTED','UNKNOWN_TIMEOUT','STUCK_NEEDS_MANUAL_REVIEW','CONFIRMED') AND created_at >= ?;", (today_iso,)).fetchone()).get("c") or 0)
                 if tot_cnt >= tot_cap:
                     _py_record_block_in_tx(conn, norm_bot_id, ticker, "GLOBAL_DAILY_BUY_CAP", f"전체 일일 매수 상한({tot_cnt}/{tot_cap}) 초과")
                     conn.commit()
@@ -1408,8 +1448,8 @@ def execute_buy_order(
                 # 타임아웃/불확실 -> 절대 즉시 환불/재주문 금지, UNKNOWN_TIMEOUT 잠금
                 conn.execute("BEGIN IMMEDIATE;")
                 conn.execute(
-                    "UPDATE live_order_intents SET status = 'UNKNOWN_TIMEOUT', error_message = ?, updated_at = ? WHERE intent_id = ?;",
-                    (str(limit_res.get("error") or "timeout")[:400], _now_utc_iso(), live_intent_id),
+                    "UPDATE live_order_intents SET status = 'UNKNOWN_TIMEOUT', upbit_order_uuid = ?, error_message = ?, updated_at = ? WHERE intent_id = ?;",
+                    (limit_res.get("uuid"), str(limit_res.get("error") or "timeout")[:400], _now_utc_iso(), live_intent_id),
                 )
                 conn.commit()
                 logger.warning("[%s] Live BUY uncertain timeout; locked UNKNOWN_TIMEOUT (intent=%s)", norm_bot_id, live_intent_id)
@@ -1696,8 +1736,8 @@ def execute_sell_order(
             if isinstance(limit_res, dict) and limit_res.get("uncertain_timeout"):
                 conn.execute("BEGIN IMMEDIATE;")
                 conn.execute(
-                    "UPDATE live_order_intents SET status = 'UNKNOWN_TIMEOUT', error_message = ?, updated_at = ? WHERE intent_id = ?;",
-                    (str(limit_res.get("error") or "sell_timeout")[:400], _now_utc_iso(), sell_intent_id),
+                    "UPDATE live_order_intents SET status = 'UNKNOWN_TIMEOUT', upbit_order_uuid = ?, error_message = ?, updated_at = ? WHERE intent_id = ?;",
+                    (limit_res.get("uuid"), str(limit_res.get("error") or "sell_timeout")[:400], _now_utc_iso(), sell_intent_id),
                 )
                 conn.commit()
                 return None
@@ -1728,7 +1768,18 @@ def execute_sell_order(
                 # 절대 맹목 재시도(retry_with_backoff) 금지: 단일 호출만 수행 (Mock Upbit 테스트 시 외부 네트워크 미호출 보장)
                 try:
                     if isinstance(upbit, pyupbit.Upbit) and os.getenv("UPBIT_ACCESS_KEY", "").strip() and os.getenv("UPBIT_SECRET_KEY", "").strip():
+                        # Persist the replacement identifier before sending the market order.
                         mkt_id = str(uuid.uuid4())
+                        conn.execute("BEGIN IMMEDIATE;")
+                        changed = conn.execute(
+                            "UPDATE live_order_intents SET intent_id=?, updated_at=? WHERE intent_id=? AND status='PENDING'",
+                            (mkt_id, _now_utc_iso(), sell_intent_id),
+                        )
+                        if changed.rowcount != 1:
+                            conn.rollback()
+                            return None
+                        conn.commit()
+                        sell_intent_id = mkt_id
                         m_status, m_body, m_err = _py_post_upbit_order_with_identifier(
                             {
                                 "market": ticker,
@@ -1738,7 +1789,10 @@ def execute_sell_order(
                                 "identifier": mkt_id,
                             }
                         )
-                        if m_err or m_status >= 500 or m_status == 0:
+                        if (m_err or m_status >= 500 or m_status in (0, 408, 429)
+                                or (m_status in (200, 201) and not (isinstance(m_body, dict) and m_body.get("uuid")))
+                                or (isinstance(m_body, dict) and isinstance(m_body.get("error"), dict)
+                                    and m_body["error"].get("name") == "duplicated_identifier")):
                             conn.execute("BEGIN IMMEDIATE;")
                             conn.execute(
                                 "UPDATE live_order_intents SET status = 'UNKNOWN_TIMEOUT', error_message = ?, updated_at = ? WHERE intent_id = ?;",
@@ -1768,26 +1822,20 @@ def execute_sell_order(
                     order_detail = retry_with_backoff(upbit.get_order, sell_order_uuid)
                     if order_detail and str(order_detail.get("state") or "") in ("done", "cancel"):
                         break
-                if order_detail:
-                    exec_vol = round_down_volume_8(order_detail.get("executed_volume") or 0)
-                    if exec_vol > 0:
-                        volume = exec_vol
-                    raw_fee = order_detail.get("paid_fee")
-                    if raw_fee is not None and str(raw_fee) != "":
-                        sell_fee = float(raw_fee)
-                    trades = order_detail.get("trades") or []
-                    total_funds = sum(float(t.get("funds") or 0.0) for t in trades if isinstance(t, dict))
-                    if total_funds > 0 and volume > 0:
-                        executed_sell_price = total_funds / volume
-                        gross_amount = total_funds
-                    else:
-                        # 시장가 매도 주문 응답의 price 필드는 None일 수 있으므로 절대 직접 float(None) 금지
-                        raw_price = order_detail.get("price")
-                        executed_sell_price = float(raw_price) if (raw_price is not None and str(raw_price) != "" and float(raw_price) > 0) else current_price
-                        gross_amount = volume * executed_sell_price
-                    net_sell_amount = gross_amount - sell_fee
-                    realized_pnl = net_sell_amount - buy_amount
-                    pnl_pct = (realized_pnl / buy_amount) * 100.0 if buy_amount > 0 else 0.0
+                if not _final_fill(order_detail, sell_order_uuid) or round_down_volume_8(order_detail["executed_volume"]) != round_down_volume_8(original_volume):
+                    conn.execute("BEGIN IMMEDIATE;")
+                    conn.execute(
+                        "UPDATE live_order_intents SET status='UNKNOWN_TIMEOUT',upbit_order_uuid=?, updated_at=? WHERE intent_id=?",
+                        (sell_order_uuid, _now_utc_iso(), sell_intent_id),
+                    )
+                    conn.commit()
+                    return None
+                gross_amount = sum(float(t["funds"]) for t in order_detail["trades"])
+                executed_sell_price = gross_amount / volume
+                sell_fee = float(order_detail.get("paid_fee", gross_amount * UPBIT_FEE_RATE))
+                net_sell_amount = gross_amount - sell_fee
+                realized_pnl = net_sell_amount - buy_amount
+                pnl_pct = (realized_pnl / buy_amount) * 100.0 if buy_amount > 0 else 0.0
 
         now_kst = _now_kst_str()
         safe_net_sell = float(net_sell_amount) if math.isfinite(net_sell_amount) else 0.0

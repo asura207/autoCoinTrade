@@ -11,7 +11,8 @@ admission.check = async () => null;
  * - 종료 시 임시 DB(-wal/-shm 포함)를 자동 삭제합니다.
  */
 
-import { reconcileUnknownTimeoutIntents } from "../backend/common/live_order_guardrail.mjs";
+import { execFileSync } from "node:child_process";
+import { hasFinalExecution, reconcileUnknownTimeoutIntents } from "../backend/common/live_order_guardrail.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -203,6 +204,10 @@ class MockUpbitExchange {
         this.ordersByIdentifier.set(body.identifier, orderRecord);
       }
 
+      if (behavior?.mode === "HTTP_408") {
+        this.nextBehavior = null;
+        return new Response("Gateway timeout", {status:408});
+      }
       if (behavior?.mode === "TIMEOUT_AFTER_CREATE") {
         this.nextBehavior = null;
         const err = new Error("ETIMEDOUT: socket hang up after exchange accepted order");
@@ -536,7 +541,7 @@ async function main() {
           prepare(sql) {
             if (sql.includes("FROM live_order_steps")) return { get: () => undefined };
             assert.match(sql, /SELECT \* FROM live_order_intents/);
-            return { all: () => [{ ...t2Intent, side, target_position_uuid: "position" }] };
+            return { all: () => [{ ...t2Intent, side, upbit_order_uuid: "partial", target_position_uuid: "position" }] };
           },
         }, {
           runtimeConfig: { access_key: "mock", secret_key: "mock" },
@@ -556,6 +561,30 @@ async function main() {
         assert.deepEqual([pending.pending, pending.confirmed, pending.refunded], [1, 0, 0]);
       }
     }
+
+    // Neither a proxy 404 nor an incomplete partial fill proves an order failed.
+    const lookup = async response => reconcileUnknownTimeoutIntents(db, {
+      runtimeConfig:{access_key:"mock",secret_key:"mock"}, createUpbitJwt:()=>"mock",
+      fetchImpl:async () => response,
+    });
+    const fill = mockUpbit.ordersByIdentifier.get(t2Intent.intent_id);
+    for (const response of [
+      new Response("proxy not found",{status:404}),
+      Response.json({...fill, market:"KRW-BTC"}),
+      Response.json({...fill, trades:[]}),
+      Response.json({error:{name:"order_not_found"}},{status:404}),
+      Response.json({...fill, trades_count:2}),
+      Response.json({...fill, trades:[{funds:"100",volume:"1"}]}),
+      Response.json({...fill, paid_fee:"NaN"}),
+    ]) {
+      assert.equal((await lookup(response)).pending,1);
+      assert.deepEqual(await db.prepare("SELECT virtual_krw FROM bots WHERE bot_id='bot_02'").get(),bot2LockedRow);
+      assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM bot_positions").get()).n,0);
+    }
+    assert.equal((await db.prepare("SELECT upbit_order_uuid FROM live_order_intents WHERE intent_id=?").get(t2Intent.intent_id)).upbit_order_uuid,fill.uuid);
+    assert.equal(hasFinalExecution({...fill,state:"cancel",executed_volume:"0"}),false);
+    assert.equal(hasFinalExecution({...fill,state:"cancel",executed_volume:"0",trades:[]}),true);
+    assert.equal(hasFinalExecution(fill,"other-order"),false);
 
     // 정산 함수(reconcileLiveOrderIntents) 실행 -> identifier 조회(200) -> 1건 확정 반영
     const recT2 = await reconcileLiveOrderIntents();
@@ -995,12 +1024,47 @@ async function main() {
     assert.equal(mockUpbit.postOrderCalls.length, 2);
     const retry = mockUpbit.postOrderCalls[1].body.identifier;
     assert.ok(retry.endsWith("-ask1"));
-    await db.exec("UPDATE live_order_intents SET error_message=NULL");
-    assert.equal((await reconcileLiveOrderIntents()).confirmed, 1);
-    assert.equal(mockUpbit.getOrderCalls.at(-1).identifier, retry);
+    // A fresh process must recover the persisted retry identifier without RAM state.
+    await db.prepare("UPDATE live_order_intents SET status='SUBMITTED',error_message=NULL,updated_at=?")
+      .run(new Date(Date.now()-120000).toISOString());
+    await sqliteDb.close();
+    execFileSync(process.execPath, ["--input-type=module","-e",`
+      import assert from "node:assert/strict";
+      const order = JSON.parse(process.env.MOCK_ORDER);
+      globalThis.fetch = async (url, init) => {
+        assert.equal(init.method || "GET","GET");
+        assert.equal(new URL(url).searchParams.get("identifier"),order.identifier);
+        return Response.json(order);
+      };
+      const {reconcileLiveOrderIntents} = await import("./backend/node_server.mjs");
+      assert.equal((await reconcileLiveOrderIntents()).confirmed,1);
+      assert.equal((await reconcileLiveOrderIntents()).checked,0);
+    `], {cwd:BASE_DIR, timeout:20000,env:{...process.env, MOCK_ORDER:JSON.stringify(mockUpbit.ordersByIdentifier.get(retry))}});
+    assert.equal((await reconcileLiveOrderIntents()).checked,0);
     assert.equal((await db.prepare("SELECT order_uuid FROM bot_positions").get()).order_uuid,
       mockUpbit.ordersByIdentifier.get(retry).uuid);
     console.log("PASS recovery retry");
+
+    await resetDbForScenario(db);
+    mockUpbit.reset();
+    await activateBot(db,"bot_02");
+    mockUpbit.nextBehavior = {mode:"HTTP_408"};
+    const buy408 = () => executeBotBuyOrder({bot_id:"bot_02"}, "KRW-XRP", 50000, 1000, "408", {skipDelay:true, ignoreMinInterval:true});
+    assert.equal(await buy408(),false);
+    const locked = await db.prepare("SELECT * FROM live_order_intents").get();
+    assert.equal(locked.status,"UNKNOWN_TIMEOUT");
+    assert.equal(Number(locked.refunded),0);
+    await db.prepare("UPDATE live_order_intents SET upbit_order_uuid=?").run(mockUpbit.ordersByIdentifier.get(locked.intent_id).uuid);
+    const missing = () => Response.json({error:{name:"order_not_found"}},{status:404});
+    assert.equal((await lookup(missing())).pending,1);
+    const stuck = await reconcileUnknownTimeoutIntents(db, {
+      runtimeConfig:{access_key:"mock",secret_key:"mock"},createUpbitJwt:()=>"mock",fetchImpl:missing,
+    },{maxReconcileRetries:2});
+    assert.equal(stuck.details[0].action,"STUCK_NEEDS_MANUAL_REVIEW");
+    assert.equal((await getLiveGuardrailStatusPayload()).counters.unresolved_timeout_count,1);
+    assert.equal(await buy408(),false);
+    assert.equal(mockUpbit.postOrderCalls.length,1);
+    console.log("PASS 408, contradictory 404 and manual review lock");
 
     // 부분 매도 잔량 재청산, 합산 매도 및 보충 매수 응답 유실 복구
     for (const mode of ["partial", "partial-timeout", "group", "group404", "topup", "topup-timeout"]) {
@@ -1020,7 +1084,7 @@ async function main() {
       const sell = async () => executeBotSellOrder(bot, (await positions())[0], 1000, mode, { skipDelay:true });
       if (mode.startsWith("partial")) {
         if (mode === "partial-timeout") {
-          mockUpbit.nextBehavior = { mode: "TIMEOUT_AFTER_CREATE" };
+          mockUpbit.nextBehavior = { mode: "HTTP_408" };
           assert.equal(await sell(), false);
           const order = mockUpbit.ordersByIdentifier.get(mockUpbit.postOrderCalls[0].body.identifier);
           Object.assign(order, { state: "cancel", executed_volume: "12", paid_fee: "6", trades: [{ funds: "12000" }] });
