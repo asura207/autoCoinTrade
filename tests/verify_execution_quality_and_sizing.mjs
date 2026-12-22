@@ -1,3 +1,4 @@
+import { costHold } from "../backend/common/loss_guard.mjs";
 import { admission } from "../backend/common/strategy_risk.mjs";
 // 성과 적격성은 verify_strategy_risk.mjs에서 검증하고 여기서는 주문·배분 시나리오를 격리한다.
 admission.reasons = () => [];
@@ -62,6 +63,20 @@ try {
   const db = getDb();
 
   // 1. Orderbook Quality (OBI & Spread Guard)
+  const grid = {bot_id:"bot_06", take_profit_pct:2};
+  const gridBook = (size, secondBid) => analyzeOrderbookQuality({orderbook_units:[
+    {ask_price:1001, ask_size:100, bid_price:1000, bid_size:1},
+    {ask_price:1002, ask_size:100, bid_price:secondBid, bid_size:size},
+  ]}, 10010, {botId:grid.bot_id});
+  assert.equal(gridBook(1,999).quality_grade, "THIN_GRID_BIDS");
+  const shallow = gridBook(9,970);
+  assert.ok(shallow.grid_round_trip_pct > 2);
+  assert.match(costHold(grid,shallow), /왕복 비용/);
+  assert.equal(costHold({...grid,bot_id:"bot_05"},shallow),null);
+  const liquid = gridBook(10,999);
+  assert.equal(liquid.blocked,false);
+  assert.equal(costHold(grid,liquid),null);
+
   const wideSpreadOb = {
     orderbook_units: [
       { ask_price: 100600, bid_price: 100000, ask_size: 10, bid_size: 10 }, // 0.60% spread > 0.35%

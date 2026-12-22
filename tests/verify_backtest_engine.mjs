@@ -409,6 +409,27 @@ try {
     }
     return out;
   };
+  const replay = {
+    botId:"bot_03", candles:tenDaysM15, useArenaWindows:true, warmupBars:780,
+  };
+  const eligible = simulateBarByBarBacktest(replay);
+  assert.ok(eligible.entry_count > 0);
+  let blocked = 0;
+  const filtered = simulateBarByBarBacktest({
+    ...replay,
+    entryFilter(ind) {
+      assert.equal(ind.m15.closes.length,100);
+      assert.equal(ind.m60.closes.length,80);
+      return false;
+    },
+    onEntryEvaluation(signal) {
+      if (signal.reason === "연구용 진입 필터") blocked++;
+    },
+  });
+  assert.ok(blocked > 0);
+  assert.equal(filtered.entry_count,0);
+  assert.throws(() => simulateBarByBarBacktest({...replay,unit:"60"}),RangeError);
+
   const bot03BlockedByPeers = simulateBarByBarBacktest({
     botId: "bot_03",
     market: "KRW-BTC",

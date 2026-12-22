@@ -9,7 +9,8 @@ export function costHold(bot, book) {
   const ask = Number(top?.ask_price), bid = Number(top?.bid_price);
   const spread = ask >= bid && bid > 0 ? 100*(ask-bid)/bid : Number(book?.spread_pct || 0);
   const impact = Math.max(0, Number(book?.estimated_impact_bps)||0)/100;
-  const cost = 0.10 + spread + impact; // 0.05% each way
+  const cost = Math.max(0.10 + spread + impact,
+    bot.bot_id === "bot_06" ? Number(book?.grid_round_trip_pct ?? 0) : 0); // 0.05% each way
   const target = Number(bot.take_profit_pct);
   if (target > 0 && target <= cost) return "익절 목표가 예상 왕복 비용 이하 ("+cost.toFixed(3)+"%)";
   return null;

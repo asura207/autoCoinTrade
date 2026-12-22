@@ -29,7 +29,8 @@ try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
   assert.match(strategyVersion(await select("bot_03")),/^0\.0\.57-/);
-  for (const id of ["bot_06","bot_07"]) assert.match(strategyVersion(await select(id)),/^0\.0\.59-/);
+  assert.match(strategyVersion(await select("bot_06")),/^0\.0\.61-/);
+  assert.match(strategyVersion(await select("bot_07")),/^0\.0\.59-/);
   assert.equal(gridBudget(100000,[]),10000);
   assert.equal(gridBudget(100000,[{buy_amount:21990,buy_fee:10}]),8000);
   assert.equal(gridBudget(100000,[{buy_amount:30000}]),0);

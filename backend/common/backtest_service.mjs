@@ -25,6 +25,7 @@ import { gridBudget, gridStop } from "./strategy_risk.mjs";
 
 import {
   ARENA_BOT_DEFS,
+  ARENA_WINDOW,
   PAPER_FEE_RATE,
   PAPER_MIN_ORDER_KRW,
   DEFAULT_PAPER_CAPITAL,
@@ -466,10 +467,14 @@ export function simulateBarByBarBacktest({
   stopLossPct = null,
   takeProfitPct = null,
   warmupBars = 40,
+  useArenaWindows = false,
+  onEntryEvaluation = null,
+  entryFilter = null,
   enforceMtf = true,
 } = {}) {
   const normId = normalizeBotId(botId);
   const normUnit = String(unit || "15").trim().toLowerCase().replace(/m$/, "");
+  if (useArenaWindows && normUnit !== "15") throw new RangeError("Arena replay requires 15-minute candles");
   const normalizedPeerDays = new Map();
   if (universeDayCandlesMap) {
     const entries =
@@ -483,6 +488,7 @@ export function simulateBarByBarBacktest({
         mUpper,
         cArr
           .map(normalizeCandleRow)
+          .map(row => ({...row, tradingDay: tradingDateKST(row.candle_date_time_kst)}))
           .sort((a, b) => a.candle_date_time_kst.localeCompare(b.candle_date_time_kst))
       );
     }
@@ -526,7 +532,7 @@ export function simulateBarByBarBacktest({
     if (Number(normUnit) < 1440) appendTimeframeBar(daily, ordered[t], 1440);
     if (t < startIdx) continue;
     // [Antigravity-Doc] Look-Ahead Bias 차단: 시점 t에서 0..t 슬라이스만 추출하고 상위 타임프레임(m60/m240/day)도 동일 과거 범위로만 합성
-    const baseSlice = ordered.slice(0, t + 1);
+    const baseSlice = ordered.slice(useArenaWindows ? Math.max(0, t + 1 - ARENA_WINDOW.m15) : 0, t + 1);
     const curBar = baseSlice[baseSlice.length - 1];
     const price = Number(curBar.trade_price);
     const barHigh = Number(curBar.high_price || price);
@@ -564,9 +570,9 @@ export function simulateBarByBarBacktest({
         acc_trade_price_24h: 50000000000,
       },
       candles: {
-        day: dSlice,
-        m240: m240Slice,
-        m60: m60Slice,
+        day: useArenaWindows ? dSlice.slice(-ARENA_WINDOW.day) : dSlice,
+        m240: useArenaWindows ? m240Slice.slice(-ARENA_WINDOW.m240) : m240Slice,
+        m60: useArenaWindows ? m60Slice.slice(-ARENA_WINDOW.m60) : m60Slice,
         m15: m15Slice,
       },
     };
@@ -582,7 +588,7 @@ export function simulateBarByBarBacktest({
         const curTradingDate = tradingDateKST(barTime);
         let strongerPeers = 0;
         for (const [, peerArr] of normalizedPeerDays) {
-          const pastPeer = peerArr.filter((d) => tradingDateKST(d.candle_date_time_kst) < curTradingDate);
+          const pastPeer = peerArr.filter((d) => d.tradingDay < curTradingDate);
           const lookback = Number(mergedParams.lookback_days || 8);
           if (pastPeer.length >= lookback) {
             const pCur = Number(pastPeer[pastPeer.length - 1].trade_price || 0);
@@ -754,6 +760,12 @@ export function simulateBarByBarBacktest({
           referenceTime: barTime,
           momentumRank: momentumRankMap,
         });
+        // Optional research filters affect first entries only, never exits or scale-ins.
+        if (!openPositions.length && sig.signal === "BUY" && entryFilter && !entryFilter(indSlice)) {
+          sig.signal = "HOLD";
+          sig.reason = "연구용 진입 필터";
+        }
+        if (!openPositions.length && onEntryEvaluation) onEntryEvaluation(sig, barTime);
         const momentumBlocked = normId === "bot_03" && sig.signal === "BUY" &&
           momentumHold(completedTrades, safeInitial, Date.parse(barTime.replace(" ", "T") + "+09:00"));
         if (sig.signal === "BUY" && !momentumBlocked && !(normId === "bot_02" && filledTransitions.has(sig.setup))) {

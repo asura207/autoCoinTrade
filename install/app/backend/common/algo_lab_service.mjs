@@ -2429,6 +2429,7 @@ const CANDLE_UNITS = [
   { key: "m60", unit: "minutes/60", count: 80, ttlMs: 60 * 1000 },
   { key: "m15", unit: "minutes/15", count: 100, ttlMs: 25 * 1000 },
 ];
+export const ARENA_WINDOW = Object.freeze(Object.fromEntries(CANDLE_UNITS.map(({key,count}) => [key,count])));
 const candleCache = new Map();
 
 /** [Antigravity-Doc] 마켓·단위별 TTL 캐시 적중 시 즉시 반환하고 만료 시 `fetchCandlesFn` 호출 (실패 시 직전 캐시 폴백) */

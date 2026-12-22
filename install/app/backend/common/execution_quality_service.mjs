@@ -153,6 +153,7 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
   // [Antigravity-Doc] 시장가 매수 시 상위 5호가 매도 잔량을 순차 체결했을 때의 VWAP 대비 예상 시장 충격(bps) 시뮬레이션
   // 주문 금액(orderKrw) 기준 상위 5호가 매도벽 소화 시 예상 시장 충격(Market Impact bps)
   let estimatedImpactBps = 0;
+  let gridRoundTripPct;
   const targetKrw = Math.max(0, Number(orderKrw || 0));
   if (targetKrw > 0 && ask1 > 0) {
     let remKrw = targetKrw;
@@ -174,6 +175,27 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
       const lastAsk = Number(units[units.length - 1]?.ask_price || ask1) * 1.002;
       spentKrw += remKrw;
       totalVol += remKrw / lastAsk;
+    }
+    // Grid orders can pass the imbalance check despite very little bid depth.
+    // Price a hypothetical immediate sale of exactly the purchased quantity.
+    if (botId === "bot_06") {
+      let remaining = totalVol;
+      let proceeds = 0;
+      for (const level of units) {
+        const price = Number(level.bid_price);
+        const size = Number(level.bid_size);
+        if (!(price > 0 && size > 0 && Number.isFinite(price) && Number.isFinite(size))) continue;
+        const filled = Math.min(remaining, size);
+        proceeds += filled * price;
+        remaining -= filled;
+        if (remaining <= 0) break;
+      }
+      if (remaining > totalVol * 1e-10 || !(proceeds > 0)) {
+        return {ok:false, blocked:true, reason:"그리드 매도 가능 호가 잔량 부족",
+          spread_pct:spreadPct, obi, ask1, bid1, quality_grade:"THIN_GRID_BIDS"};
+      }
+      // Required percentage appreciation to cover both 0.05% fees and book impact.
+      gridRoundTripPct = 100 * (spentKrw * 1.0005 / (proceeds * 0.9995) - 1);
     }
     // [Antigravity-Doc] 평균 체결 예상가(VWAP)와 최우선 매도1호가(ask1)의 괴리를 bps로 환산
     const vwapExec = totalVol > 0 ? spentKrw / totalVol : ask1;
@@ -234,6 +256,7 @@ export function analyzeOrderbookQuality(orderbook, orderKrw = 0, options = {}) {
     bid1,
     estimated_impact_bps: estimatedImpactBps,
     quality_grade: qualityGrade,
+    grid_round_trip_pct: gridRoundTripPct,
   };
 }
 
