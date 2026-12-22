@@ -44,9 +44,9 @@ try {
   for (const id of ["bot_04","bot_09"]) {
     const bot = await select(id);
     const version = strategyVersion(bot);
-    assert.match(version,/^0\.0\.55-/);
+    assert.match(version,/^0\.0\.60-/);
     assert.equal(currentEntry(bot,{version}),true);
-    assert.equal(currentEntry(bot,{version:version.replace("0.0.55","0.0.44")}),false);
+    assert.equal(currentEntry(bot,{version:version.replace("0.0.60","0.0.55")}),false);
   }
   const cold=await executeWeeklyBotRotation({forcedCapital:500000,skipLiveAccountSync:true});
   assert.ok(cold.cash_hold);
@@ -94,9 +94,17 @@ try {
   const values=Object.keys(flags).sort().filter(k=>!/^(setup_a_|rvol_breakout|max_vwap_breakout_gap_pct$)/.test(k)).map(k=>[k,flags[k]]);
   const legacyB={setup:"B",config_snapshot:JSON.stringify([disabled.config_json,...common]),
     version:"0.0.44-B-"+createHash("sha256").update(JSON.stringify([values,...common])).digest("hex").slice(0,10)};
-  assert.equal(currentEntry(jack,legacyB),true);
-  assert.equal(currentEntry(changed,legacyB),false);
-  assert.equal(currentEntry(jack,{...legacyB,config_snapshot:"[]"}),false);
+  assert.equal(currentEntry(jack,legacyB),false);
+  for (const setup of ["A","B"]) {
+    const version=strategyVersion(jack,setup);
+    assert.ok(version.startsWith("0.0.60-"+setup+"-"));
+    assert.equal(currentEntry(jack,{setup,version}),true);
+    assert.equal(currentEntry(jack,{setup,version:version.replace("0.0.60","0.0.44")}),false);
+  }
+  const withFlags={...legacyB,version:legacyB.version.replace("0.0.44","0.0.60")};
+  assert.equal(currentEntry(jack,withFlags),true);
+  assert.equal(currentEntry(changed,withFlags),false);
+  assert.equal(currentEntry(jack,{...withFlags,config_snapshot:"[]"}),false);
   await db.prepare("UPDATE bots SET config_json=? WHERE bot_id='bot_10'").run(disabled.config_json);
   const blocked=await evaluateWeeklyStrategyChampions(db);
   assert.equal(blocked.by_bot_id.bot_10.setups.B.count,20);

@@ -389,7 +389,7 @@ export function calculateKelloggIndicators(m15Candles, dayCandles, currentPrice,
   const avg20 = avg20ForCur;
 
   // 최근 20봉 최고가/최저가
-  const win20 = m15Candles.slice(-20);
+  const win20 = m15Candles.slice(-21,-1); // 진행봉은 돌파 기준에서 제외
   const recent_high_20 = Math.max(...win20.map((c) => Number(c.high_price || 0)));
   const recent_low_20 = Math.min(...win20.map((c) => Number(c.low_price || 0)));
 
@@ -546,6 +546,7 @@ export function buildIndicators(marketData, options = {}) {
       Number(c.trade_price)*Number(c.candle_acc_trade_volume)),0);
     ind.m15 = {
       priorHigh: Number(m15[n-3].high_price),
+      priorHigh20: Math.max(...m15.slice(-22,-2).map(c=>Number(c.high_price))),
       closedVwap20: volume20>0 ? funds20/volume20 : null,
       closedBand,
       priorBand,
@@ -842,11 +843,12 @@ export function evaluateSmartExit({
           : Date.now();
       if (!isNaN(entryTs) && !isNaN(evalNowMs)) {
         const holdHours = Math.max(0, evalNowMs - entryTs) / (3600 * 1000);
-        const maxHoldHours = isLive ? 4.0 : 2.0;
+        const spike = normId === "bot_09";
+        const maxHoldHours = spike ? 2 : isLive ? 4.0 : 2.0;
 
         // +0.5% 이상 순항 중인 수익 포지션은 조기 시간 청산하지 않고 익절 목표까지 유지
         const inBox = pnlPct >= -0.5 && pnlPct <= 0.45;
-        const rawRvol =
+        const rawRvol = spike ? indicators?.m15?.closedVolRatio :
           indicators?.kellogg?.rvol ??
           indicators?.m15?.curVolRatio ??
           indicators?.m15?.closedVolRatio ??
@@ -856,7 +858,10 @@ export function evaluateSmartExit({
             ? Number(rawRvol)
             : null;
 
-        if (holdHours >= maxHoldHours && inBox && rvol !== null && rvol < 1.0) {
+        const support = indicators?.m15;
+        const supported = spike && support?.closedEma20 > 0 && support.closed?.trade_price >= support.closedEma20 &&
+          curPrice >= support.closedEma20;
+        if (holdHours >= maxHoldHours && inBox && rvol !== null && rvol < 1.0 && (!supported || holdHours >= 4)) {
           return {
             signal: "SELL",
             exitType: "TIME_STOP",
@@ -1903,6 +1908,8 @@ const STRATEGIES = {
       if (!(m.closedBand.bandwidth > m.priorBand.bandwidth &&
             m.closedBand.mid > m.priorBand.mid && price >= m.closed.trade_price))
         return hold("밴드폭 확장·중심선 상승·돌파 종가 유지 대기");
+      if (!(m.closed.trade_price > m.priorHigh20 && m.closedAtr >= price * 0.005))
+        return hold("스퀴즈 20봉 전고점 돌파 및 확정 ATR 0.5% 이상 대기");
       return buy(`BB 스퀴즈(밴드폭 ${fmt(recent6Min * 100)}%) 후 거래량 ${fmt(volRatio, 1)}배 상단 돌파`);
     }
     return hold(`스퀴즈 ${squeezed ? "형성" : "미형성"} / 상단 ${ko(m.bb.upper)}`);
@@ -2111,6 +2118,8 @@ const STRATEGIES = {
         return hold("거래량 급등 후 추격 제한 (종가 +0.5%·20봉 VWAP +2%)");
       if (!(m.volSurge5 >= 1.5))
         return hold("5봉 평균 대비 거래량 1.5배 대기");
+      if (!(closedClose > m.priorHigh && m.closedAtr >= price * 0.005 && price <= closedClose + 0.5 * m.closedAtr))
+        return hold("급등봉 직전 고점 돌파·확정 ATR 0.5% 이상 및 종가 +0.5 ATR 이내 대기");
       return buy(`15분봉 거래량 ${fmt(m.closedVolRatio, 1)}배 폭발 양봉 마감`);
     }
     return hold(`거래량 ${fmt(m.closedVolRatio, 1)}배 (기준 ${spike}배)`);
@@ -2151,6 +2160,8 @@ const STRATEGIES = {
       const totalVol = held.reduce((acc, p) => acc + Number(p.volume), 0);
       const avgBuyPrice = totalVol > 0 ? totalCost / totalVol : Number(held[0].avg_buy_price);
       const totalPnlPct = pctChange(price, avgBuyPrice);
+      const estimated = estimatedLossPct(held, price, options.execution);
+      const lossPct = Math.max(-totalPnlPct, Number.isFinite(estimated) ? estimated : -totalPnlPct);
 
       // Setup 판별은 저장된 setup 필드("A"/"B")를 1순위로 본다.
       // 이전에는 buy_reason 문자열("돌파"/"반등")과 가격 위치 추론에만 의존해
@@ -2176,8 +2187,8 @@ const STRATEGIES = {
           price < k.today_open * 0.995 &&
           price < k.vwap * 0.995 &&
           totalPnlPct <= -0.8;
-        if (brokeBelowKeyLevels || totalPnlPct <= -1.4) {
-          return sell(`[Setup A 손절] 당일시가(${ko(k.today_open)}) 및 VWAP(${ko(k.vwap)}) 동시 이탈 / 손절(-1.4%) 청산 (수익률 ${fmt(totalPnlPct)}%)`);
+        if (brokeBelowKeyLevels || lossPct >= 1.4) {
+          return sell(`[Setup A 손절] 당일시가(${ko(k.today_open)}) 및 VWAP(${ko(k.vwap)}) 동시 이탈 또는 -1.4% 한도 (예상 손실 ${fmt(lossPct)}%)`);
         }
       }
 
@@ -2190,8 +2201,8 @@ const STRATEGIES = {
         if (brokePrevLow) {
           return sell(`[Setup B 손절] 전일 저가(${ko(k.prev_low)}) 하향 이탈 손절 (수익률 ${fmt(totalPnlPct)}%)`);
         }
-        if (totalPnlPct <= -setupBStopLossPct) {
-          return sell(`[Setup B 손절] 평단가 대비 -${fmt(setupBStopLossPct, 1)}% 손절 (수익률 ${fmt(totalPnlPct)}%)`);
+        if (lossPct >= setupBStopLossPct) {
+          return sell(`[Setup B 손절] 비용 반영 -${fmt(setupBStopLossPct, 1)}% 한도 (예상 손실 ${fmt(lossPct)}%)`);
         }
       }
 
@@ -2225,8 +2236,8 @@ const STRATEGIES = {
       if (isDip && held.length === 1 && !isShockRegime) {
         const firstBuyPrice = Number(held[0].avg_buy_price);
         const dropPct = pctChange(price, firstBuyPrice);
-        const hasRebound = k.curBullish || price > Number(k.closed.trade_price);
-        if (dropPct <= -setupBScaleInPct && totalPnlPct > -setupBStopLossPct && hasRebound && (k.prev_low === 0 || price >= k.prev_low)) {
+        const hasRebound = k.curBullish && price > Number(k.closed.trade_price);
+        if (dropPct <= -setupBScaleInPct && lossPct < setupBStopLossPct - 0.15 && hasRebound && (k.prev_low === 0 || price >= k.prev_low)) {
           if (options?.btcContext?.isWaterfallDump) {
             return hold(`[Setup B 2차 보류 · BTC 급락 칼날 회피] ${options.btcContext.reason}`);
           }
@@ -2257,9 +2268,9 @@ const STRATEGIES = {
     const roomToUpperPct = price > 0 ? ((k.lrc.upper - price) / price) * 100 : 0;
     const setupA_trend = (k.today_open > 0 ? price > k.today_open : true) && price > k.vwap;
     const setupA_slope = k.lrc.slope > 0 && price < k.lrc.upper && roomToUpperPct >= minLrcTpPct;
-    const setupA_break = (k.recent_high_20 > 0 && price >= k.recent_high_20 * 0.998) ||
-                         (k.prev_high > 0 && price >= k.prev_high * 0.998);
-    const setupA_vol = k.rvol >= rvolBreakoutTh;
+    const setupA_break = (k.recent_high_20 > 0 && price > k.recent_high_20) ||
+                         (k.prev_high > 0 && price > k.prev_high);
+    const setupA_vol = k.curBullish && k.curRvol >= rvolBreakoutTh;
 
     if (setupA_trend && setupA_slope && setupA_break && setupA_vol) {
       const vwapGapPct = k.vwap > 0 ? ((price - k.vwap) / k.vwap) * 100 : Number(k.vwap_disparity_pct || 0);
@@ -2276,7 +2287,7 @@ const STRATEGIES = {
         setupABlockReason = `[Setup A 가짜돌파 차단] ${wickFilter.reason}`;
       } else {
         return buy(
-          `[Setup A 돌파] VWAP 지지(${ko(k.vwap)}) & 전고점 돌파 · RVOL ${fmt(k.rvol, 1)}배 · LRC 기울기 +${fmt(k.lrc.slope, 2)}`,
+          `[Setup A 돌파] VWAP 지지(${ko(k.vwap)}) & 전고점 돌파 · RVOL ${fmt(k.curRvol, 1)}배 · LRC 기울기 +${fmt(k.lrc.slope, 2)}`,
           {
             setup: "A",
             splitIndex: 1,
@@ -2292,10 +2303,12 @@ const STRATEGIES = {
     const minLow = Math.min(Number(k.cur.low_price || price), Number(k.closed.low_price || price));
     const setupB_dip = k.vwap_disparity_pct <= dipGapTh;
     const setupB_lrc = minLow <= k.lrc.lower * 1.002 && price < k.lrc.mid && roomToMidPct >= minLrcTpPct;
-    const setupB_rebound = k.curBullish || price > Number(k.closed.trade_price);
+    const setupB_rebound = k.curBullish && price > Number(k.closed.trade_price) &&
+      price >= (Number(k.cur.high_price) + Number(k.cur.low_price)) / 2;
     const setupB_vol = k.rvol >= rvolDipTh;
 
     if (setupB_dip && setupB_lrc && setupB_rebound && setupB_vol) {
+      if (!(k.curRvol >= 0.35)) return hold("[Setup B 칼날회피] 현재 봉 거래량 부족");
       if (isShockRegime) {
         return hold(`[Setup B 보류] 충격장(HIGH_VOLATILITY_SHOCK) 패닉 투매 칼날 잡기 차단`);
       }
@@ -2313,8 +2326,7 @@ const STRATEGIES = {
         const curRange = curHigh - curLow;
         const curBodyPct = curOpen > 0 ? ((price - curOpen) / curOpen) * 100.0 : 0;
         const curClosePos = curRange > 0 ? (price - curLow) / curRange : 1.0;
-        const hasCurVol = k.curRvol === undefined || k.curRvol === null || Number(k.curRvol) >= 0.35;
-        if (curBodyPct < 0.3 || curClosePos < 0.5 || !hasCurVol) {
+        if (curBodyPct < 0.3 || curClosePos < 0.5) {
           return hold(
             `[Setup B 칼날회피] 직전 장대음봉(${fmt(closedChangePct)}%) 직후 반등 양봉 강도(+${fmt(Math.max(0, curBodyPct))}%)·거래량 확인 대기`
           );
@@ -2985,6 +2997,7 @@ export async function runPaperBot(db, bot, ctx) {
     const md = mdMap.get(market);
     scan.evaluated++;
     const sig = evaluateStrategy(bot.bot_id, md, md.indicators, held, {
+      execution: bot.bot_id === "bot_10" && held.length ? exitQuote(md.orderbook || getOrderbook?.(market)) : undefined,
       cycleCount:grid?.count,
       params,
       momentumRank: rankMap,

@@ -208,8 +208,8 @@ def calculate_kellogg_indicators(
     avg_vol_20 = avg_vol_for_cur if math.isfinite(avg_vol_for_cur) else 0.0
 
     # 최근 20봉 최고/최저가
-    recent_high_20 = float(df_15m["high"].tail(20).max())
-    recent_low_20 = float(df_15m["low"].tail(20).min())
+    recent_high_20 = float(df_15m["high"].iloc[-21:-1].max())
+    recent_low_20 = float(df_15m["low"].iloc[-21:-1].min())
 
     cur_open = float(df_15m["open"].iloc[-1])
     cur_close = float(df_15m["close"].iloc[-1])
@@ -332,6 +332,10 @@ def evaluate_jack_kellogg_strategy(
         total_vol = sum(float(p.get("volume", 0.0)) for p in held)
         avg_buy_price = total_cost / total_vol if total_vol > 0 else float(held[0].get("avg_buy_price", price))
         total_pnl_pct = ((price - avg_buy_price) / avg_buy_price) * 100.0 if avg_buy_price > 0 else 0.0
+        loss_pct = -total_pnl_pct
+        if all(float(p.get("buy_amount") or 0) > 0 and float(p.get("volume") or 0) > 0 for p in held):
+            from bots import _estimated_loss_pct
+            loss_pct = max(loss_pct, _estimated_loss_pct([dict(p, buy_fee=p.get("buy_fee")) for p in held], price))
 
         # [Antigravity-Doc] 진입 사유 문자열(또는 분할 단계·VWAP 이격)로부터 Setup A(돌파) / Setup B(반등) 유형 추론
         # Setup 판별은 저장된 setup 필드("A"/"B")를 1순위로 본다 (Node와 동일).
@@ -361,10 +365,10 @@ def evaluate_jack_kellogg_strategy(
                 and price < k["vwap"] * 0.995
                 and total_pnl_pct <= -0.8
             )
-            if broke_below_key_levels or total_pnl_pct <= -1.4:
+            if broke_below_key_levels or loss_pct >= 1.4:
                 return {
                     "signal": "SELL",
-                    "reason": f"[Setup A 손절] 시가({_fmt_ko(k['today_open'])}) & VWAP({_fmt_ko(k['vwap'])}) 동시 이탈 / -1.4% 도달 (수익률 {total_pnl_pct:.2f}%)",
+                    "reason": f"[Setup A 손절] 시가({_fmt_ko(k['today_open'])}) & VWAP({_fmt_ko(k['vwap'])}) 동시 이탈 또는 -1.4% 한도 (예상 손실 {loss_pct:.2f}%)",
                 }
 
         if is_dip:
@@ -379,10 +383,10 @@ def evaluate_jack_kellogg_strategy(
                     "signal": "SELL",
                     "reason": f"[Setup B 손절] 전일 저가({_fmt_ko(k['prev_low'])}) 하향 이탈 손절 (수익률 {total_pnl_pct:.2f}%)",
                 }
-            if total_pnl_pct <= -setup_b_stop_loss_pct:
+            if loss_pct >= setup_b_stop_loss_pct:
                 return {
                     "signal": "SELL",
-                    "reason": f"[Setup B 손절] 평단가 대비 -{setup_b_stop_loss_pct:.1f}% 손절 (수익률 {total_pnl_pct:.2f}%)",
+                    "reason": f"[Setup B 손절] 비용 반영 -{setup_b_stop_loss_pct:.1f}% 한도 (예상 손실 {loss_pct:.2f}%)",
                 }
 
         if not is_breakout and not is_dip:
@@ -436,8 +440,8 @@ def evaluate_jack_kellogg_strategy(
             first_buy = float(held[0].get("avg_buy_price") or 0.0)
             if first_buy > 0:
                 drop_pct = ((price - first_buy) / first_buy) * 100.0
-                has_rebound = bool(k.get("cur_bullish")) or (price > float(k.get("closed_close", price)))
-                if drop_pct <= -setup_b_scale_in_pct and total_pnl_pct > -setup_b_stop_loss_pct and has_rebound and (k["prev_low"] <= 0 or price >= k["prev_low"]):
+                has_rebound = bool(k.get("cur_bullish")) and (price > float(k.get("closed_close", price)))
+                if drop_pct <= -setup_b_scale_in_pct and loss_pct < setup_b_stop_loss_pct - 0.15 and has_rebound and (k["prev_low"] <= 0 or price >= k["prev_low"]):
                     if btc_waterfall:
                         return {
                             "signal": "HOLD",
@@ -469,8 +473,8 @@ def evaluate_jack_kellogg_strategy(
     room_to_upper_pct = ((lrc["upper"] - price) / price) * 100.0 if price > 0 else 0.0
     setup_a_trend = (price > k["today_open"] if k["today_open"] > 0 else True) and (price > k["vwap"])
     setup_a_slope = lrc["slope"] > 0 and price < lrc["upper"] and room_to_upper_pct >= min_lrc_tp_pct
-    setup_a_break = (k["recent_high_20"] > 0 and price >= k["recent_high_20"] * 0.998) or (k["prev_high"] > 0 and price >= k["prev_high"] * 0.998)
-    setup_a_vol = k["rvol"] >= rvol_breakout_th
+    setup_a_break = (k["recent_high_20"] > 0 and price > k["recent_high_20"]) or (k["prev_high"] > 0 and price > k["prev_high"])
+    setup_a_vol = k["cur_bullish"] and k.get("cur_rvol", 0) >= rvol_breakout_th
 
     if setup_a_trend and setup_a_slope and setup_a_break and setup_a_vol:
         vwap_gap_pct = ((price - k["vwap"]) / k["vwap"]) * 100.0 if k["vwap"] > 0 else float(k.get("vwap_disparity_pct", 0.0))
@@ -496,7 +500,7 @@ def evaluate_jack_kellogg_strategy(
         else:
             return {
                 "signal": "BUY",
-                "reason": f"[Setup A 돌파] VWAP({k['vwap']:,.0f}) 지지 & 전고점 돌파 · RVOL {k['rvol']:.1f}배 · LRC 기울기 +{lrc['slope']:.2f}",
+                "reason": f"[Setup A 돌파] VWAP({k['vwap']:,.0f}) 지지 & 전고점 돌파 · RVOL {k['cur_rvol']:.1f}배 · LRC 기울기 +{lrc['slope']:.2f}",
                 "setup": "A",
                 "split_index": 1,
                 "order_ratio": 0.3,
@@ -508,10 +512,13 @@ def evaluate_jack_kellogg_strategy(
     min_low = min(k["cur_low"], k["closed_low"])
     setup_b_dip = k["vwap_disparity_pct"] <= dip_gap_th
     setup_b_lrc = min_low <= lrc["lower"] * 1.002 and price < lrc["mid"] and room_to_mid_pct >= min_lrc_tp_pct
-    setup_b_rebound = k["cur_bullish"] or (price > k["closed_close"])
+    setup_b_rebound = (k["cur_bullish"] and price > k["closed_close"]
+                       and price >= (k["cur_high"] + k["cur_low"]) / 2)
     setup_b_vol = k["rvol"] >= rvol_dip_th
 
     if setup_b_dip and setup_b_lrc and setup_b_rebound and setup_b_vol:
+        if not (k.get("cur_rvol", 0) >= 0.35):
+            return {"signal": "HOLD", "reason": "[Setup B 칼날회피] 현재 봉 거래량 부족"}
         if is_shock_regime:
             return {
                 "signal": "HOLD",
@@ -532,9 +539,7 @@ def evaluate_jack_kellogg_strategy(
             cur_range = cur_high_val - cur_low_val
             cur_body_pct = ((price - cur_open_val) / cur_open_val) * 100.0 if cur_open_val > 0 else 0.0
             cur_close_pos = ((price - cur_low_val) / cur_range) if cur_range > 0 else 1.0
-            cur_rvol_val = k.get("cur_rvol")
-            has_cur_vol = (cur_rvol_val is None) or (float(cur_rvol_val) >= 0.35)
-            if cur_body_pct < 0.3 or cur_close_pos < 0.5 or not has_cur_vol:
+            if cur_body_pct < 0.3 or cur_close_pos < 0.5:
                 return {
                     "signal": "HOLD",
                     "reason": f"[Setup B 칼날회피] 직전 장대음봉({closed_change_pct:.2f}%) 직후 반등 양봉 강도(+{max(0.0, cur_body_pct):.2f}%)·거래량 확인 대기",

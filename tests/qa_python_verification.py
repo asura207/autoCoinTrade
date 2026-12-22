@@ -308,7 +308,7 @@ class TestPythonQaVerification(unittest.TestCase):
             "recent_high_20": 1010.0,
             "vwap": 1000.0,
             "vwap_disparity_pct": -3.0,
-            "rvol": 2.0,
+            "rvol": 2.0, "cur_rvol": 2.0,
             "cur_open": 965.0,
             "cur_high": 972.0,
             "cur_low": 958.0,
@@ -514,7 +514,7 @@ class TestPythonQaVerification(unittest.TestCase):
             "recent_high_20": 1015.0,
             "vwap": 1005.0,
             "vwap_disparity_pct": 1.49,
-            "rvol": 2.0,
+            "rvol": 2.0, "cur_rvol": 2.0,
             "cur_open": 1010.0,
             "cur_high": 1021.0,
             "cur_low": 1009.0,
@@ -524,6 +524,11 @@ class TestPythonQaVerification(unittest.TestCase):
             "cur_bullish": True,
             "lrc": {"lower": 990.0, "mid": 1015.0, "upper": 1040.0, "slope": 1.5},
         }
+        evaluate = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy
+        self.assertEqual(evaluate(dict(k_break, cur_rvol=0.1), 1020, [], is_live=True)["signal"], "HOLD")
+        for setup, price in (("A",987), ("B",988)):
+            pos = dict(setup=setup, avg_buy_price=1000, buy_amount=100000, volume=100, buy_fee=50)
+            self.assertEqual(evaluate(k_break, price, [pos], is_live=True)["signal"], "SELL")
         shock_a = bot_10_jack_kellogg.evaluate_jack_kellogg_strategy(
             k_break, 1020.0, open_positions=[], is_live=True, market_regime="HIGH_VOLATILITY_SHOCK"
         )
@@ -556,6 +561,9 @@ class TestPythonQaVerification(unittest.TestCase):
                 patch.object(bots, "get_cached_ohlcv", return_value=frame):
             bots.run_bot_09_volume_spike(None)
             spike = worker.call_args.args[2]
+            self.assertEqual(spike("KRW-X", 1015, None, [])[0], "HOLD")
+            frame.loc[:37, "high"] = 1004
+            frame.loc[:37, "low"] = 996
             self.assertEqual(spike("KRW-X", 1015, None, [])[0], "BUY")
             self.assertEqual(spike("KRW-X", 1018, None, [])[0], "HOLD")
             frame.loc[frame.index[-2], "volume"] = 2500

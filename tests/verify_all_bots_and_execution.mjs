@@ -173,7 +173,7 @@ function buildScenarioPack() {
     const m15 = makeSteadySeriesCandles(61, 15, (i) => {
       if (i < 58) {
         const alt = i % 2 === 0 ? 1000 : 1000.6;
-        return { open: alt, high: alt + 0.4, low: alt - 0.4, close: alt, vol: 1000 };
+        return { open: alt, high: alt + 3, low: alt - 3, close: alt, vol: 1000 };
       }
       if (i === 58) return { open: 1000.5, high: 1001, low: 1000, close: 1000.5, vol: 1000 };
       return { open: 1001, high: 1019, low: 1000.5, close: 1018, vol: 3000 };
@@ -266,7 +266,7 @@ function buildScenarioPack() {
     const m15 = makeSteadySeriesCandles(60, 15, (i) => {
       if (i === 58) return { open: 1000, high: 1013, low: 999, close: 1012, vol: 2600 };
       if (i === 59) return { open: 1012, high: 1016, low: 1011, close: 1015, vol: 1200 };
-      return { open: 1000, high: 1002, low: 998, close: 1000, vol: 1000 };
+      return { open: 1000, high: 1004, low: 996, close: 1000, vol: 1000 };
     });
     const price = 1015;
     const md = { market: "KRW-ETH", price, ticker: { trade_price: price, acc_trade_price_24h: 35000000000 }, candles: { day: makeSteadyDayCandles(65, 1015), m240: [], m60: [], m15 } };
@@ -458,6 +458,12 @@ async function runTests() {
       assert.equal(evaluateStrategy("bot_04",squeeze,ind,[]).signal,"HOLD");
     }
     assert.equal(evaluateStrategy("bot_04",{...squeeze,price:1017},squeeze.indicators,[]).signal,"HOLD");
+    const unbroken = structuredClone(squeeze.indicators);
+    unbroken.m15.priorHigh20 = unbroken.m15.closed.trade_price;
+    assert.equal(evaluateStrategy("bot_04",squeeze,unbroken,[]).signal,"HOLD");
+    const fading = structuredClone(squeeze.indicators);
+    fading.m15.closedAtr = 4;
+    assert.equal(evaluateStrategy("bot_04",squeeze,fading,[]).signal,"HOLD");
     const b4Buy = evaluateStrategy("bot_04", packs.mdBot04, packs.mdBot04.indicators, [], { isLive: true });
     assert.equal(b4Buy.signal, "BUY", `bot_04 BB squeeze breakout should BUY, got: ${b4Buy.reason}`);
     assert.equal(
@@ -668,7 +674,7 @@ async function runTests() {
 
     // --- bot_09 ---
     const spike = packs.mdBot09;
-    for (const patch of [{closedVwap20:990},{volSurge5:1.49}]) {
+    for (const patch of [{closedVwap20:990},{volSurge5:1.49},{priorHigh:1012},{closedAtr:4},{closedAtr:5.5}]) {
       const ind = structuredClone(spike.indicators);
       Object.assign(ind.m15,patch);
       assert.equal(evaluateStrategy("bot_09",spike,ind,[]).signal,"HOLD");
@@ -723,6 +729,7 @@ async function runTests() {
     const b10ScaleInd = structuredClone(packs.mdBot10.indicators);
     b10ScaleInd.kellogg.prev_low = 920;
     b10ScaleInd.kellogg.curBullish = true;
+    b10ScaleInd.kellogg.closed.trade_price = 928;
     const b10ScaleBuy = evaluateStrategy(
       "bot_10",
       { market: "KRW-SUI", price: 930 },
@@ -733,6 +740,14 @@ async function runTests() {
     assert.equal(b10ScaleBuy.signal, "BUY", `bot_10 Setup B 2차 scaling-in at -0.96% should BUY, got: ${b10ScaleBuy.reason}`);
     assert.equal(b10ScaleBuy.splitIndex, 2);
 
+    const dipLeg = {setup:"B",avg_buy_price:939,buy_amount:93900,volume:100,buy_fee:46};
+    const scale = bid => evaluateStrategy("bot_10",{price:930},b10ScaleInd,[dipLeg],{execution:{bid}});
+    assert.equal(scale(930).signal,"BUY");
+    assert.equal(scale(929).signal,"HOLD"); // less than 0.15 percentage points to the stop
+    assert.equal(scale(927).signal,"SELL");
+    const weakDip = structuredClone(packs.mdBot10.indicators);
+    weakDip.kellogg.curRvol = 0.1;
+    assert.equal(evaluateStrategy("bot_10",packs.mdBot10,weakDip,[]).signal,"HOLD");
     // Setup B 2차 scaling-in MUST be blocked in HIGH_VOLATILITY_SHOCK
     const b10ScaleShockHold = evaluateStrategy(
       "bot_10",
@@ -765,7 +780,7 @@ async function runTests() {
         vwap: 990,
         vwap_disparity_pct: ((price - 990) / 990) * 100,
         lrc: { lower: 970, mid: 995, upper: lrcUpper, slope: 1.5 },
-        rvol: 2.2,
+        rvol: 2.2, curRvol: 2.2,
         recent_high_20: 1000,
         recent_low_20: 970,
         cur: { opening_price: 998, high_price: price + 2, low_price: 997, trade_price: price },
@@ -779,6 +794,11 @@ async function runTests() {
       "HOLD",
       "bot_10 Setup A must NOT buy when room to LRC upper < 0.6%"
     );
+    for (const patch of [{curRvol:0.2},{curBullish:false},{prev_high:1006,recent_high_20:1005}]) {
+      const ind = mkSetupAInd({price:1005,lrcUpper:1020});
+      Object.assign(ind.kellogg,patch);
+      assert.equal(evaluateStrategy("bot_10",{price:1005},ind,[]).signal,"HOLD");
+    }
     const b10SetupABuy = evaluateStrategy(
       "bot_10",
       { market: "KRW-SUI", price: 1005 },
@@ -826,6 +846,16 @@ async function runTests() {
     });
     assert.equal(timeStopHit?.exitType, "TIME_STOP", "Time-Stop must trigger using KST timestamp parsing");
 
+    const spikeTime = (hours,ema,vol=0.7) => evaluateSmartExit({
+      botId:"bot_09", position:{avg_buy_price:1000,created_at:kst2_5hAgo},currentPrice:998,
+      nowMs:Date.now()+(hours-2.5)*3600000,
+      indicators:{kellogg:{rvol:5},m15:{closedVolRatio:vol,closedEma20:ema,closed:{trade_price:999}}}
+    });
+    assert.equal(spikeTime(1,1001),null);
+    assert.equal(spikeTime(2.5,1001)?.exitType,"TIME_STOP");
+    assert.equal(spikeTime(2.5,990),null);
+    assert.equal(spikeTime(4.5,990)?.exitType,"TIME_STOP");
+    assert.equal(spikeTime(4.5,990,1.2),null);
     // 2-B. ATR_TRAILING_STOP은 peakPnlPct < 1.0% 구간(소폭 등락)에서 손실 조기 청산 금지
     const tinyPeakNoCut = evaluateSmartExit({
       botId: "bot_04",

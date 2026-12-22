@@ -687,6 +687,7 @@ def evaluate_smart_exit(
     rvol: float = 1.0,
     is_live: bool = False,
     stop_loss_pct: float = -2.5,
+    spike_supported: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     3단계 스마트 청산 유틸리티 (Node.js evaluateSmartExit 100% 정합성 동기화)
@@ -738,6 +739,8 @@ def evaluate_smart_exit(
                     entry_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST_TZ)
                 elapsed_hours = (datetime.datetime.now(KST_TZ) - entry_dt).total_seconds() / 3600.0
                 max_hours = 4.0 if is_live else 2.0
+                if norm_id == "bot_09":
+                    max_hours = 4.0 if spike_supported else 2.0
 
                 in_box = (-0.5 <= pnl_pct <= 0.45)
                 if elapsed_hours >= max_hours and in_box and rvol < 1.0:
@@ -2642,8 +2645,12 @@ def run_bot_momentum(stop_event, bot_id: str = "bot_03", db_path: Optional[str] 
                     squeezed = before.iloc[-7:].min() <= before.iloc[-22:].min() * 1.1
                     closed = df.iloc[-2]
                     mean_vol = df["volume"].iloc[-22:-2].mean()
-                    if (squeezed and closed["close"] > closed["open"] and df["close"].iloc[-3] <= upper.iloc[-3]
-                            and closed["close"] > upper.iloc[-2] and get_safe_current_price(t) >= closed["close"]
+                    price = get_safe_current_price(t)
+                    closed_atr = _wilder_atr(df, int(params.get("atr_period", 14))).iloc[-2]
+                    if (price > 0 and closed_atr >= price * 0.005
+                            and closed["close"] > df["high"].iloc[-22:-2].max()
+                            and squeezed and closed["close"] > closed["open"] and df["close"].iloc[-3] <= upper.iloc[-3]
+                            and closed["close"] > upper.iloc[-2] and price >= closed["close"]
                             and bandwidth.iloc[-2] > bandwidth.iloc[-3] and middle.iloc[-2] > middle.iloc[-3]
                             and mean_vol > 0 and closed["volume"] >= mean_vol * float(params.get("volume_multiplier", 2))):
                         wick_ok, wick_reason = check_upper_wick_and_overextension(df.iloc[:-1], closed["close"], ma20=float(middle.iloc[-2]))
@@ -3119,6 +3126,7 @@ def _run_specialized_single_pos_bot(
                 smart_exit = evaluate_smart_exit(
                     norm_id, pos_dict, cur_price, atr=atr_val, rvol=rvol_val, is_live=not is_dry_run(),
                     stop_loss_pct=b_row["stop_loss_pct"] if b_row else 2.5,
+                    spike_supported=pos_dict.get("spike_supported", False),
                 )
                 if smart_exit:
                     execute_sell_order(pos_id, reason=smart_exit["reason"], db_path=db_path)
@@ -3390,7 +3398,7 @@ def run_bot_08_ma20_pullback(stop_event, bot_id: str = "bot_08", db_path: Option
 def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optional[str] = None) -> None:
     """bot_09 전용: 15분 마감봉 거래량 1.5배 폭발 양봉 스캘핑 + 고점 대비 -1.5% 트레일링."""
     def _eval(tk: str, price: float, pos: Optional[Dict[str, Any]], _universe: List[str]):
-        df15 = get_cached_ohlcv(tk, interval="minute15", count=35)
+        df15 = get_cached_ohlcv(tk, interval="minute15", count=100)
         if df15 is None or len(df15) < 25:
             return "HOLD", "", 0.0, 1.0
         atr_val = float(compute_atr(df15, 14).iloc[-1])
@@ -3399,6 +3407,8 @@ def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optiona
         if pos is not None:
             avg_b = float(pos.get("avg_buy_price") or price)
             peak = max(float(pos.get("highest_price") or price), price)
+            support = df15["close"].ewm(span=20, adjust=False).mean().iloc[-2]
+            pos["spike_supported"] = min(price, df15["close"].iloc[-2]) >= support > 0
             trail = float(_strategy_params(bot_id, db_path).get("trailing_stop_pct", 1.5))
             stop = peak * (1 - trail / 100)
             if trail > 0 and peak >= avg_b * 1.014 and stop >= avg_b * 1.0055 and price <= stop:
@@ -3413,8 +3423,12 @@ def run_bot_09_volume_spike(stop_event, bot_id: str = "bot_09", db_path: Optiona
         volume = window["volume"].sum()
         vwap = funds.sum() / volume if volume > 0 else 0
         mean5 = window["volume"].iloc[-6:-1].mean()
-        spike = float(_strategy_params(bot_id, db_path).get("volume_spike_multiplier", 1.5))
+        params = _strategy_params(bot_id, db_path)
+        spike = float(params.get("volume_spike_multiplier", 1.5))
+        closed_atr = _wilder_atr(df15, int(params.get("atr_period", 14))).iloc[-2]
         if (closed_rvol >= spike and closed_c > closed_o and closed_c <= price <= closed_c * 1.005
+                and closed_c > df15["high"].iloc[-3] and closed_atr >= price * 0.005
+                and price <= closed_c + 0.5 * closed_atr
                 and price <= vwap * 1.02 and mean5 > 0 and window["volume"].iloc[-1] >= mean5 * 1.5):
             ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
             ok_w, _ = check_upper_wick_and_overextension(df15.iloc[:-1], price, ma20=ma20)

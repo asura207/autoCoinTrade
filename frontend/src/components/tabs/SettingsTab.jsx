@@ -1971,6 +1971,15 @@ export default function SettingsTab({ ctx }) {
                           onChange={e=>updateConfigField("candle_unit",e.target.value)}>
                           {[1,3,5,10,15,30,60,240].map(n=><option key={n} value={"minutes/"+n}>{n}분</option>)}
                         </select></div>}
+                      {b.bot_id === "bot_04" && (
+                        <small>돌파 확정봉의 종가가 그 전 20봉 고점을 넘고 ATR이 현재가의 0.5% 이상일 때만 진입합니다.</small>
+                      )}
+                      {b.bot_id === "bot_09" && (
+                        <small>직전 고점 돌파와 ATR 0.5% 이상을 확인합니다. 급등봉 종가 대비 0.5%와 0.5 ATR 중 작은 값까지 진입합니다. 저거래량 횡보 시 2시간부터 청산하되 EMA20 지지가 유지되면 4시간까지 기다립니다.</small>
+                      )}
+                      {b.bot_id === "bot_10" && (
+                        <small>Setup A는 현재 양봉의 거래량과 전고점 돌파를 확인합니다. Setup B는 직전 종가를 회복한 양봉의 상단 절반에서 진입합니다. 손절은 예상 거래 비용을 반영하며 B 추가 매수에는 손절 한도까지 0.15%p 초과 여유가 필요합니다.</small>
+                      )}
                       {b.bot_id==="bot_10" && ["a","b"].map(k=>{
                         const key="setup_"+k+"_enabled";
                         return <div className="form-row" key={key}><label>
