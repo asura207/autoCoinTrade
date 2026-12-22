@@ -309,6 +309,18 @@ async function runTests() {
 
   try {
     const packs = buildScenarioPack();
+    // These scenarios clear both sets of thresholds, including Kellogg Setup B.
+    for (let i = 1; i <= 10; i++) {
+      const id = String(i).padStart(2, "0");
+      const md = packs["mdBot" + id];
+      const options = { market: md.market, momentumRank: { [md.market]: { rank: 1, momPct: 6.5 } } };
+      const evaluate = isLive => evaluateStrategy("bot_" + id, md, md.indicators, [], { ...options, isLive });
+      const live = evaluate(true);
+      const paper = evaluate(false);
+      assert.equal(paper.signal, "BUY", "bot_" + id + " paper: " + paper.reason);
+      assert.equal(live.signal, paper.signal, "bot_" + id + " live: " + live.reason);
+      assert.equal(live.setup, paper.setup);
+    }
 
     // =========================================================================
     // PART 1: bot_01 ~ bot_10 전체 전략 진입 · 무수익 즉시매도 차단 · 청산 대칭 검증

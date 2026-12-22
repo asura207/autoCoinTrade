@@ -130,6 +130,8 @@ try {
   const bearM240 = makeCandles(65, 2000, -8); // strong downtrend
   const bearM60 = makeCandles(65, 1600, -4); // strong downtrend
   const spikeM15 = makeCandles(60, 1000, 0, 1000);
+  // A 6 KRW range clears the 0.5% ATR floor and allows the 3 KRW follow-through.
+  for (const bar of spikeM15) { bar.high_price = 1003; bar.low_price = 997; }
   spikeM15[58] = {
     candle_date_time_kst: "2026-10-10 14:30:00",
     opening_price: 1000,
@@ -154,7 +156,7 @@ try {
   };
   mdSingleTf.indicators = buildIndicators(mdSingleTf);
   const sigSingle = evaluateStrategy("bot_09", mdSingleTf, mdSingleTf.indicators, [], { isLive: true });
-  assert.equal(sigSingle.signal, "BUY", "Single-TF breakout should BUY");
+  assert.equal(sigSingle.signal, "BUY", "Single-TF breakout should BUY: " + sigSingle.reason);
 
   const mdBearMtf = {
     market: "KRW-XRP",

@@ -64,5 +64,22 @@ assert.equal(report.comparison[0].original,180);
 assert.equal(report.comparison[0].weighted,150);
 assert.equal(report.bots[0].live.aiBlocked,14);
 assert.equal(report.bots[0].signals,2);
+// Replay a timeout followed by an overloaded model, then restart the service.
+const attempts = [];
+globalThis.fetch = async url => {
+  const model = url.match(/models\/([^:]+)/)[1];
+  attempts.push(model);
+  if (model === "slow") throw new DOMException("timeout", "AbortError");
+  if (model === "overloaded") return new Response("busy", {status: 503});
+  return Response.json({ candidates: [{content: {parts: [{text: "recovered"}]}}] });
+};
+const recovery = {...opts, candidateModels: ["slow", "overloaded", "backup"]};
+for (let i = 0; i < 2; i++) {
+  const response = await service().callGeminiGenerateWithBackoff(recovery);
+  assert.equal(response.chosenModel, "backup");
+  assert.equal(response.analysisText, "recovered");
+  assert.equal(response.allQuota429, false);
+}
+assert.deepEqual(attempts, ["slow", "overloaded", "backup", "backup"]);
 db.close();
 console.log("PASS AI cooldown restoration, TTL, fallback duration, scan counts and matched P&L");

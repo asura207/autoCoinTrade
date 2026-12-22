@@ -436,7 +436,7 @@ async function runAllChecks() {
     );
 
     // =========================================================================
-    // 3. Always-On Paper Arena 100% Filter Bypass & Paper<->Live Ledger Isolation
+    // 3. Always-On Paper Arena Market Shock Guard & Paper<->Live Ledger Isolation
     // =========================================================================
     await db
       .prepare(
@@ -503,8 +503,8 @@ async function runAllChecks() {
     try {
       await db.exec(`DELETE FROM trades; DELETE FROM bot_positions; DELETE FROM paper_trades; DELETE FROM paper_bot_positions;`);
       await db.prepare("UPDATE bots SET virtual_krw = 500000, allocated_capital = 500000, paper_virtual_krw = 1000000, paper_is_running = 1").run();
-      await runArenaCycle(db, {
-        getUniverse: async () => ["KRW-BTC", "KRW-XRP"],
+      const runCycle = () => runArenaCycle(db, {
+        getUniverse: async () => ["KRW-XRP", "KRW-BTC"],
         fetchTickersMap: async () =>
           new Map([
             ["KRW-BTC", { market: "KRW-BTC", trade_price: 95000000, acc_trade_price_24h: 9e11, signed_change_rate: -0.08 }],
@@ -517,7 +517,13 @@ async function runAllChecks() {
           return bullXrp15m;
         },
       });
-      const paperTradesCnt = Number((await db.prepare("SELECT COUNT(*) AS c FROM paper_trades").get()).c);
+      await runCycle();
+      assert.equal(Number((await db.prepare("SELECT COUNT(*) AS c FROM paper_trades").get()).c), 0);
+      assert.match((await db.prepare("SELECT paper_status_msg FROM bots WHERE bot_id='bot_01'").get()).paper_status_msg, /HIGH_VOLATILITY_SHOCK/);
+      // Change only the shared regime guard. Keep live AI restrictions in place.
+      await db.exec("UPDATE market_regime_filter SET market_regime='SIDEWAYS' WHERE id=1");
+      await runCycle();
+      const paperTradesCnt = Number((await db.prepare("SELECT COUNT(*) AS c FROM paper_trades WHERE bot_id='bot_01' AND market='KRW-XRP'").get()).c);
       const liveTradesCnt = Number((await db.prepare("SELECT COUNT(*) AS c FROM trades").get()).c);
       const liveBotCash = Number((await db.prepare("SELECT virtual_krw FROM bots WHERE bot_id = 'bot_01'").get()).virtual_krw);
       assert.ok(paperTradesCnt >= 1, "Always-On Paper Arena must bypass HOLD_CASH / BLOCK / BTC 20MA");
@@ -529,7 +535,7 @@ async function runAllChecks() {
     record(
       "ArenaBypassAndIsolation",
       "BypassHoldCashAndLedgerSeparation",
-      "Paper Arena executes under HOLD_CASH+BLOCK+Bear BTC while live trades/virtual_krw stay 100% isolated"
+      "Shock blocks entry, SIDEWAYS allows paper trades under HOLD_CASH+BLOCK+Bear BTC while live trades/virtual_krw stay 100% isolated"
     );
 
     // =========================================================================

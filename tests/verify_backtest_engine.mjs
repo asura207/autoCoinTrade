@@ -78,7 +78,25 @@ try {
     evaluateSmartExit,
     evaluateStrategy,
   } = await import("../backend/common/algo_lab_service.mjs");
-  const { computeBacktestCandleCount } = await import("../backend/common/backtest_service.mjs");
+  const { computeBacktestCandleCount, appendTimeframeBar } = await import("../backend/common/backtest_service.mjs");
+
+  // A partial first hour and a missing 15m candle must not shift later closes.
+  const hour = [], fourHours = [];
+  for (const [i, time] of ["12:45", "13:00", "13:30", "14:00"].entries()) {
+    const bar = { candle_date_time_kst: "2026-10-01 " + time + ":00", opening_price: 10,
+      trade_price: 10+i, low_price: 9, high_price: 12+i, candle_acc_trade_volume: 2 };
+    appendTimeframeBar(hour, bar, 60);
+    appendTimeframeBar(fourHours, bar, 240);
+  }
+  assert.deepEqual(hour.map(b => b.trade_price), [10, 12, 13]);
+  assert.deepEqual(fourHours.map(b => b.candle_acc_trade_volume), [2, 6]);
+  assert.equal(fourHours[1].candle_date_time_kst, "2026-10-01 13:00:00");
+  assert.equal(fourHours[1].high_price, 15);
+  const days = [];
+  for (const time of ["08:45", "09:00"]) {
+    appendTimeframeBar(days, { ...hour[0], candle_date_time_kst: "2026-10-02 " + time + ":00" }, 1440);
+  }
+  assert.deepEqual(days.map(d => d.candle_date_time_kst), ["2026-10-01 09:00:00", "2026-10-02 09:00:00"]);
 
   await initializeDatabase();
   const db = getDb();
@@ -325,11 +343,12 @@ try {
   const bot03Sim = simulateBarByBarBacktest({
     botId: "bot_03",
     market: "KRW-BTC",
-    unit: "15",
+    unit: "15m",
     candles: tenDaysM15,
     initialCapital: 1000000,
     slippageBps: 5,
   });
+  assert.equal(bot03Sim.entry_count, bot03Sim.total_trades + bot03Sim.open_count);
   // Either completed trades > 0 or final_equity > initial_capital (active open position entered on 7d momentum!)
   assert.ok(
     bot03Sim.total_trades > 0 || bot03Sim.final_equity !== 1000000,

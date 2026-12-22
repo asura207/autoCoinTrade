@@ -1,5 +1,5 @@
 import { momentumHold } from "./loss_guard.mjs";
-import { gridStop } from "./strategy_risk.mjs";
+import { gridBudget, gridStop } from "./strategy_risk.mjs";
 /**
  * [Antigravity-Doc] backend/common/backtest_service.mjs
  *
@@ -385,105 +385,23 @@ export async function fetchAndCacheHistoricalCandles(
   return synth;
 }
 
-/**
- * [Antigravity-Doc] 하위 타임프레임 캔들(예: 15분봉)을 `groupSize`개씩 묶어 상위 타임프레임(예: 60분봉=4, 240분봉=16)으로 집계
- * - 시가와 전환 식별 시각은 첫 봉 open/time, 종가는 마지막 봉 close, 고가/저가는 구간 max/min, 거래량/거래대금은 합산한다.
- * - 시점 t까지의 슬라이스만 입력받으므로 상위 타임프레임 합성 시에도 미래 참조가 발생하지 않는다.
- * @param {Array<object>} [baseCandles=[]] - 하위 타임프레임 캔들 배열
- * @param {number} [groupSize=4] - 묶을 봉 개수
- * @returns {Array<object>} 집계된 상위 타임프레임 캔들 배열
- */
-function aggregateHigherTimeframeCandles(baseCandles = [], groupSize = 4) {
-  if (!Array.isArray(baseCandles) || baseCandles.length === 0) return [];
-  const out = [];
-  for (let i = 0; i < baseCandles.length; i += groupSize) {
-    const chunk = baseCandles.slice(i, i + groupSize);
-    if (chunk.length === 0) continue;
-    const first = chunk[0];
-    const last = chunk[chunk.length - 1];
-    let high = Number(first.high_price);
-    let low = Number(first.low_price);
-    let vol = 0;
-    let priceVol = 0;
-    for (const c of chunk) {
-      high = Math.max(high, Number(c.high_price));
-      low = Math.min(low, Number(c.low_price));
-      const v = Number(c.candle_acc_trade_volume || 0);
-      vol += v;
-      priceVol += Number(c.trade_price || 0) * v;
-    }
-    out.push({
-      candle_date_time_kst: first.candle_date_time_kst,
-      opening_price: Number(first.opening_price),
-      high_price: high,
-      low_price: low,
-      trade_price: Number(last.trade_price),
-      candle_acc_trade_volume: vol,
-      candle_acc_trade_price: priceVol,
-    });
+// Upbit hourly and four-hour candles start on UTC boundaries, even if
+// the replay begins mid-hour or a market skips a trading interval.
+export function appendTimeframeBar(bars, candle, minutes) {
+  const interval = minutes * 60000;
+  const start = Math.floor(parseTsMs(candle.candle_date_time_kst) / interval) * interval;
+  const time = new Date(start + 9 * 3600000).toISOString().slice(0, 19).replace("T", " ");
+  let bar = bars.at(-1);
+  if (bar?.candle_date_time_kst !== time) {
+    bar = { ...candle, candle_date_time_kst: time, candle_acc_trade_volume: 0, candle_acc_trade_price: 0 };
+    bars.push(bar);
   }
-  return out;
-}
-
-/**
- * [Antigravity-Doc] 하위 타임프레임 캔들을 업비트 표준 일봉 경계(09:00 KST, `tradingDateKST`) 기준으로 일봉 집계
- * - 과거 0..t 슬라이스만 입력받아 미래 일봉 고가/저가 유출(Look-Ahead Bias)을 원천 차단한다.
- */
-function aggregateDailyCandlesKST(baseCandles = []) {
-  if (!Array.isArray(baseCandles) || baseCandles.length === 0) return [];
-  const byDay = new Map();
-  for (const c of baseCandles) {
-    const tDate = tradingDateKST(c.candle_date_time_kst);
-    if (!tDate) continue;
-    const price = Number(c.trade_price || 0);
-    const open = Number(c.opening_price ?? price);
-    const high = Number(c.high_price ?? price);
-    const low = Number(c.low_price ?? price);
-    const vol = Number(c.candle_acc_trade_volume || 0);
-    const amt = Number(c.candle_acc_trade_price ?? price * vol);
-    const existing = byDay.get(tDate);
-    if (!existing) {
-      byDay.set(tDate, {
-        candle_date_time_kst: `${tDate} 09:00:00`,
-        opening_price: open,
-        high_price: high,
-        low_price: low,
-        trade_price: price,
-        candle_acc_trade_volume: vol,
-        candle_acc_trade_price: amt,
-      });
-    } else {
-      existing.high_price = Math.max(existing.high_price, high);
-      existing.low_price = Math.min(existing.low_price, low);
-      existing.trade_price = price;
-      existing.candle_acc_trade_volume += vol;
-      existing.candle_acc_trade_price += amt;
-    }
-  }
-  return Array.from(byDay.values());
-}
-
-/**
- * [Antigravity-Doc] 외부 일봉(`dayCandles`)과 현재 봉까지의 분봉(`intradaySlice`)을 결합해 미래 참조 없는 일봉 슬라이스 생성
- * - 직전 마감 거래일(`< curTradingDate`)까지는 `dayCandles`를 사용하고, 진행 중인 당일(`=== curTradingDate`) 일봉은
- *   `intradaySlice`의 당일 09:00 KST 이후 캔들만으로 합성하여 당일 미래 고가/저가 누수를 완전히 방지한다.
- */
-function buildCausalDailySlice(dayCandles, intradaySlice, barTime) {
-  const aggregatedIntradayDays = aggregateDailyCandlesKST(intradaySlice);
-  if (!Array.isArray(dayCandles) || dayCandles.length === 0) {
-    return aggregatedIntradayDays;
-  }
-  const curTradingDate = tradingDateKST(barTime);
-  const completedPastDays = dayCandles
-    .map(normalizeCandleRow)
-    .filter((d) => tradingDateKST(d.candle_date_time_kst) < curTradingDate);
-  const todayPartial = aggregatedIntradayDays.find(
-    (d) => tradingDateKST(d.candle_date_time_kst) === curTradingDate
-  );
-  if (todayPartial) {
-    return [...completedPastDays, todayPartial];
-  }
-  return completedPastDays;
+  bar.high_price = Math.max(bar.high_price, candle.high_price);
+  bar.low_price = Math.min(bar.low_price, candle.low_price);
+  bar.trade_price = candle.trade_price;
+  const volume = Number(candle.candle_acc_trade_volume || 0);
+  bar.candle_acc_trade_volume += volume;
+  bar.candle_acc_trade_price += Number(candle.candle_acc_trade_price || candle.trade_price * volume);
 }
 
 /**
@@ -551,7 +469,7 @@ export function simulateBarByBarBacktest({
   enforceMtf = true,
 } = {}) {
   const normId = normalizeBotId(botId);
-  const normUnit = String(unit || "15").trim().toLowerCase();
+  const normUnit = String(unit || "15").trim().toLowerCase().replace(/m$/, "");
   const normalizedPeerDays = new Map();
   if (universeDayCandlesMap) {
     const entries =
@@ -599,7 +517,14 @@ export function simulateBarByBarBacktest({
   const isMultiSplitBot = normId === "bot_06" || normId === "bot_10";
   const maxSplitsPerMarket = normId === "bot_06" ? 3 : normId === "bot_10" ? 2 : 1;
 
-  for (let t = startIdx; t < n; t++) {
+  const hourly = [], fourHourly = [], daily = [];
+  const history = Array.isArray(dayCandles) ? dayCandles.map(normalizeCandleRow) : [];
+  for (let t = 0; t < n; t++) {
+    if (Number(normUnit) < 60) appendTimeframeBar(hourly, ordered[t], 60);
+    if (Number(normUnit) < 240) appendTimeframeBar(fourHourly, ordered[t], 240);
+    // UTC midnight corresponds to the 09:00 KST trading day.
+    if (Number(normUnit) < 1440) appendTimeframeBar(daily, ordered[t], 1440);
+    if (t < startIdx) continue;
     // [Antigravity-Doc] Look-Ahead Bias 차단: 시점 t에서 0..t 슬라이스만 추출하고 상위 타임프레임(m60/m240/day)도 동일 과거 범위로만 합성
     const baseSlice = ordered.slice(0, t + 1);
     const curBar = baseSlice[baseSlice.length - 1];
@@ -610,27 +535,22 @@ export function simulateBarByBarBacktest({
     let m15Slice = [];
     let m60Slice = [];
     let m240Slice = [];
-    let dSlice = [];
+    // Only finalized external days are known. Build today from observed bars.
+    const today = daily.at(-1);
+    const dSlice = !today ? baseSlice : !history.length ? daily : [
+      ...history.filter(d => d.candle_date_time_kst < today.candle_date_time_kst),
+      today,
+    ];
 
-    if (normUnit === "day" || normUnit === "1d") {
-      dSlice = baseSlice;
-    } else if (normUnit === "240") {
+    if (normUnit === "240") {
       m240Slice = baseSlice;
-      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
     } else if (normUnit === "60") {
       m60Slice = baseSlice;
-      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 4);
-      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
-    } else if (normUnit === "30") {
+      m240Slice = fourHourly;
+    } else if (today) {
       m15Slice = baseSlice;
-      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 2);
-      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 8);
-      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
-    } else {
-      m15Slice = baseSlice;
-      m60Slice = aggregateHigherTimeframeCandles(baseSlice, 60 / (Number(normUnit) || 15));
-      m240Slice = aggregateHigherTimeframeCandles(baseSlice, 240 / (Number(normUnit) || 15));
-      dSlice = buildCausalDailySlice(dayCandles, baseSlice, barTime);
+      m60Slice = hourly;
+      m240Slice = fourHourly;
     }
 
     if (normId === "bot_05") m15Slice = baseSlice;
@@ -838,7 +758,8 @@ export function simulateBarByBarBacktest({
           momentumHold(completedTrades, safeInitial, Date.parse(barTime.replace(" ", "T") + "+09:00"));
         if (sig.signal === "BUY" && !momentumBlocked && !(normId === "bot_02" && filledTransitions.has(sig.setup))) {
           const ratio = Number(sig.order_ratio || mergedParams.order_ratio || 0.3);
-          const budget = Math.min(Math.floor(safeInitial * ratio), Math.floor(cash));
+          const cap = normId === "bot_06" ? gridBudget(safeInitial, openPositions) : Infinity;
+          const budget = Math.min(Math.floor(safeInitial * ratio), Math.floor(cash), cap);
           const buyAmount = Math.floor(budget / (1 + feeRate));
           if (buyAmount >= PAPER_MIN_ORDER_KRW) {
             const buyExecPrice = price * (1 + slipRate);
@@ -981,6 +902,8 @@ export function simulateBarByBarBacktest({
     sortino_ratio: sortinoRatio,
     avg_holding_hours: avgHoldHours,
     slippage_bps: Number(slippageBps ?? 5),
+    entry_count: posSeq - 1,
+    open_count: openPositions.length,
     trade_count: completedTrades.length,
     total_trades: completedTrades.length,
     relative_momentum_mode: relativeMomentumMode,
