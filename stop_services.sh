@@ -89,6 +89,26 @@ kill_port "$FRONTEND_PORT" "프론트엔드"
 stop_pid_graceful() {
     local wp=$1
     local label=$2
+    # pgrep -f also matches shells running deployment commands and editors.
+    # Require a matching interpreter and a distinct project script argument.
+    local exe cwd arg script
+    exe=$(readlink -f "/proc/$wp/exe") || return 0
+    cwd=$(readlink -f "/proc/$wp/cwd") || return 0
+    local matched=0
+    while IFS= read -r -d '' arg; do
+        case "$arg" in
+            *.mjs|*.py) ;;
+            *) continue ;;
+        esac
+        if [[ $arg != /* ]]; then arg="$cwd/$arg"; fi
+        script=$(realpath -e -- "$arg" 2>/dev/null) || continue
+        case "${exe##*/}:$script" in
+            node:"$PROJECT_ROOT/backend/node_server.mjs"|node:"$PROJECT_ROOT/frontend/server.mjs"|python*:"$PROJECT_ROOT/main_orchestrator.py"|python*:"$PROJECT_ROOT/llm_filter_worker.py")
+                matched=1
+                break ;;
+        esac
+    done < "/proc/$wp/cmdline"
+    if [ "$matched" != 1 ]; then return 0; fi
     if [ -n "$wp" ] && [ "$wp" != "$$" ] && kill -0 "$wp" 2>/dev/null; then
         echo "잔여 워커 프로세스 안전 종료 ($label) [PID: $wp]..."
         kill -TERM "$wp" 2>/dev/null || true
