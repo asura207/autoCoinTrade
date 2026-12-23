@@ -508,7 +508,7 @@ class TestPythonQaVerification(unittest.TestCase):
                 patch.object(bots, "get_cached_ohlcv") as candles:
             bots.run_bot_07_macd_rsi(None)
             evaluate = worker.call_args.args[2]
-            candles.side_effect = [bars.iloc[:-1], hour, bars, hour]
+            candles.side_effect = [bars.iloc[:-1], hour, bars, hour, hour]
             self.assertEqual(evaluate("KRW-X", prices[-2], None, [])[0], "HOLD")
             self.assertEqual(evaluate("KRW-X", prices[-1], None, [])[0], "BUY")
             bars.loc[70,"close"] = 990

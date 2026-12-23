@@ -240,6 +240,15 @@ try {
     detail: `All 10 bots OK, run_id=${wfRes.run_id}, best SL=${wfRes.walk_forward.best_params.stop_loss_pct}% TP=${wfRes.walk_forward.best_params.take_profit_pct}%`,
   });
 
+  // Prime a dedicated cache and verify that the indicator history is excluded.
+  const warmHistory = generateSyntheticCandles(1024 + 96);
+  const shortRun = { botId: "bot_08", market: "KRW-TEST", days: 1, unit: "15",
+    skipNetwork: true, dayCandles: [], walkForward: false };
+  await runHistoricalBacktest(db, {...shortRun, candlesOverride: warmHistory});
+  const warmed = await runHistoricalBacktest(db, {...shortRun, walkForward: true});
+  assert.equal(warmed.start_date, warmHistory[1024].candle_date_time_kst);
+  assert.ok(warmed.walk_forward.out_of_sample);
+
   // 5. Regression Suite for Audit Report Bugs ①~⑥ + Live highest_price DB Persistence
   // (①) m60.rsi computed & blocks bot_05 / bot_06 during 1h panic crash (1h RSI < 25)
   const crashM60 = Array.from({ length: 35 }, (_, idx) => {
@@ -508,7 +517,11 @@ try {
       candle_acc_trade_volume: vol,
     });
   }
-  const simBot07 = simulateBarByBarBacktest({ botId: "bot_07", market: "KRW-BTC", unit: "15", candles: b07M15 });
+  const b07Days = Array.from({length:65},(_,i)=>({
+    candle_date_time_kst:new Date(Date.UTC(2026,9,1+i-65,9)).toISOString().slice(0,19),
+    trade_price:45000+i*100
+  }));
+  const simBot07 = simulateBarByBarBacktest({ botId: "bot_07", market: "KRW-BTC", unit: "15", candles: b07M15,dayCandles:b07Days });
   assert.ok(simBot07.total_trades > 0 || simBot07.final_equity !== 1000000, "bot_07 must trigger on EMA(20>60) + MACD golden cross");
 
   // bot_08: 85 daily candles in 20>60 uptrend + 4h candles pulling back to MA20 with upside room to 20d high
@@ -544,8 +557,13 @@ try {
   const simBot08 = simulateBarByBarBacktest({
     botId: "bot_08",
     market: "KRW-BTC",
-    unit: "240",
-    candles: b08H4,
+    unit: "15",
+    warmupBars:960,
+    useArenaWindows:true,
+    candles: b08H4.flatMap(c=>Array.from({length:16},(_,j)=>({
+      ...c, candle_acc_trade_volume:c.candle_acc_trade_volume/16,
+      candle_date_time_kst:new Date(Date.parse(c.candle_date_time_kst.replace(" ","T")+"Z")+j*900000).toISOString().slice(0,19),
+    }))),
     dayCandles: b08Days,
   });
   assert.ok(simBot08.total_trades > 0 || simBot08.final_equity !== 1000000, "bot_08 must trigger on uptrend MA20 pullback");

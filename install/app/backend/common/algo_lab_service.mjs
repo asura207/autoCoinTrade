@@ -1593,7 +1593,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "듀얼 모멘텀",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "상대 모멘텀(상위 2종목) + 절대 모멘텀(+1.5% 이상), 4시간 상승 확인, 주문 최대 20%, 손실 후 동일 종목 24시간 대기 및 7일 손실 누계 2% 제한",
+    description: "상대 모멘텀(상위 2종목) + 절대 모멘텀(+1.5% 이상), 4시간 상승·20선 지지 및 20선 > 60선 확인, 주문 최대 20%, 손실 후 동일 종목 24시간 대기 및 7일 손실 누계 2% 제한",
     min_volume_krw: 15000000000,
     stop_loss_pct: 3.5,
     take_profit_pct: 7.0,
@@ -1641,7 +1641,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "역추세·그리드",
     strategy_sub_label: "분할 매수 그리드",
     strategy_rule: "SIDEWAYS 박스권 ALLOW, 급락 쇼크 BLOCK",
-    description: "1시간 EMA 정배열 및 직전 저점 지지 확인 후 최대 3분할 매수 · 분할당 10%, 종목 합산 30% 이내",
+    description: "1시간 EMA 정배열 및 15분 확정 양봉 종가 지지 확인 후 최대 3분할 매수 · 분할당 10%, 종목 합산 30% 이내",
     min_volume_krw: 5000000000,
     stop_loss_pct: 9.0,
     take_profit_pct: 2.0,
@@ -1657,7 +1657,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "MACD+RSI 추세",
     strategy_rule: "BULL ALLOW, SIDEWAYS/휩소 BLOCK",
-    description: "15분 MACD 골든크로스 다음 확정봉의 히스토그램 확대와 EMA20 지지 확인 · 지지 이탈 동반 음전 또는 2봉 연속 음전 청산",
+    description: "일봉 20선 > 60선 확인 후 15분 MACD 골든크로스 다음 확정봉의 히스토그램 확대와 EMA20 지지 확인 · 지지 이탈 동반 음전 또는 2봉 연속 음전 청산",
     min_volume_krw: 8000000000,
     stop_loss_pct: 2.5,
     take_profit_pct: 5.0,
@@ -1673,7 +1673,7 @@ export const ARENA_BOT_DEFS = [
     strategy_group: "추세·스윙",
     strategy_sub_label: "20일선 눌림목",
     strategy_rule: "상승 눌림/횡보 반등 ALLOW, 급락 쇼크 BLOCK",
-    description: "일봉 또는 4시간봉에서 상승 추세와 같은 주기의 20선 지지 및 확정 양봉 반등 확인 | 직전 고점 부근 익절",
+    description: "일봉 또는 4시간봉 20선 지지와 1시간 EMA 정배열, 15분 확정 양봉 종가 지지 확인 | 직전 고점 부근 익절",
     min_volume_krw: 10000000000,
     stop_loss_pct: 3.0,
     take_profit_pct: 6.0,
@@ -1878,6 +1878,9 @@ const STRATEGIES = {
       const last = closes?.at(-2), prev = closes?.at(-3);
       if (!(prev > 0 && last > prev && curPrice >= last))
         return hold("4시간 확정봉 상승 및 종가 유지 대기");
+      const {ma20, ma60} = ind.m240;
+      if (!(ma60 > 0 && ma20 > ma60 && curPrice >= ma20))
+        return hold("4시간 20선이 60선 위에 있고 현재가가 20선 이상일 때 진입");
       const ratio = Math.min(momentumMaxRatio, normalizedOrderRatio(params));
       return buy(`듀얼 모멘텀 ${info.rank}위 (${Number(params.lookback_days || 8)-1}일 +${fmt(info.momPct)}% ≥ +${absTh}%)`, { order_ratio: ratio });
     }
@@ -2009,6 +2012,8 @@ const STRATEGIES = {
     if (!(h?.closedEma20 >= h?.closedEma60 && h?.closedEma60 > 0 && price >= m.closed?.low_price))
       return hold("그리드 1차 보류 · 1시간 EMA 정배열과 직전 저점 지지 대기");
     if (Number.isFinite(m.rsi) && m.rsi <= rsiEntry && price <= m.bb.lower * 1.005) {
+      if (!m.closedBullish || !(price >= m.closed.trade_price))
+        return hold("그리드 1차 보류 · 15분 확정 양봉과 종가 유지 대기");
       return buy(`단기 과매도 그리드 1차 진입 (RSI ${fmt(m.rsi, 1)} ≤ ${rsiEntry}, BB 하단 부근)`, {
         splitIndex: 1,
         order_ratio: splitOrderRatio,
@@ -2051,6 +2056,8 @@ const STRATEGIES = {
     const rsiMin = Number(params.rsi_min ?? 45);
     const rsiMax = Number(params.rsi_max ?? 65);
     if (aligned && aboveHtfEma20 && crossUp && volOk && Number.isFinite(rsi) && rsi >= rsiMin && rsi <= rsiMax) {
+      if (!(ind.day?.ma60 > 0 && ind.day.ma20 > ind.day.ma60))
+        return hold("일봉 20선이 60선 위에 있을 때 진입");
       return buy(`EMA(20>60) 정배열 · 1h지지 · MACD 골든크로스(확대) · RSI ${fmt(rsi, 1)}`);
     }
     return hold(`정배열 ${aligned ? "O" : "X"} / 골든크로스 ${crossUp ? "O" : "X"} / 거래량 ${volOk ? "O" : "X"} / RSI ${fmt(rsi, 1)}`);
@@ -2086,6 +2093,11 @@ const STRATEGIES = {
     const h4Bounce = rebound(h4,true);
     const roomToTargetPct = targetHighPrice > 0 && price > 0 ? ((targetHighPrice - price) / price) * 100 : null;
     const hasUpsideRoom = targetHighPrice > 0 && price < targetHighPrice && roomToTargetPct !== null && roomToTargetPct >= minTpPct;
+    const hourly = ind.m60;
+    const recent = ind.m15;
+    if (!(hourly?.closedEma60 > 0 && hourly.closedEma20 > hourly.closedEma60 &&
+          recent?.closedBullish && price >= recent.closed?.trade_price))
+      return hold("눌림목 1시간 EMA 정배열과 15분 확정 양봉 종가 지지 대기");
     if ((dayBounce || h4Bounce) && h4.ma20 >= h4.ma60 * 0.985 && h4.lastClosedVolRatio < 1.25 && hasUpsideRoom)
       return buy(`${dayBounce ? "일봉" : "4시간봉"} 상승 추세 · 20선 지지 및 확정 양봉 반등`);
     return hold("동일 주기 상승 추세·20선 지지·확정 양봉 및 목표가 여유 대기");

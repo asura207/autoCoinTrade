@@ -224,7 +224,7 @@ export async function fetchAndCacheHistoricalCandles(
   await ensureBacktestTables(db);
   const normMarket = String(market || "KRW-BTC").trim().toUpperCase();
   const normUnit = String(unit || "15").trim();
-  const targetCount = Math.min(9000, Math.max(60, Math.floor(Number(count || 180))));
+  const targetCount = Math.min(10000, Math.max(60, Math.floor(Number(count || 180))));
 
   if (Array.isArray(customCandles) && customCandles.length > 0) {
     const normalized = customCandles.map(normalizeCandleRow).sort((a, b) =>
@@ -264,7 +264,7 @@ export async function fetchAndCacheHistoricalCandles(
     try {
       const collectedMap = new Map();
       let cursorToIso = null;
-      const maxPages = Math.min(45, Math.ceil(targetCount / 200) + 1);
+      const maxPages = Math.min(51, Math.ceil(targetCount / 200) + 1);
 
       for (let page = 0; page < maxPages && collectedMap.size < targetCount; page++) {
         const waitMs = Math.max(0, 125 - (Date.now() - lastCandleFetchMs));
@@ -943,9 +943,13 @@ export async function runHistoricalBacktest(db, options = {}) {
   const rawTf = String(options.unit || options.timeframe || "15").trim().toLowerCase();
   const unit = rawTf === "1d" || rawTf === "day" ? "day" : rawTf.replace(/m$/, "") || "15";
   const days = Math.max(1, Math.min(90, Number(options.days || 14)));
+  // 60 four-hour bars plus alignment margin before the evaluation period.
+  const extended = unit === "15" && ["bot_03", "bot_08"].includes(normId)
+    && !options.candle_count && !options.customCandles && !options.candlesOverride;
+  const requestedBars = Math.ceil(days * 96);
   const count = options.candle_count
     ? Math.min(9000, Math.max(80, Number(options.candle_count)))
-    : computeBacktestCandleCount(unit, days);
+    : extended ? requestedBars + 1024 : computeBacktestCandleCount(unit, days);
   const slippageBps = Number(options.slippage_bps ?? options.slippageBps ?? 5);
   const feeRate = Number(options.fee_rate ?? options.feeRate ?? PAPER_FEE_RATE);
   const initialCapital = Number(options.initial_capital ?? options.initialCapital ?? DEFAULT_PAPER_CAPITAL);
@@ -998,7 +1002,10 @@ export async function runHistoricalBacktest(db, options = {}) {
     }
   }
 
+  const offset = extended ? Math.max(40, candles.length - requestedBars) : 40;
+  const replay = {warmupBars: offset, useArenaWindows: extended};
   const mainResult = simulateBarByBarBacktest({
+    ...replay,
     botId: normId,
     market,
     unit,
@@ -1017,9 +1024,9 @@ export async function runHistoricalBacktest(db, options = {}) {
   // 워크포워드(Walk-Forward: In-Sample 70% 최적화 -> Out-of-Sample 30% 검증)
   let walkForward = null;
   if (doWalkForward && candles.length >= 60) {
-    const splitIdx = Math.max(42, Math.floor(candles.length * 0.7));
+    const splitIdx = Math.max(42, extended ? offset + Math.floor((candles.length - offset) * 0.7) : Math.floor(candles.length * 0.7));
     const inSampleCandles = candles.slice(0, splitIdx);
-    const outSampleCandles = candles.slice(Math.max(0, splitIdx - 40));
+    const outSampleCandles = candles.slice(Math.max(0, splitIdx - offset));
 
     const botDef = ARENA_BOT_DEFS.find((d) => d.bot_id === normId) || ARENA_BOT_DEFS[0];
     const baseCfg = { ...(botDef.config || {}), ...(options.params || options.customParams || {}) };
@@ -1052,6 +1059,7 @@ export async function runHistoricalBacktest(db, options = {}) {
         botId: normId,
         market,
         unit,
+        ...replay,
         candles: inSampleCandles,
         dayCandles,
         universeDayCandlesMap,
@@ -1072,6 +1080,7 @@ export async function runHistoricalBacktest(db, options = {}) {
       botId: normId,
       market,
       unit,
+      ...replay,
       candles: outSampleCandles,
       dayCandles,
       universeDayCandlesMap,

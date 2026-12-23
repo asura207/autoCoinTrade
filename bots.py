@@ -2943,6 +2943,8 @@ def run_bot_bb(stop_event, bot_id: str = "bot_05", db_path: Optional[str] = None
                         if grid:
                             if df_60 is None or len(df_60) < 61 or current_price < df["low"].iloc[-2]:
                                 continue
+                            if not (df["open"].iloc[-2] < df["close"].iloc[-2] <= current_price):
+                                continue
                             confirmed = df_60["close"].iloc[:-1]
                             if not (confirmed.ewm(span=20, adjust=False).mean().iloc[-1] >=
                                     confirmed.ewm(span=60, adjust=False).mean().iloc[-1] > 0):
@@ -3296,7 +3298,9 @@ def run_bot_03_dual_momentum(stop_event, bot_id: str = "bot_03", db_path: Option
             return "HOLD", "", swing_atr, rvol
         rank = 1 + sum(1 for v in moms.values() if v > my_mom)
         if rank <= int(cfg.get("top_n", 2)) and my_mom >= float(cfg.get("abs_momentum_threshold_pct", 1.5)):
-            if df4 is None or len(df4) < 20 or not (0 < df4["close"].iloc[-3] < df4["close"].iloc[-2] <= price):
+            if df4 is None or len(df4) < 60 or not (0 < df4["close"].iloc[-3] < df4["close"].iloc[-2] <= price):
+                return "HOLD", "", swing_atr, rvol
+            if not (0 < df4["close"].iloc[-60:].mean() < df4["close"].iloc[-20:].mean() <= price):
                 return "HOLD", "", swing_atr, rvol
             if df15 is not None and len(df15) >= 20:
                 ma20 = float(df15["close"].rolling(20).mean().iloc[-1])
@@ -3398,6 +3402,9 @@ def run_bot_07_macd_rsi(stop_event, bot_id: str = "bot_07", db_path: Optional[st
         crossed = hist.iloc[-4] <= 0 < hist.iloc[-3] < hist.iloc[-2] and hist.iloc[-1] > 0
         rsi_val = compute_rsi(df15, 14).iloc[-2]
         if aligned and crossed and rvol >= 1.05 and float(cfg.get("rsi_min",45)) <= rsi_val <= float(cfg.get("rsi_max",65)):
+            daily = get_cached_ohlcv(tk, interval="day", count=65)
+            if daily is None or len(daily) < 60 or not (0 < daily["close"].iloc[-60:].mean() < daily["close"].iloc[-20:].mean()):
+                return "HOLD", "", atr_val, rvol
             return "BUY", f"MACD_GOLDEN_CROSS_RSI_{rsi_val:.1f}", atr_val, rvol
         return "HOLD", "", atr_val, rvol
 
@@ -3437,6 +3444,15 @@ def run_bot_08_ma20_pullback(stop_event, bot_id: str = "bot_08", db_path: Option
         four_ok = h4_ma5 > h4_ma20 > h4_ma60 and rebound(df4, h4_ma20)
         upside_ok = target_high >= price * (1 + float(cfg.get("min_tp_pct", 1.2)) / 100)
         if (day_ok or four_ok) and h4_ma20 >= h4_ma60 * 0.985 and rvol4 < 1.25 and upside_ok:
+            hourly = get_cached_ohlcv(tk, interval="minute60", count=80)
+            recent = get_cached_ohlcv(tk, interval="minute15", count=3)
+            if hourly is None or len(hourly) < 61 or recent is None or len(recent) < 2:
+                return "HOLD", "", atr_val, rvol4
+            closes = hourly["close"].iloc[:-1]
+            fast = closes.ewm(span=20, adjust=False).mean().iloc[-1]
+            slow = closes.ewm(span=60, adjust=False).mean().iloc[-1]
+            if not (fast > slow > 0 and recent["open"].iloc[-2] < recent["close"].iloc[-2] <= price):
+                return "HOLD", "", atr_val, rvol4
             return "BUY", "MA20_UPTREND_PULLBACK", atr_val, rvol4
         return "HOLD", "", atr_val, rvol4
 

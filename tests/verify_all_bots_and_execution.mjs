@@ -161,8 +161,8 @@ function buildScenarioPack() {
         : { open: 1070, high: 1073, low: 1068, close: 1071, vol: 1000 }
     );
     const price = 1080;
-    const m240 = makeSteadySeriesCandles(30, 240, i =>
-      ({open:1049+i,high:1052+i,low:1048+i,close:1050+i,vol:1000}));
+    const m240 = makeSteadySeriesCandles(65, 240, i =>
+      ({open:1014+i,high:1017+i,low:1013+i,close:1015+i,vol:1000}));
     const md = { market: "KRW-SOL", price, ticker: { trade_price: price, acc_trade_price_24h: 40000000000 }, candles: { day, m240, m60: [], m15 } };
     md.indicators = buildIndicators(md);
     return md;
@@ -233,7 +233,7 @@ function buildScenarioPack() {
       return { open: c - 1, high: c + 2, low: c - 2, close: c, vol: i >= 68 ? 1300 : 1100 };
     });
     const price = Number(m15[m15.length - 1].trade_price);
-    const md = { market: "KRW-SHIB", price, ticker: { trade_price: price, acc_trade_price_24h: 20000000000 }, candles: { day: makeSteadyDayCandles(65, price), m240: [], m60, m15 } };
+    const md = { market: "KRW-SHIB", price, ticker: { trade_price: price, acc_trade_price_24h: 20000000000 }, candles: { day: makeSteadyDayCandles(65, price, {closeAt:i=>price-64+i}), m240: [], m60, m15 } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -256,7 +256,9 @@ function buildScenarioPack() {
       return { open: c - 1, high: c + 2, low: c - 2, close: c, vol };
     });
     const price = Number(day[day.length - 1].trade_price);
-    const md = { market: "KRW-BTC", price, ticker: { trade_price: price, acc_trade_price_24h: 45000000000 }, candles: { day, m240, m60: [], m15: makeSteadySeriesCandles(60, 15) } };
+    const md = { market: "KRW-BTC", price, ticker: { trade_price: price, acc_trade_price_24h: 45000000000 }, candles: { day, m240,
+      m60: makeSteadySeriesCandles(80,60,i=>({open:989+i,high:992+i,low:988+i,close:990+i,vol:1000})),
+      m15: makeSteadySeriesCandles(60,15,i=>({open:1010+i,high:1013+i,low:1009+i,close:1011+i,vol:1000})) } };
     md.indicators = buildIndicators(md);
     return md;
   })();
@@ -415,9 +417,16 @@ async function runTests() {
     assert.equal(b3Buy.signal, "BUY", `bot_03 rank #1 clean m15 should BUY, got: ${b3Buy.reason}`);
     assert.equal(b3Buy.order_ratio, 0.20);
     for (const closes of [[], [1080,1079,1080], [1079,1081,1080]]) {
-      const ind = {...packs.mdBot03.indicators, m240:{closes}};
+      const ind = {...packs.mdBot03.indicators, m240:{...packs.mdBot03.indicators.m240,closes}};
       assert.equal(evaluateStrategy("bot_03",packs.mdBot03,ind,[],{
         momentumRank:rankMap3,market:"KRW-SOL"
+      }).signal,"HOLD");
+    }
+    for (const ma of [{ma60:null}, {ma20:1081}, {ma60:1075}]) {
+      const ind = structuredClone(packs.mdBot03.indicators);
+      Object.assign(ind.m240,ma);
+      assert.equal(evaluateStrategy("bot_03",packs.mdBot03,ind,[],{
+        market:"KRW-SOL",momentumRank:rankMap3
       }).signal,"HOLD");
     }
     // Bull-trap upper wick MUST block bot_03 (이전 Dead Code 회귀)
@@ -568,6 +577,12 @@ async function runTests() {
     recovery.m15.closedBullish = true;
     recovery.m15.closed.trade_price = 909;
     const leg = {id:10, avg_buy_price:940, buy_amount:9400, buy_fee:5, volume:10};
+    for (const bullish of [true,false]) {
+      const ind = structuredClone(packs.mdBot06.indicators);
+      ind.m15.closedBullish = bullish;
+      ind.m15.closed.trade_price = bullish ? 941 : 940;
+      assert.equal(evaluateStrategy("bot_06",{price:940},ind,[]).signal,"HOLD");
+    }
     const noSupport = structuredClone(packs.mdBot06.indicators);
     noSupport.m15.closed.low_price = 941;
     assert.equal(evaluateStrategy("bot_06",{price:940},noSupport,[]).signal,"HOLD");
@@ -607,6 +622,9 @@ async function runTests() {
     const hist = weak.m15.macdSeries;
     hist.macd[hist.macd.length-2] = hist.signal.at(-2) + 0.00001;
     assert.equal(evaluateStrategy("bot_07",packs.mdBot07,weak,[]).signal,"HOLD");
+    const downDay = structuredClone(packs.mdBot07.indicators);
+    downDay.day.ma20 = downDay.day.ma60;
+    assert.equal(evaluateStrategy("bot_07",packs.mdBot07,downDay,[]).signal,"HOLD");
     const b7Buy = evaluateStrategy("bot_07", packs.mdBot07, packs.mdBot07.indicators, [], { isLive: true });
     assert.equal(b7Buy.signal, "BUY", `bot_07 MACD cross + EMA align + RSI should BUY, got: ${b7Buy.reason}`);
     assert.equal(
@@ -656,6 +674,9 @@ async function runTests() {
     const bearish = structuredClone(packs.mdBot08.indicators);
     bearish.day.closed.opening_price = bearish.day.closed.trade_price + 1;
     assert.equal(evaluateStrategy("bot_08",packs.mdBot08,bearish,[]).signal,"HOLD");
+    const weakBounce = structuredClone(packs.mdBot08.indicators);
+    weakBounce.m15.closedBullish = false;
+    assert.equal(evaluateStrategy("bot_08",packs.mdBot08,weakBounce,[]).signal,"HOLD");
     const b8Buy = evaluateStrategy("bot_08", packs.mdBot08, packs.mdBot08.indicators, [], { isLive: true });
     assert.equal(b8Buy.signal, "BUY", `bot_08 aligned pullback with upside room should BUY, got: ${b8Buy.reason}`);
     assert.equal(

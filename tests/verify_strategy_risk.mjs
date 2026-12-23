@@ -28,9 +28,9 @@ const closed=async (table,id,bot,market,pnl,when=now-3600000,reason="")=>{
 try {
   assert.deepEqual(admissionReasons({count:20,gain:11,loss:10},1,8,1),[]);
   assert.equal(admissionReasons({count:19,gain:10,loss:10},0,8.1,0).length,5);
-  assert.match(strategyVersion(await select("bot_03")),/^0\.0\.57-/);
-  assert.match(strategyVersion(await select("bot_06")),/^0\.0\.61-/);
-  assert.match(strategyVersion(await select("bot_07")),/^0\.0\.59-/);
+  assert.match(strategyVersion(await select("bot_03")),/^0\.0\.62-/);
+  assert.match(strategyVersion(await select("bot_06")),/^0\.0\.62-/);
+  for (const id of ["bot_07","bot_08"]) assert.match(strategyVersion(await select(id)),/^0\.0\.62-/);
   assert.equal(gridBudget(100000,[]),10000);
   assert.equal(gridBudget(100000,[{buy_amount:21990,buy_fee:10}]),8000);
   assert.equal(gridBudget(100000,[{buy_amount:30000}]),0);
@@ -211,7 +211,7 @@ try {
   await db.prepare("UPDATE paper_trades SET sell_date=? WHERE profit_krw < -10000").run(kst(now-86400000));
   await closed("paper_trades","cool","bot_06","KRW-Z",-100,now);
   const mdMap=new Map([["KRW-BTC",{price:100,indicators:{m15:{cur:{opening_price:100,trade_price:100}}}}],
-    ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20,closed:{low_price:98}},m60:{rsi:40,ema20:100,closedEma20:100,closedEma60:99}}}]]);
+    ["KRW-Z",{price:99,indicators:{m15:{bb:{lower:100},rsi:20,closedBullish:true,closed:{low_price:98,opening_price:98,trade_price:99}},m60:{rsi:40,ema20:100,closedEma20:100,closedEma60:99}}}]]);
   const ctx={mdMap,universe:["KRW-Z"],tickerMap:new Map([["KRW-Z",{acc_trade_price_24h:1e14}]])};
   await runPaperBot(db,gridBot,ctx);
   const opens=()=>db.prepare("SELECT count(*) AS n FROM paper_bot_positions WHERE status='OPEN'").get();
@@ -246,7 +246,7 @@ try {
   await db.exec("UPDATE bots SET is_running=0,is_selected_for_live=0; UPDATE bots SET is_running=1,is_selected_for_live=1,allocated_capital=100000,virtual_krw=100000 WHERE bot_id='bot_03'");
   const market="KRW-BTC";
   const opts={skipUpbitApi:true,skipDelay:true,rankMapOverride:{[market]:{rank:1,momPct:10}},
-    mdMapOverride:new Map([[market,{price:100,indicators:{m240:{closes:[98,99,100]}}}]]),
+    mdMapOverride:new Map([[market,{price:100,indicators:{m240:{closes:[98,99,100],ma20:98,ma60:96}}}]]),
     tickerMapOverride:new Map([[market,{trade_price:100,acc_trade_price_24h:1e15}]])};
   await runLiveTradingBotsCycle(opts);
   const signal=(await blockedReport(db)).recent.find(t=>t.bot_id==="bot_03");

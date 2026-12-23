@@ -81,5 +81,15 @@ for (let i = 0; i < 2; i++) {
   assert.equal(response.allQuota429, false);
 }
 assert.deepEqual(attempts, ["slow", "overloaded", "backup", "backup"]);
+// Simulate 31 days of alternating outages and recovery at 30-minute intervals.
+const step = 30 * 60000;
+for (let i = 1; i <= 31 * 48; i++) {
+  const outage = i % 4 < 2;
+  await recordVerdict(db, "flash", outage ? "fallback" : "ollama",
+    outage ? "mechanical" : "local", outage, decision, decision, now + i * step);
+}
+const retained = db.prepare("SELECT COUNT(*) n, MIN(at_ms) oldest, SUM(fallback) outages FROM ai_verdicts").get();
+assert.deepEqual(retained, {n: 1441, oldest: now + 48 * step, outages: 721});
+assert.equal((await readPolicy(db, now + 31 * 48 * step)).valid, false);
 db.close();
 console.log("PASS AI cooldown restoration, TTL, fallback duration, scan counts and matched P&L");
