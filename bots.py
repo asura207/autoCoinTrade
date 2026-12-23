@@ -599,49 +599,167 @@ def reconcile_python_unknown_timeout_intents(db_path: Optional[str] = None) -> D
                 summary["refunded"] += 1
             elif status_code == 200 and _final_fill(detail, it.get("upbit_order_uuid")) and (
                 detail.get("identifier", intent_id) == intent_id and detail.get("market", it["market"]) == it["market"]
-                and detail.get("side", "bid") == "bid" and it.get("side") == "BUY"
             ):
                 filled = round_down_volume_8(detail.get("executed_volume") or 0)
-                if filled > 0 and it.get("side") == "BUY":
-                    order_uuid = str(detail.get("uuid") or f"upbit-{intent_id}")
-                    now_iso = _now_utc_iso()
-                    now_kst = _now_kst_str()
-                    conn.execute("BEGIN IMMEDIATE;")
-                    exists = conn.execute("SELECT id FROM bot_positions WHERE order_uuid = ?;", (order_uuid,)).fetchone()
-                    if not exists:
-                        trades = detail.get("trades") or []
-                        total_funds = sum(float(t.get("funds") or 0.0) for t in trades if isinstance(t, dict))
-                        exec_price = (total_funds / filled) if total_funds > 0 else float(detail.get("price") or 0.0)
-                        buy_amt = int(math.floor(total_funds if total_funds > 0 else filled * exec_price))
-                        buy_fee = float(detail.get("paid_fee") or (buy_amt * UPBIT_FEE_RATE))
-                        vol_str = format_volume_8(filled)
-                        t_cur = conn.execute(
-                            "INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'HOLDING');",
-                            (it["bot_id"], it["market"], order_uuid, exec_price, vol_str, buy_amt, now_kst),
+                order_side = str(detail.get("side") or ("bid" if it.get("side") == "BUY" else "ask")).lower()
+                now_iso = _now_utc_iso()
+                now_kst = _now_kst_str()
+                if it.get("side") == "BUY" and order_side == "bid":
+                    if filled > 0:
+                        order_uuid = str(detail.get("uuid") or f"upbit-{intent_id}")
+                        conn.execute("BEGIN IMMEDIATE;")
+                        exists = conn.execute("SELECT id FROM bot_positions WHERE order_uuid = ?;", (order_uuid,)).fetchone()
+                        if not exists:
+                            trades = detail.get("trades") or []
+                            total_funds = sum(float(t.get("funds") or 0.0) for t in trades if isinstance(t, dict))
+                            exec_price = (total_funds / filled) if total_funds > 0 else float(detail.get("price") or 0.0)
+                            buy_amt = int(math.floor(total_funds if total_funds > 0 else filled * exec_price))
+                            buy_fee = float(detail.get("paid_fee") or (buy_amt * UPBIT_FEE_RATE))
+                            vol_str = format_volume_8(filled)
+                            t_cur = conn.execute(
+                                "INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'HOLDING');",
+                                (it["bot_id"], it["market"], order_uuid, exec_price, vol_str, buy_amt, now_kst),
+                            )
+                            trade_id = int(getattr(t_cur.cur, "lastrowid", 0) or 0)
+                            conn.execute(
+                                """
+                                INSERT INTO bot_positions (bot_id, market, ticker, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, buy_reason, closing_lock)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'OPEN', ?, '[타임아웃 정산]', 0);
+                                """,
+                                (it["bot_id"], it["market"], it["market"], order_uuid, vol_str, exec_price, buy_amt, buy_fee, trade_id, exec_price, now_kst),
+                            )
+                        upd = conn.execute(
+                            "UPDATE live_order_intents SET upbit_order_uuid = ?, status = 'CONFIRMED', refunded = 1, updated_at = ? WHERE intent_id = ? AND refunded = 0;",
+                            (order_uuid, now_iso, intent_id),
                         )
-                        trade_id = int(getattr(t_cur.cur, "lastrowid", 0) or 0)
-                        conn.execute(
+                        if upd.rowcount == 1:
+                            req_krw = int(it.get("requested_krw") or 0)
+                            trades = detail.get("trades") or []
+                            total_funds = sum(float(t.get("funds") or 0.0) for t in trades if isinstance(t, dict))
+                            spent = int(math.floor(total_funds + float(detail.get("paid_fee") or 0.0))) if total_funds > 0 else req_krw
+                            surplus = max(0, req_krw - spent)
+                            if surplus > 0:
+                                conn.execute("UPDATE bots SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (surplus, now_kst, it["bot_id"]))
+                                conn.execute("UPDATE bot_accounts SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (surplus, now_kst, it["bot_id"]))
+                        conn.commit()
+                        summary["confirmed"] += 1
+                    else:
+                        # state == 'cancel' and executed_volume == 0 (verified by _final_fill)
+                        conn.execute("BEGIN IMMEDIATE;")
+                        upd = conn.execute(
                             """
-                            INSERT INTO bot_positions (bot_id, market, ticker, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, buy_reason, closing_lock)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'OPEN', ?, '[타임아웃 정산]', 0);
+                            UPDATE live_order_intents
+                            SET upbit_order_uuid = COALESCE(upbit_order_uuid, ?), status = 'CANCELED_NO_FILL', refunded = 1,
+                                error_message = '200 cancel 0-fill', updated_at = ?
+                            WHERE intent_id = ? AND refunded = 0;
                             """,
-                            (it["bot_id"], it["market"], it["market"], order_uuid, vol_str, exec_price, buy_amt, buy_fee, trade_id, exec_price, now_kst),
+                            (str(detail.get("uuid") or ""), now_iso, intent_id),
                         )
-                    upd = conn.execute(
-                        "UPDATE live_order_intents SET upbit_order_uuid = ?, status = 'CONFIRMED', refunded = 1, updated_at = ? WHERE intent_id = ? AND refunded = 0;",
-                        (order_uuid, now_iso, intent_id),
-                    )
-                    if upd.rowcount == 1:
-                        req_krw = int(it.get("requested_krw") or 0)
+                        if upd.rowcount == 1 and int(it.get("requested_krw") or 0) > 0:
+                            req_krw = int(it["requested_krw"])
+                            conn.execute("UPDATE bots SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (req_krw, now_kst, it["bot_id"]))
+                            conn.execute("UPDATE bot_accounts SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (req_krw, now_kst, it["bot_id"]))
+                        conn.commit()
+                        summary["refunded"] += 1
+                elif it.get("side") == "SELL" and order_side == "ask":
+                    target_pos_uuid = it.get("target_position_uuid")
+                    if filled > 0:
+                        sell_uuid = str(detail.get("uuid") or f"upbit-sell-{intent_id}")
                         trades = detail.get("trades") or []
                         total_funds = sum(float(t.get("funds") or 0.0) for t in trades if isinstance(t, dict))
-                        spent = int(math.floor(total_funds + float(detail.get("paid_fee") or 0.0))) if total_funds > 0 else req_krw
-                        surplus = max(0, req_krw - spent)
-                        if surplus > 0:
-                            conn.execute("UPDATE bots SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (surplus, now_kst, it["bot_id"]))
-                            conn.execute("UPDATE bot_accounts SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;", (surplus, now_kst, it["bot_id"]))
-                    conn.commit()
-                    summary["confirmed"] += 1
+                        sell_price = (total_funds / filled) if total_funds > 0 else float(detail.get("price") or 0.0)
+                        sell_fee = float(detail.get("paid_fee") or (total_funds * UPBIT_FEE_RATE))
+                        net_sell = max(0.0, total_funds - sell_fee)
+                        conn.execute("BEGIN IMMEDIATE;")
+                        upd = conn.execute(
+                            "UPDATE live_order_intents SET upbit_order_uuid = ?, status = 'CONFIRMED', updated_at = ? WHERE intent_id = ? AND status = 'UNKNOWN_TIMEOUT';",
+                            (sell_uuid, now_iso, intent_id),
+                        )
+                        if upd.rowcount == 1 and target_pos_uuid:
+                            pos_row = conn.execute(
+                                "SELECT * FROM bot_positions WHERE order_uuid = ? AND status = 'OPEN';",
+                                (target_pos_uuid,),
+                            ).fetchone()
+                            if pos_row:
+                                p = dict(pos_row)
+                                orig_vol = round_down_volume_8(p.get("volume") or 0)
+                                buy_amt = float(p.get("buy_amount") or 0.0)
+                                buy_fee = float(p.get("buy_fee") or 0.0)
+                                rem_vol = round_down_volume_8(max(0.0, orig_vol - filled))
+                                if rem_vol > 0 and (rem_vol * sell_price) >= MIN_ORDER_KRW:
+                                    ratio = min(1.0, max(0.0, filled / orig_vol)) if orig_vol > 0 else 1.0
+                                    sold_cost = buy_amt * ratio
+                                    sold_buy_fee = buy_fee * ratio
+                                    pnl = net_sell - sold_cost - sold_buy_fee
+                                    pnl_pct = (pnl / sold_cost) * 100.0 if sold_cost > 0 else 0.0
+                                    conn.execute(
+                                        "UPDATE bot_positions SET volume = ?, buy_amount = ?, buy_fee = ?, closing_lock = 0 WHERE id = ?;",
+                                        (format_volume_8(rem_vol), max(0.0, buy_amt - sold_cost), max(0.0, buy_fee - sold_buy_fee), p["id"]),
+                                    )
+                                    if p.get("trade_id"):
+                                        conn.execute(
+                                            """
+                                            INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_date, buy_reason,
+                                                buy_volume, buy_amount, sell_order_uuid, sell_price, sell_volume, sell_amount,
+                                                sell_date, profit_krw, profit_pct, status, sell_reason)
+                                            SELECT bot_id, market, buy_order_uuid, buy_price, buy_date, buy_reason,
+                                                ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', '[타임아웃 매도 부분정산]'
+                                            FROM trades WHERE id = ?;
+                                            """,
+                                            (format_volume_8(filled), sold_cost, sell_uuid, sell_price, format_volume_8(filled),
+                                             total_funds, now_kst, pnl, pnl_pct, p["trade_id"]),
+                                        )
+                                        conn.execute(
+                                            "UPDATE trades SET buy_volume = ?, buy_amount = ? WHERE id = ?;",
+                                            (format_volume_8(rem_vol), max(0.0, buy_amt - sold_cost), p["trade_id"]),
+                                        )
+                                else:
+                                    pnl = net_sell - buy_amt - buy_fee
+                                    pnl_pct = (pnl / buy_amt) * 100.0 if buy_amt > 0 else 0.0
+                                    conn.execute(
+                                        "UPDATE bot_positions SET status = 'CLOSED', closed_at = ?, closing_lock = 0 WHERE id = ?;",
+                                        (now_kst, p["id"]),
+                                    )
+                                    if p.get("trade_id"):
+                                        conn.execute(
+                                            """
+                                            UPDATE trades SET sell_order_uuid = ?, sell_price = ?, sell_volume = ?, sell_amount = ?,
+                                                sell_date = ?, profit_krw = ?, profit_pct = ?, status = 'COMPLETED', sell_reason = '[타임아웃 매도 정산]'
+                                            WHERE id = ?;
+                                            """,
+                                            (sell_uuid, sell_price, format_volume_8(filled), total_funds, now_kst, pnl, pnl_pct, p["trade_id"]),
+                                        )
+                                settle_krw = int(math.floor(net_sell))
+                                conn.execute(
+                                    "UPDATE bots SET virtual_krw = virtual_krw + ?, updated_at = ? WHERE bot_id = ?;",
+                                    (settle_krw, now_kst, it["bot_id"]),
+                                )
+                                conn.execute(
+                                    "UPDATE bot_accounts SET virtual_krw = virtual_krw + ?, total_realized_pnl = COALESCE(total_realized_pnl, 0) + ?, updated_at = ? WHERE bot_id = ?;",
+                                    (settle_krw, pnl, now_kst, it["bot_id"]),
+                                )
+                        conn.commit()
+                        summary["confirmed"] += 1
+                    else:
+                        # state == 'cancel' and executed_volume == 0 -> release closing_lock
+                        conn.execute("BEGIN IMMEDIATE;")
+                        archived_bucket = f"{it.get('intent_bucket') or ''}:canceled:{intent_id[:8]}"
+                        upd = conn.execute(
+                            """
+                            UPDATE live_order_intents
+                            SET upbit_order_uuid = COALESCE(upbit_order_uuid, ?), status = 'CANCELED_NO_FILL',
+                                intent_bucket = ?, error_message = '200 sell cancel 0-fill', updated_at = ?
+                            WHERE intent_id = ? AND status = 'UNKNOWN_TIMEOUT';
+                            """,
+                            (str(detail.get("uuid") or ""), archived_bucket, now_iso, intent_id),
+                        )
+                        if upd.rowcount == 1 and target_pos_uuid:
+                            conn.execute(
+                                "UPDATE bot_positions SET closing_lock = 0 WHERE order_uuid = ? AND status = 'OPEN';",
+                                (target_pos_uuid,),
+                            )
+                        conn.commit()
+                        summary["refunded"] += 1
                 else:
                     summary["pending"] += 1
             else:

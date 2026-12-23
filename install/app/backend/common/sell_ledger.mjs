@@ -44,14 +44,15 @@ export async function recordSellFills(db, positions, { intentId, uuid, price, vo
     const pct = basis ? Number((100 * pnl / basis).toFixed(2)) : 0;
     const remaining = held - fill;
     const remainingCost = Number(p.buy_amount) - basis;
+    const remainingBuyFee = Math.max(0, Number(p.buy_fee || 0) - buyFee);
     const update = remaining
       ? await db.prepare(`UPDATE bot_positions SET volume=?, buy_amount=?, buy_fee=?, closing_lock=0
           WHERE id=? AND bot_id=? AND status='OPEN' AND volume=?`)
-          .run(quantity(remaining), remainingCost, Number(p.buy_fee || 0) - buyFee, p.id, p.bot_id, p.volume)
+          .run(quantity(remaining), remainingCost, remainingBuyFee, p.id, p.bot_id, p.volume)
       : await db.prepare(`UPDATE bot_positions SET status='CLOSED', closed_at=?, closing_lock=0
           WHERE id=? AND bot_id=? AND status='OPEN' AND volume=?`).run(now, p.id, p.bot_id, p.volume);
     if (!Number(update.changes)) throw new Error("매도 정산 중 포지션 변경");
-    if (remaining) {
+    if (remaining && intentId) {
       await db.prepare("UPDATE live_sell_targets SET adjusted=1 WHERE intent_id=? AND position_id=?").run(intentId, p.id);
     }
     if (p.trade_id) {
@@ -71,8 +72,8 @@ export async function recordSellFills(db, positions, { intentId, uuid, price, vo
       }
     }
     left -= fill;
-    funds -= amount;
-    fee -= sellFee;
+    funds = Math.max(0, funds - amount);
+    fee = Math.max(0, fee - sellFee);
     profit += pnl;
     cost += basis;
   }

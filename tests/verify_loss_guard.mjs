@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { ensureStrategyTables, kst } from "../backend/common/strategy_risk.mjs";
 import { costHold, lossHold, sampleEquity } from "../backend/common/loss_guard.mjs";
-import { validateLiveLedger } from "../backend/common/sell_ledger.mjs";
+import { validateLiveLedger, recordSellFills } from "../backend/common/sell_ledger.mjs";
 
 const db = new Database(":memory:");
 db.exec(`
@@ -67,6 +67,19 @@ for (const regime of ["BEAR","CRASH","HIGH_VOLATILITY_SHOCK"]) {
     assert.match(await lossHold(db,mode,{bot_id:"B"},"Z",now),new RegExp(regime));
   }
 }
+// 역추세 봇(bot_05, bot_06, bot_10 Setup B)은 BEAR 허용, CRASH/SHOCK 차단, bot_10 Setup A는 BEAR 차단
+db.exec("INSERT INTO bots VALUES('bot_05',100000,100000),('bot_06',100000,100000),('bot_10',100000,100000)");
+db.prepare("UPDATE market_regime_filter SET market_regime='BEAR'").run();
+for (const mode of ["paper","live"]) {
+  assert.equal(await lossHold(db,mode,{bot_id:"bot_05"},"Z",now),null);
+  assert.equal(await lossHold(db,mode,{bot_id:"bot_06"},"Z",now),null);
+  assert.equal(await lossHold(db,mode,{bot_id:"bot_10"},"Z",now,"B"),null);
+  assert.match(await lossHold(db,mode,{bot_id:"bot_10"},"Z",now,"A"),/BEAR/);
+}
+db.prepare("UPDATE market_regime_filter SET market_regime='CRASH'").run();
+assert.match(await lossHold(db,"live",{bot_id:"bot_10"},"Z",now,"B"),/CRASH/);
+assert.match(await lossHold(db,"paper",{bot_id:"bot_06"},"Z",now),/CRASH/);
+db.exec("DELETE FROM bots WHERE bot_id IN ('bot_05','bot_06','bot_10')");
 db.exec("UPDATE market_regime_filter SET market_regime='SIDEWAYS'");
 assert.equal(await lossHold(db,"live",{bot_id:"B"},"Z",now),null);
 assert.match(await hold(),/고점/);
@@ -84,5 +97,23 @@ const buy = db.prepare("INSERT INTO trades(status,buy_order_uuid) VALUES(?,'same
 buy.run("COMPLETED");
 buy.run("HOLDING");
 assert.throws(()=>buy.run("HOLDING"),/UNIQUE/);
+
+// recordSellFills: intentId=null 부분 체결 시 live_sell_targets 오류 없이 정산 및 buy_fee 음수 방지
+const sellDb = new Database(":memory:");
+sellDb.exec(`
+  CREATE TABLE bot_positions(id INTEGER PRIMARY KEY, bot_id TEXT, market TEXT, volume TEXT, buy_amount REAL, buy_fee REAL, trade_id INT, status TEXT, closed_at TEXT, closing_lock INT);
+  CREATE TABLE trades(id INTEGER PRIMARY KEY, bot_id TEXT, market TEXT, buy_order_uuid TEXT, buy_price REAL, buy_date TEXT, buy_reason TEXT, buy_volume TEXT, buy_amount REAL, sell_order_uuid TEXT, sell_price REAL, sell_volume TEXT, sell_amount REAL, sell_date TEXT, profit_krw REAL, profit_pct REAL, status TEXT, sell_reason TEXT);
+  INSERT INTO trades(id,bot_id,market,buy_order_uuid,buy_price,buy_date,buy_reason,buy_volume,buy_amount,status) VALUES(1,'bot_06','KRW-BTC','b1',1000,'2026-12-23 09:00:00','grid','10',10000,'HOLDING');
+  INSERT INTO bot_positions(id,bot_id,market,volume,buy_amount,buy_fee,trade_id,status,closing_lock) VALUES(1,'bot_06','KRW-BTC','10',10000,1.4,1,'OPEN',1);
+`);
+const fillRes = await recordSellFills(sellDb, [sellDb.prepare("SELECT * FROM bot_positions WHERE id=1").get()], {
+  intentId: null, uuid: "s1", price: 1100, volume: "5", funds: 5500, fee: 2.75, now: "2026-12-23 09:10:00", reason: "partial"
+});
+assert.equal(fillRes.sold, "5");
+const remPos = sellDb.prepare("SELECT volume, buy_fee, closing_lock FROM bot_positions WHERE id=1").get();
+assert.equal(remPos.volume, "5");
+assert.ok(remPos.buy_fee >= 0);
+assert.equal(remPos.closing_lock, 0);
+sellDb.close();
 db.close();
 console.log("PASS loss limits, cooldowns, KST, equity, fees, ledger ownership and partial fills");

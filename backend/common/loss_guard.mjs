@@ -61,11 +61,13 @@ export function momentumHold(losses, capital, now) {
   return used > 0 && used >= capital * 0.02 ? "모멘텀 종목별 7일 손실 누계 2% 도달" : null;
 }
 
-export async function lossHold(db,mode,bot,market,now=Date.now()) {
+export async function lossHold(db,mode,bot,market,now=Date.now(),setup=null) {
   const [table,,capital] = ledger(mode);
   const day = kst(now).slice(0,10);
   const regime = await db.prepare("SELECT market_regime FROM market_regime_filter WHERE id=1").get();
-  if (["BEAR","CRASH","HIGH_VOLATILITY_SHOCK"].includes(regime?.market_regime))
+  const isCounterTrend = bot.bot_id === "bot_05" || bot.bot_id === "bot_06" || (bot.bot_id === "bot_10" && setup === "B");
+  if (["CRASH","HIGH_VOLATILITY_SHOCK"].includes(regime?.market_regime) ||
+      (regime?.market_regime === "BEAR" && !isCounterTrend))
     return "시장 하락·급변 진입 보류 ("+regime.market_regime+")";
   const mark = await db.prepare("SELECT blocked FROM daily_equity_guard WHERE mode=? AND bot_id=? AND day=?")
     .get(mode,bot.bot_id,day);

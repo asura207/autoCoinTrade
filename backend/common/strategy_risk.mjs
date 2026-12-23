@@ -165,7 +165,7 @@ export const admission = {
     if (Object.values(bot.setups).every(v=>v.reasons.length)) reasons.push("Setup A/B 모두 보류");
     return reasons;
   },
-  async check(db,bot,market,amount,setup,evaluation) {
+  async check(db,bot,market,amount,setup,evaluation,book=null) {
     const b=evaluation.by_bot_id[bot.bot_id];
     if (!b) return "성과 확인 불가";
     if (bot.bot_id==="bot_10") {
@@ -197,7 +197,7 @@ export const admission = {
     const locked=(await marketStats(db)).find(r=>r.market===market && r.until);
     if (locked) return market+" "+locked.streak+"연속 손실 · "+locked.until+" KST까지";
     const exposure=await marketExposure(db,market);
-    const hold=costHold(bot) || await lossHold(db,"live",bot,market);
+    const hold=costHold(bot,book) || await lossHold(db,"live",bot,market,Date.now(),setup);
     if (hold) return hold;
     if (exposure.used+amount>exposure.limit) return market+" 실전 배정자산 40% 한도";
     return null;

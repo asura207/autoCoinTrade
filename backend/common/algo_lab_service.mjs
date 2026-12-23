@@ -3082,7 +3082,7 @@ export async function runPaperBot(db, bot, ctx) {
       firstNote ||= market+" 그리드 매도 호가 기준 손절 여유 부족";
       continue;
     }
-    const hold = costHold(bot,obQuality) || await lossHold(db,"paper",bot,market);
+    const hold = costHold(bot,obQuality) || await lossHold(db,"paper",bot,market,Date.now(),sig.setup);
     if (hold) {
       firstNote ||= market + " " + hold;
       continue;

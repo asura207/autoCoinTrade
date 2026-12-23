@@ -597,6 +597,91 @@ class TestPythonQaVerification(unittest.TestCase):
         self.assertEqual(bots.evaluate_smart_exit("bot_03", pos, 356, stop_loss_pct=3.5)["signal"], "SELL")
         self.assertGreater(bots._estimated_loss_pct([pos], 353), 4)
 
+    def test_13_reconcile_python_timeout_buy_cancel_and_sell_fills(self):
+        conn = init_db.get_db_connection(self.db_path)
+        try:
+            bots._ensure_py_guardrail_tables(conn)
+            now_kst = bots._now_kst_str()
+            conn.execute(
+                "INSERT OR REPLACE INTO bots (bot_id, name, nickname, strategy_type, allocation_ratio, allocated_capital, virtual_krw, is_running, is_selected_for_live, updated_at) VALUES ('bot_01', '변동성 돌파봇', '알파', 'VOLATILITY_BREAKOUT', 100, 100000, 50000, 1, 1, ?);",
+                (now_kst,),
+            )
+            conn.execute("UPDATE bot_accounts SET virtual_krw = 50000 WHERE bot_id = 'bot_01';")
+            now_iso = bots._now_utc_iso()
+            # 1) BUY 0-fill cancel -> refund requested_krw
+            conn.execute(
+                """
+                INSERT INTO live_order_intents (intent_id, bot_id, market, side, intent_bucket, requested_krw, status, refunded, created_at, updated_at)
+                VALUES ('id-buy-cancel', 'bot_01', 'KRW-BTC', 'BUY', 'bot_01:KRW-BTC:t1:s1', 20000, 'UNKNOWN_TIMEOUT', 0, ?, ?);
+                """,
+                (now_iso, now_iso),
+            )
+            # 2) SELL filled -> close position, release closing_lock, credit virtual_krw
+            t_cur = conn.execute(
+                "INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status) VALUES ('bot_01', 'KRW-ETH', 'pos-sell-done', 1000, '10', 10000, '2026-12-23 09:00:00', 'HOLDING');"
+            )
+            tid_done = int(getattr(t_cur.cur, "lastrowid", 0) or 0)
+            conn.execute(
+                "INSERT INTO bot_positions (bot_id, market, ticker, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, closing_lock) VALUES ('bot_01', 'KRW-ETH', 'KRW-ETH', 'pos-sell-done', '10', 1000, 10000, 5, ?, 1100, 1, 'OPEN', '2026-12-23 09:00:00', 1);",
+                (tid_done,),
+            )
+            conn.execute(
+                """
+                INSERT INTO live_order_intents (intent_id, bot_id, market, side, intent_bucket, requested_volume, target_position_uuid, status, refunded, created_at, updated_at)
+                VALUES ('id-sell-done', 'bot_01', 'KRW-ETH', 'SELL', 'sell:pos-sell-done', '10', 'pos-sell-done', 'UNKNOWN_TIMEOUT', 0, ?, ?);
+                """,
+                (now_iso, now_iso),
+            )
+            # 3) SELL 0-fill cancel -> release closing_lock only
+            t_cur2 = conn.execute(
+                "INSERT INTO trades (bot_id, market, buy_order_uuid, buy_price, buy_volume, buy_amount, buy_date, status) VALUES ('bot_01', 'KRW-XRP', 'pos-sell-cancel', 1000, '10', 10000, '2026-12-23 09:00:00', 'HOLDING');"
+            )
+            tid_cancel = int(getattr(t_cur2.cur, "lastrowid", 0) or 0)
+            conn.execute(
+                "INSERT INTO bot_positions (bot_id, market, ticker, order_uuid, volume, avg_buy_price, buy_amount, buy_fee, trade_id, highest_price, step_level, status, created_at, closing_lock) VALUES ('bot_01', 'KRW-XRP', 'KRW-XRP', 'pos-sell-cancel', '10', 1000, 10000, 5, ?, 1000, 1, 'OPEN', '2026-12-23 09:00:00', 1);",
+                (tid_cancel,),
+            )
+            conn.execute(
+                """
+                INSERT INTO live_order_intents (intent_id, bot_id, market, side, intent_bucket, requested_volume, target_position_uuid, status, refunded, created_at, updated_at)
+                VALUES ('id-sell-cancel', 'bot_01', 'KRW-XRP', 'SELL', 'sell:pos-sell-cancel', '10', 'pos-sell-cancel', 'UNKNOWN_TIMEOUT', 0, ?, ?);
+                """,
+                (now_iso, now_iso),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        def fake_lookup(ident):
+            if ident == "id-buy-cancel":
+                return 200, {"uuid": "u-bc", "identifier": ident, "market": "KRW-BTC", "side": "bid", "state": "cancel", "executed_volume": "0", "paid_fee": "0", "trades": [], "trades_count": 0}, None
+            if ident == "id-sell-done":
+                return 200, {"uuid": "u-sd", "identifier": ident, "market": "KRW-ETH", "side": "ask", "state": "done", "executed_volume": "10", "paid_fee": "5.5", "trades": [{"funds": "11000", "volume": "10"}], "trades_count": 1}, None
+            if ident == "id-sell-cancel":
+                return 200, {"uuid": "u-sc", "identifier": ident, "market": "KRW-XRP", "side": "ask", "state": "cancel", "executed_volume": "0", "paid_fee": "0", "trades": [], "trades_count": 0}, None
+            return 404, {"error": {"name": "order_not_found"}}, None
+
+        with patch.object(bots, "is_python_live_executor_authorized", return_value=True), \
+                patch.object(bots, "_py_get_upbit_order_by_identifier", side_effect=fake_lookup):
+            res = bots.reconcile_python_unknown_timeout_intents(db_path=self.db_path)
+
+        self.assertEqual(res["confirmed"], 1)
+        self.assertEqual(res["refunded"], 2)
+        self.assertEqual(res["pending"], 0)
+        conn = init_db.get_db_connection(self.db_path)
+        try:
+            vkrw = int(dict(conn.execute("SELECT virtual_krw FROM bots WHERE bot_id = 'bot_01';").fetchone())["virtual_krw"])
+            # 50000 + 20000 (buy cancel refund) + floor(11000 - 5.5) = 80994
+            self.assertEqual(vkrw, 80994)
+            p_done = dict(conn.execute("SELECT status, closing_lock FROM bot_positions WHERE order_uuid = 'pos-sell-done';").fetchone())
+            self.assertEqual((p_done["status"], p_done["closing_lock"]), ("CLOSED", 0))
+            p_cancel = dict(conn.execute("SELECT status, closing_lock FROM bot_positions WHERE order_uuid = 'pos-sell-cancel';").fetchone())
+            self.assertEqual((p_cancel["status"], p_cancel["closing_lock"]), ("OPEN", 0))
+            t_done = dict(conn.execute("SELECT status, sell_order_uuid FROM trades WHERE buy_order_uuid = 'pos-sell-done';").fetchone())
+            self.assertEqual((t_done["status"], t_done["sell_order_uuid"]), ("COMPLETED", "u-sd"))
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

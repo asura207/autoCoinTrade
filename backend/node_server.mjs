@@ -6989,7 +6989,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
     });
   }
   if (!hasNegativeLiveBalance) {
-    const hold = costHold(latestBot,obQuality) || (!isLive && await lossHold(db,"paper",latestBot,normMkt));
+    const hold = costHold(latestBot,obQuality) || (!isLive && await lossHold(db,"paper",latestBot,normMkt,Date.now(),options?.setup));
     if (hold) {
       const column = isLive ? "last_status_msg" : "paper_status_msg";
       await db.prepare(`UPDATE bots SET ${column}=? WHERE bot_id=?`).run("[진입 보류] "+hold,bot.bot_id);
@@ -7140,7 +7140,7 @@ async function _executeBotBuyOrderUnlocked(bot, market, orderKrw, currentPrice, 
       orderKrw,
       bestBidPrice,
       floorTo8DecimalsStr,
-      options,
+      options: obQuality && !options?.obQuality ? { ...options, obQuality } : options,
       inMemoryCooldownMap: liveBotCooldownMap,
     },
     guardrailTxDeps

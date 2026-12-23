@@ -1183,7 +1183,7 @@ export async function claimLiveBuyIntentAtomic(db, params, deps = {}) {
       // [Antigravity-Doc] 7단계: UNIQUE(bot_id, market, side, intent_bucket) 선점 INSERT 후 조건부 UPDATE(virtual_krw >= reservedKrw)로 원자적 선차감
       // 7. Layer 2: intent_bucket 유니크 선점 INSERT (PENDING) + virtual_krw 원자적 선차감
       const evaluation = await evaluateWeeklyStrategyChampions(db);
-      const hold = await admission.check(db,latestBot,normMkt,reservedKrw,options.setup,evaluation);
+      const hold = await admission.check(db,latestBot,normMkt,reservedKrw,options.setup,evaluation,options?.obQuality||options?.orderbook||null);
       if (hold) {
         await db.prepare("UPDATE bots SET last_status_msg=? WHERE bot_id=?").run("[진입 보류] "+hold,normBotId);
         await commitWriteTx(db);
