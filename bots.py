@@ -847,7 +847,7 @@ def evaluate_smart_exit(
     1) 2단계 계단식 본절·수익잠금 스탑:
        - 최고 수익률 +1.95% 이상 도달 후 +0.95% 이하 반락 시 상단 수익 잠금 청산
        - 최고 수익률 +1.40% 이상 도달 후 +0.55% 이하 반락 시 순수익 보존 청산 (+1.2% 조기 커트 방지)
-    2) 시간 제한 청산 (Time-Stop): 단타 봇(bot_01, bot_04, bot_05, bot_09, bot_10)이 4시간(실전)/2시간(가상) 경과 후 -0.5%~+0.45% 박스권 & RVOL < 1.0 시 자금 회수
+    2) 시간 제한 청산 (Time-Stop): 단타 봇(bot_01, bot_04, bot_05, bot_09, bot_10)이 2시간(실전/가상 공통) 경과 후 -0.5%~+0.45% 박스권 & RVOL < 1.0 시 자금 회수
     3) ATR 기반 동적 트레일링 스탑: 진입가 대비 -1.6*ATR(<= -1.0%) 하드 손절, 최고 +1.4% 이상 후 최고가 대비 -1.2*ATR(>= 평단가+0.55%) 트레일링 스탑
     """
     norm_id = normalize_bot_id(bot_id)
@@ -891,7 +891,7 @@ def evaluate_smart_exit(
                     dt_str = raw_ts.replace("T", " ").split(".")[0]
                     entry_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST_TZ)
                 elapsed_hours = (datetime.datetime.now(KST_TZ) - entry_dt).total_seconds() / 3600.0
-                max_hours = 4.0 if is_live else 2.0
+                max_hours = 2.0
                 if norm_id == "bot_09":
                     max_hours = 4.0 if spike_supported else 2.0
 

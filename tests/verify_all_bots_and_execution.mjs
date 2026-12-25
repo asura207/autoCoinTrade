@@ -868,7 +868,7 @@ async function runTests() {
     // =========================================================================
     // PART 2: evaluateSmartExit 경계/타임존/그리드 예외 검증
     // =========================================================================
-    // 2-A. KST 문자열 타임스탬프 Time-Stop (가상 2.5h >= 2.0h)
+    // 2-A. KST 문자열 타임스탬프 Time-Stop (가상/실전 공통 2.5h >= 2.0h)
     const kst2_5hAgo = formatKstDateTime(new Date(Date.now() - 2.5 * 3600 * 1000));
     const timeStopHit = evaluateSmartExit({
       botId: "bot_01",
@@ -878,6 +878,15 @@ async function runTests() {
       isLive: false,
     });
     assert.equal(timeStopHit?.exitType, "TIME_STOP", "Time-Stop must trigger using KST timestamp parsing");
+
+    const liveTimeStopHit = evaluateSmartExit({
+      botId: "bot_01",
+      position: { avg_buy_price: 1000, created_at: kst2_5hAgo },
+      currentPrice: 998,
+      indicators: { m15: { curVolRatio: 0.7 } },
+      isLive: true,
+    });
+    assert.equal(liveTimeStopHit?.exitType, "TIME_STOP", "Live Time-Stop must match paper 2h threshold");
 
     const spikeTime = (hours,ema,vol=0.7) => evaluateSmartExit({
       botId:"bot_09", position:{avg_buy_price:1000,created_at:kst2_5hAgo},currentPrice:998,

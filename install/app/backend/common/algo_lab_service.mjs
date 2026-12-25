@@ -844,7 +844,7 @@ export function evaluateSmartExit({
       if (!isNaN(entryTs) && !isNaN(evalNowMs)) {
         const holdHours = Math.max(0, evalNowMs - entryTs) / (3600 * 1000);
         const spike = normId === "bot_09";
-        const maxHoldHours = spike ? 2 : isLive ? 4.0 : 2.0;
+        const maxHoldHours = 2.0;
 
         // +0.5% 이상 순항 중인 수익 포지션은 조기 시간 청산하지 않고 익절 목표까지 유지
         const inBox = pnlPct >= -0.5 && pnlPct <= 0.45;

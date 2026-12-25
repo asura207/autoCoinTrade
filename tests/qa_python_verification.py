@@ -116,7 +116,7 @@ class TestPythonQaVerification(unittest.TestCase):
         res_fresh = bots.evaluate_smart_exit("bot_01", fresh_pos, 100000.0, atr=0.0, rvol=0.2, is_live=False)
         self.assertIsNone(res_fresh)
 
-        # Position opened 3 hours ago in KST box with low RVOL -> triggers Time-Stop in paper mode (2h)
+        # Position opened 3 hours ago in KST box with low RVOL -> triggers Time-Stop in both paper & live mode (2h)
         old_kst = (datetime.datetime.now(bots.KST_TZ) - datetime.timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
         old_pos = {
             "avg_buy_price": 100000.0,
@@ -127,6 +127,9 @@ class TestPythonQaVerification(unittest.TestCase):
         res_old = bots.evaluate_smart_exit("bot_01", old_pos, 100200.0, atr=0.0, rvol=0.5, is_live=False)
         self.assertIsNotNone(res_old)
         self.assertIn("TIME_STOP", res_old["reason"])
+        res_old_live = bots.evaluate_smart_exit("bot_01", old_pos, 100200.0, atr=0.0, rvol=0.5, is_live=True)
+        self.assertIsNotNone(res_old_live)
+        self.assertIn("TIME_STOP", res_old_live["reason"])
 
         # bot_10 Setup B must be exempt from ATR_HARD_STOP
         setup_b_pos = {
