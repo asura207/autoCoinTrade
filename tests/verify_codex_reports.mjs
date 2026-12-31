@@ -20,7 +20,7 @@ for(const day of ["2026-12-16","2026-12-17","2026-12-18"]) {
   db.prepare("INSERT INTO strategy_reviews VALUES(?,?,?,?)").run(day,day+" 09:00:00",
     JSON.stringify({healthy:true,rows:[],daily:{closed:3},private_key:"dont-send-me"}),"");
 }
-let inputs=[],notices=[],rejectRun=false,hold;
+let inputs=[],notices=[],rejectRun=false,rejectAgy=true,hold;
 const reports=createCodexReports({
   clock:()=>now,
   run:async(input,signal)=>{
@@ -29,6 +29,11 @@ const reports=createCodexReports({
     if(hold) await hold;
     assert.equal(signal.aborted,false);
     return {report:"답변 "+inputs.length,prompt:"수정안"};
+  },
+  agy:async(input,signal)=>{
+    if(rejectAgy) throw Error("must not leak agy stderr");
+    assert.equal(signal.aborted,false);
+    return {report:"agy 대체 답변",prompt:"agy 수정안"};
   },
   notify:async date=>{notices.push(date);return {channels:{telegram:{sent:true}}};}
 });
@@ -125,5 +130,77 @@ await split.scheduled(db);
 assert.equal((await split.list(db,nextDay,"antigravity")).items.length,1);
 assert.equal((await split.list(db,nextDay,"antigravity")).items[0].kind,"auto");
 assert.equal(deliveries.at(-1),"Antigravity");
+
+// Codex 실패 시 Antigravity(agy) 자동 대체 분석 및 비대칭 폴백 검증
+let fbCodexCalls=0,fbAgyCalls=0,fbFailAgy=false;
+const fbNotices=[];
+const fallbackReports=createCodexReports({
+  clock:()=>now,
+  run:async()=>{
+    fbCodexCalls++;
+    throw Error("codex down");
+  },
+  agy:async(input,signal)=>{
+    fbAgyCalls++;
+    if(fbFailAgy) throw Error("agy down stderr");
+    assert.equal(signal.aborted,false);
+    return {report:"agy 폴백 리포트",prompt:"agy 폴백 프롬프트"};
+  },
+  notify:async(date,name)=>{fbNotices.push({date,name});return {channels:{telegram:{sent:true}}};}
+});
+now+=20000;
+await (await fallbackReports.start(db,nextDay,"",false,null,"codex")).task;
+assert.equal(fbCodexCalls,1);
+assert.equal(fbAgyCalls,1);
+const fbItem=(await fallbackReports.list(db,nextDay,"codex")).items[0];
+assert.equal(fbItem.status,"done");
+assert.equal(fbItem.provider,"codex");
+assert.equal(fbItem.report,"agy 폴백 리포트");
+assert.equal(fbItem.delivery,"Antigravity 대체 · telegram 발송");
+assert.deepEqual(fbNotices.at(-1),{date:nextDay,name:"Antigravity (Codex 대체)"});
+
+// Antigravity 실패 시에는 Codex로 폴백하지 않는다
+fbFailAgy=true;
+now+=20000;
+await (await fallbackReports.start(db,nextDay,"",false,null,"antigravity")).task;
+assert.equal(fbCodexCalls,1);
+assert.equal(fbAgyCalls,2);
+const agyFailed=(await fallbackReports.list(db,nextDay,"antigravity")).items[0];
+assert.equal(agyFailed.status,"failed");
+assert.doesNotMatch(agyFailed.error,/stderr/);
+
+// Codex 실패 + Antigravity 대체도 실패 시 명확한 오류 기록
+now+=20000;
+await (await fallbackReports.start(db,nextDay,"",false,null,"codex")).task;
+assert.equal(fbCodexCalls,2);
+assert.equal(fbAgyCalls,3);
+const bothFailed=(await fallbackReports.list(db,nextDay,"codex")).items[0];
+assert.equal(bothFailed.status,"failed");
+assert.match(bothFailed.error,/Codex 실패 후 Antigravity 대체 분석도 실패/);
+assert.doesNotMatch(bothFailed.error,/stderr/);
+
+// 서버 종료(abort)로 중단된 경우에는 agy로 폴백하지 않는다
+let abortAgyCalled=false,onAbortRunStart;
+const abortRunStarted=new Promise(resolve=>{onAbortRunStart=resolve;});
+const abortReports=createCodexReports({
+  clock:()=>now,
+  run:async(_input,signal)=>{
+    onAbortRunStart();
+    if(signal.aborted) throw Error("aborted");
+    await new Promise((_,reject)=>{
+      signal.addEventListener("abort",()=>reject(Error("aborted")),{once:true});
+    });
+  },
+  agy:async()=>{abortAgyCalled=true;return {report:"should-not-run",prompt:"x"};},
+  notify:async()=>({channels:{}})
+});
+now+=20000;
+const runningAbort=await abortReports.start(db,nextDay,"",false,null,"codex");
+await abortRunStarted;
+abortReports.stop();
+await runningAbort.task;
+assert.equal(abortAgyCalled,false);
+assert.equal((await abortReports.list(db,nextDay,"codex")).items[0].status,"failed");
+
 db.close();
 console.log("PASS Codex daily, followup, notifications, lock, privacy and recovery");

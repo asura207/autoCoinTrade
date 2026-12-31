@@ -98,7 +98,7 @@ function ProviderReport({day,provider,choose}) {
           onClick={()=>submit({action:"analyze",provider:id})}>{title} 분석 요청</button>)}
     </div>
     <p>{day} 점검 결과를 새로 분석합니다. 기존 리포트는 유지되며 자동 예약은 바뀌지 않습니다.</p>
-    <small>선택일과 직전 점검 수치, 같은 도구의 이전 답변, fix.md와 심사 코드 일부를 요청한 도구에 보냅니다. 읽기 전용이며 계정 사용량을 소모합니다.</small>
+    <small>선택일과 직전 점검 수치, 같은 도구의 이전 답변, fix.md와 심사 코드 일부를 요청한 도구에 보냅니다. Codex 분석이 실패하면 Antigravity CLI로 자동 대체 분석을 시도합니다. 읽기 전용이며 계정 사용량을 소모합니다.</small>
     {offline && <p role="alert">리포트를 불러오지 못했습니다. <button onClick={()=>setRefresh(n=>n+1)}>다시 시도</button></p>}
     {error && <p role="alert">{error}</p>}
     {data && <>

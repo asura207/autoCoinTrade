@@ -56,8 +56,15 @@ export function createCodexReports({run=runCodex,agy=runAntigravity,notify,clock
     return {items,provider,busy:busy?.review_day,busyProvider:busy?.provider,scheduledProvider:config.provider,enabled:Number(config.enabled)===1,firstDay:config.first_day,
       remaining:Math.max(0,limit-Number(used.n)),limit};
   }
+  function failureReason(err,name,aborted) {
+    if(aborted) return "서버 종료로 중단됐습니다.";
+    if(err?.code==="ENOENT") return name+" CLI 설치와 분석 자료 경로를 확인해 주세요.";
+    if(err?.message==="timeout") return "5분 제한 시간을 초과했습니다.";
+    return "분석 실패 · "+name+" 로그인과 사용 한도, 서버 연결을 확인해 주세요.";
+  }
   async function execute(db,id,record,question,signal,parent,provider) {
     const name=providerName(provider);
+    let fallbackUsed=false;
     try {
       const previous=await db.prepare(`SELECT review_day,question,report FROM codex_reports
         WHERE status='done' AND provider=? AND review_day<=? ORDER BY review_day DESC,started_ms DESC LIMIT 3`).all(provider,record.review_day);
@@ -65,25 +72,45 @@ export function createCodexReports({run=runCodex,agy=runAntigravity,notify,clock
       const context={selectedAnswer:parent && {question:parent.question,report:parent.report},reports:previous.map(r=>({...r,report:r.report.slice(0,3000)})),
         priorDay:prev && {date:prev.review_day,daily:JSON.parse(prev.report).daily,rows:JSON.parse(prev.report).rows}};
       const input=await analysisInput(record,context,question);
-      const result=await (provider==="codex"?run:agy)(input,signal);
+      if(signal.aborted) throw Error("aborted");
+      let result;
+      if(provider==="codex") {
+        try {
+          result=await run(input,signal);
+        } catch(codexErr) {
+          if(signal.aborted) throw codexErr;
+          const code=codexErr?.code||(["timeout","cli","response","input","aborted"].includes(codexErr?.message)?codexErr.message:"error");
+          console.warn(`[Review CLI] Codex 분석 실패(${code}), Antigravity(agy)로 대체 분석을 시도합니다.`);
+          try {
+            result=await agy(input,signal);
+            fallbackUsed=true;
+          } catch(agyErr) {
+            throw Object.assign(agyErr||Error("cli"),{fallbackFailed:true});
+          }
+        }
+      } else {
+        result=await agy(input,signal);
+      }
       if(signal.aborted) throw Error("aborted");
       await db.prepare(`UPDATE codex_reports SET status='done',slot=NULL,report=?,prompt=?,finished_ms=?,delivery=?
         WHERE id=? AND slot=1`).run(result.report,result.prompt,clock(),"알림 처리 중",id);
     } catch(err) {
-      const reason=err.code==="ENOENT" ? name+" CLI 설치와 분석 자료 경로를 확인해 주세요." :
-        err.message==="timeout" ? "5분 제한 시간을 초과했습니다." :
-        signal.aborted ? "서버 종료로 중단됐습니다." : "분석 실패 · "+name+" 로그인과 사용 한도, 서버 연결을 확인해 주세요.";
+      const reason=err?.fallbackFailed && !signal.aborted
+        ? "Codex 실패 후 Antigravity 대체 분석도 실패 · "+failureReason(err,"Antigravity",false)
+        : failureReason(err,name,signal.aborted);
       await db.prepare("UPDATE codex_reports SET status='failed',slot=NULL,error=?,finished_ms=? WHERE id=? AND slot=1")
         .run(reason,clock(),id);
       return;
     }
+    const notifyName=fallbackUsed ? "Antigravity (Codex 대체)" : name;
     let delivery="알림 미전송";
     try {
-      const result=await notify(record.review_day,name);
+      const result=await notify(record.review_day,notifyName);
       const channels=Object.entries(result.channels||{}).filter(([key,r])=>r.sent && (key!=="webpush" || r.count>0));
       if (channels.length) delivery=channels.map(([key])=>key).join(", ")+" 발송";
       else if(result.skipped) delivery="리포트 알림 꺼짐";
     } catch { /* 알림 실패와 분석 결과를 분리한다. */ }
+    if(fallbackUsed) delivery="Antigravity 대체 · "+delivery;
     await db.prepare("UPDATE codex_reports SET delivery=? WHERE id=?").run(delivery,id);
   }
   async function start(db,date,question="",auto=false,parentId=null,provider="codex") {
